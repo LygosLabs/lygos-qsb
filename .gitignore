@@ -1,0 +1,7 @@
+/target/
+proofs/pqsb-lean/.lake/
+proofs/introspection-lean/.lake/
+proofs/pqsb-lean/scripts/tags80-bridge/target/
+**/__pycache__/
+*.pyc
+.DS_Store
