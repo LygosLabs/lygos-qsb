@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "tags80-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-check and differential spend harness bridging Lygos lygos-qsb + libbitcoinconsensus to Lean pqsb-script-check"
+
+[dependencies]
+bitcoin = "0.32"
+bitcoinconsensus = "0.106.0"
+hex = "0.4"
+lygos-qsb = { path = "../../../..", features = ["test-lengths"] }
+serde_json = "1"
