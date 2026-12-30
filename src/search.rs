@@ -437,10 +437,23 @@ fn scan_prefix(
                             return (out, done_ranges);
                         }
                         // The cursor stops at `to` and never wraps.
-                        let Ok(a) = next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |a| {
-                            (a < to).then(|| a.saturating_add(chunk).min(to))
-                        }) else {
-                            return (out, done_ranges);
+                        let a = loop {
+                            let cur = next.load(Ordering::Relaxed);
+                            if cur >= to {
+                                return (out, done_ranges);
+                            }
+                            let end = cur.saturating_add(chunk).min(to);
+                            if next
+                                .compare_exchange_weak(
+                                    cur,
+                                    end,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                            {
+                                break cur;
+                            }
                         };
                         let b = a.saturating_add(chunk).min(to);
                         plan.run(job, a, b, &mut out);
