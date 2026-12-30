@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust Format, Clippy, Tests & Lean Byte Conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path proofs/pqsb-lean/scripts/tags80-bridge/Cargo.toml -- --check
+
+      - name: Clippy (production lib)
+        run: |
+          cargo clippy --lib -- -D warnings
+          cargo clippy --lib --features test-lengths -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown --no-default-features -- -D warnings
+
+      - name: Clippy (tests & examples)
+        run: >-
+          cargo clippy --tests --examples --benches --
+          -D warnings
+          -A unknown_lints
+          -A clippy::unwrap_used
+          -A clippy::expect_used
+          -A clippy::panic
+          -A clippy::indexing_slicing
+          -A clippy::too_many_lines
+          -A clippy::assert_is_empty
+
+      - name: Check wasm32-unknown-unknown build
+        run: cargo check --target wasm32-unknown-unknown --no-default-features
+
+      - name: Run Rust test suite
+        run: cargo test --locked
+
+      - name: Verify Rust TAGS80_BODY matches Lean certificate byte for byte
+        env:
+          PQSB_LEAN_DIR: proofs/pqsb-lean
+        run: cargo test --locked --test proven -- --ignored
+
+  lean:
+    name: Lean 4.36 Proofs, Kernel Replay & 3-Way Differential Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: proofs/pqsb-lean/scripts/tags80-bridge -> target
+
+      - name: Install elan and Lean 4.36.0
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lean .lake packages and builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            proofs/pqsb-lean/.lake
+            proofs/introspection-lean/.lake
+          key: lean-v4.36.0-${{ hashFiles('proofs/pqsb-lean/lean-toolchain', 'proofs/pqsb-lean/lakefile.toml', 'proofs/pqsb-lean/lake-manifest.json', 'proofs/introspection-lean/lean-toolchain', 'proofs/introspection-lean/lakefile.toml', 'proofs/introspection-lean/lake-manifest.json') }}
+          restore-keys: |
+            lean-v4.36.0-
+
+      - name: Fetch Mathlib cache and build proofs/pqsb-lean
+        working-directory: proofs/pqsb-lean
+        run: |
+          lake exe cache get || true
+          LEAN_NUM_THREADS=4 lake build
+          LEAN_NUM_THREADS=4 lake build pqsb-script-check
+
+      - name: Fetch Mathlib cache and build proofs/introspection-lean
+        working-directory: proofs/introspection-lean
+        run: |
+          lake exe cache get || true
+          LEAN_NUM_THREADS=4 lake build
+
+      - name: Audit zero sorry and zero custom axioms across all PQSB and Introspection declarations
+        run: bash proofs/audit_axioms.sh
+
+      - name: Kernel replay headline modules (leanchecker)
+        run: |
+          ulimit -s 65536
+          (cd proofs/pqsb-lean && lake env leanchecker -v PQSB.Script.Tag113Certificates && lake env leanchecker -v PQSB.Script.Tag113Main)
+          (cd proofs/introspection-lean && lake env leanchecker -v Introspection.Script.TwoLevel.Tags80 && lake env leanchecker -v Introspection.Script.TwoLevel.Pins80)
+
+      - name: 3-way differential conformance (Lean 4 vs Rust lygos-qsb vs Bitcoin Core)
+        run: |
+          (cd proofs/pqsb-lean && .lake/build/bin/pqsb-script-check --self-test)
+          cargo build --locked --manifest-path proofs/pqsb-lean/scripts/tags80-bridge/Cargo.toml --release
+          python3 proofs/pqsb-lean/scripts/tags80_crosscheck.py
