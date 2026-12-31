@@ -13,7 +13,7 @@ For standalone, independent (including air-gapped) vault recovery from a 12- or 
 | Lock ID | App label | Hash / Layout | Script bytes / ops | Spend vsize (1-in 1-out) | Expected tries | At-rest Grover (P2WSH / disclosed pool) | In-flight forgery work (classical / idealized Grover) | Two-level epoch (`C_K` loss) |
 |---|---|---|---:|---:|---:|---|---|---|
 | `tags-79-h256-turbo` | Turbo Zero-RIPEMD | `OP_HASH256` + `OP_SHA256`, **zero RIPEMD-160** (`N = 84`, `h = 9`, `c = 5`, `OP_15` CMSV) | `3,111 B` / `201` | `1,394 vB` | `~10.9M` (`2^23.37`) | `~2^128` / `~2^124.8` | `2^-78.854` uncond. all-18-key (`2^-78.994` matched) / `~2^39.5` | `2^20` (`< 0.160 b`) |
-| `tags-87-h256` | Standard+ Zero-RIPEMD | `OP_HASH256` + `OP_SHA256`, **zero RIPEMD-160** (`N = 84`, `h = 9`, `c = 5`, `OP_15` CMSV) | `3,111 B` / `201` | `1,394 vB` | `~2.77B` (`2^31.37`) | `~2^128` / `~2^124.8` | `2^-82.183` uncond. all-18-key (`2^-86.994` matched) / `~2^41.1`–`2^43.5` | `2^28` (`< 0.160 b`) |
+| `tags-87-h256` | Standard+ Zero-RIPEMD | `OP_HASH256` + `OP_SHA256`, **zero RIPEMD-160** (`N = 84`, `h = 9`, `c = 5`, `OP_15` CMSV, balanced `3×58`) | `3,111 B` / `201` | `1,394 vB` | `~2.77B` (`2^31.37`) | `~2^128` / `~2^124.8` | `2^-86.843` uncond. all-18-key (`2^-86.850` matched) / `~2^43.4` | `2^28` (`< 0.160 b`) |
 | `tags-80-v2` | Standard v2 | `OP_HASH160` + `OP_RIPEMD160`, dual-bank (`73` shared + `41`/bank, `h = 8`, `c = 4`, `OP_12` CMSV) | `3,592 B` / `201` | `1,459 vB` | `~41.6M` (`2^25.31`) | `~2^128` / `~2^76.4` | `2^-79.725` uncond. all-16-key (`2^-79.999` matched) / `~2^40` | `2^24` (`< 0.405 b`) |
 | `tags-87` | Standard+ | `OP_HASH160` + `OP_RIPEMD160`, single-bank (`N = 84`, `h = 9`, `c = 5`, `OP_15` CMSV) | `2,103 B` / `201` | `1,142 vB` | `~2.77B` (`2^31.37`) | `~2^128` / `~2^76.8` | `2^-82.183` uncond. all-18-key (`2^-86.994` matched) / `~2^41.1`–`2^43.5` | `2^28` (`< 0.160 b`) |
 | `tags-80` | Standard v1 | `OP_HASH160` + `OP_RIPEMD160`, single-bank (`N = 113`, `h = 8`, `c = 3` tags) | `2,686 B` / `201` | `1,223 vB` | `~184M` (`2^27.46`) | `~2^128` / `~2^76.6` | `2^-79.999` / `~2^40` | `2^28` (`< 2.169 b`) |
@@ -32,13 +32,13 @@ Measured with `examples/bench.rs` on an **AMD Ryzen 9 5950X** (16 cores / 32 thr
 
 | Lock ID | `fresh` throughput | `two-level` throughput | `two-level` speedup | End-to-end spend time (32T CPU, search + sign + consensus gate) |
 |---|---:|---:|---:|---|
-| `tags-79-h256-turbo` | `44.2 M tries/s` | **`197.3 M tries/s`** | `4.5×` | **p50 `0.08 s`**, p95 `0.19 s` *(10 measured spends)* |
-| `tags-80-v2` | `42.4 M tries/s` | **`204.4 M tries/s`** | `4.8×` | **p50 `0.14 s`**, p95 `0.59 s` *(10 measured spends)* |
-| `tags-80` | `36.3 M tries/s` | **`191.1 M tries/s`** | `5.3×` | **p50 `0.76 s`**, p95 `1.39 s` *(5 measured spends)* |
-| `tags-87-h256` | `38.9 M tries/s` | **`211.5 M tries/s`** | `5.4×` | `~13 s` mean / `~9 s` median *(expected at `2.77B` tries)* |
-| `tags-87` | `41.0 M tries/s` | **`207.4 M tries/s`** | `5.1×` | `~13 s` mean / `~9 s` median *(expected at `2.77B` tries)* |
-| `pins-80` | `35.7 M tries/s` | **`176.2 M tries/s`** | `4.9×` | `~21 s` mean / `~15 s` median *(expected at `3.71B` tries)* |
-| `legacy-124` | `51.4 M/s` nonce / `31.1 M/s` sub | — | — | **p50 `15.84 s`**, p95 `22.92 s` *(3 measured `fresh` spends)* |
+| `tags-79-h256-turbo` | `42.1 M tries/s` | **`221.6 M tries/s`** | `5.3×` | **p50 `0.07 s`**, p95 `0.17 s` *(10 measured spends)* |
+| `tags-80-v2` | `40.6 M tries/s` | **`228.8 M tries/s`** | `5.6×` | **p50 `0.12 s`**, p95 `0.50 s` *(10 measured spends)* |
+| `tags-80` | `35.3 M tries/s` | **`194.8 M tries/s`** | `5.5×` | **p50 `0.76 s`**, p95 `1.39 s` *(5 measured spends)* |
+| `tags-87-h256` | `40.2 M tries/s` | **`218.9 M tries/s`** | `5.4×` | `~12.7 s` mean / `~8.8 s` median *(expected at `2.77B` tries)* |
+| `tags-87` | `40.7 M tries/s` | **`232.1 M tries/s`** | `5.7×` | `~11.9 s` mean / `~8.3 s` median *(expected at `2.77B` tries)* |
+| `pins-80` | `36.2 M tries/s` | **`167.8 M tries/s`** | `4.6×` | `~22.1 s` mean / `~15.3 s` median *(expected at `3.71B` tries)* |
+| `legacy-124` | `52.4 M/s` nonce / `31.0 M/s` sub | — | — | **p50 `15.84 s`**, p95 `22.92 s` *(3 measured `fresh` spends)* |
 
 Reproduce every size, rate, and end-to-end spend timing locally:
 
@@ -53,10 +53,10 @@ cargo run --locked --release --example bench -- legacy-124 3 0 0 fresh
 
 ### Architecture Highlights
 
-- **Two-level (2×) signing & Star topology:** Fixes a 32-byte salt per epoch (`2^20` tries for `tags-79-h256-turbo`, `2^24` tries for `tags-80-v2`, `2^28` tries for `tags-87-h256`, `tags-87`, `tags-80`, and `pins-80`) and iterates masked `nLockTime` (with final sequence `0xffffffff`), saving the BIP-143 midstate and hashing only the final SHA-256 block per try. For all Star locks (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`), TV7 search adds an 18-bit Stage-1 filter, bucketed top-32 Stage-2 index, ARMv8 SHA-2, and x86-64 SHA-NI 2× acceleration (`src/fast_x86.rs`).
+- **Two-level (2×) signing & Dual-52 Star topology:** Fixes a 32-byte salt per epoch (`2^20` tries for `tags-79-h256-turbo`, `2^24` tries for `tags-80-v2`, `2^28` tries for `tags-87-h256`, `tags-87`, `tags-80`, and `pins-80`) and iterates masked `nLockTime` (with final sequence `0xffffffff`), saving the BIP-143 midstate and hashing only the final SHA-256 block per try. All four Star locks (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`) hit exact Dual-52 alignment (`q = 11, r = 0, nb = 1` on both tight gate and Hub), accelerating search with L1-hot Stage-1 filtering, 512-bucket Stage-2 + Gate-1 early reject, Dual-52 x86-64 SHA-NI (`src/fast_x86.rs`), and 4-lane Dual-52 ARMv8 SHA-2 NEON (`src/fast_arm.rs`).
 - **Pre-funding script verification ([`src/proven.rs`](src/proven.rs)):** Independently rebuilds every SegWit vault script (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`) from Lean's certified bytecode layout before funding and rejects any single-byte mismatch.
 - **Pre-release disclosure gate ([`src/lean_count.rs`](src/lean_count.rs), [`src/gate.rs`](src/gate.rs), [`src/interp.rs`](src/interp.rs)):** Independently checks exact arrangement count (`= 1`), verifies star-topology disclosure and dual-bank selector binding, and validates the candidate witness against a pure-Rust Bitcoin Script consensus interpreter (cross-checked differentially against Bitcoin Core 26.0 `libbitcoinconsensus`).
-- **GPU shaders (TV7):** Apple Metal ([`metal/search.metal`](metal/search.metal)) and Vulkan 1.1 compute ([`vulkan/search.comp`](vulkan/search.comp)) kernels matching [`src/gpu.rs`](src/gpu.rs) (`TABLE_VERSION = 7`, covering `tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`, and `legacy-124`).
+- **GPU shaders (TV7-compatible Dual-52 + compaction):** Apple Metal ([`metal/search.metal`](metal/search.metal)) and Vulkan 1.1 compute ([`vulkan/search.comp`](vulkan/search.comp)) kernels matching [`src/gpu.rs`](src/gpu.rs) (`TABLE_VERSION = 7`, covering all 7 shipped locks) with workgroup/threadgroup Stage-1 stream compaction, 256-byte shared Dual-52 templates, and 2-gate epilogues.
 
 ---
 
@@ -83,14 +83,14 @@ Add a pinned release tag to `Cargo.toml`:
 
 ```toml
 [dependencies]
-lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.3.1" }
+lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.4.0" }
 ```
 
 For `wasm32-unknown-unknown` builds (derivation, lock assembly, script verification, and search-job encoding without host threads):
 
 ```toml
 [dependencies]
-lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.3.1", default-features = false }
+lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.4.0", default-features = false }
 ```
 
 ---
