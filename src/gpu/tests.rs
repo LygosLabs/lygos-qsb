@@ -1801,7 +1801,7 @@ fn the_check_needs_the_cpus_candidates_in_every_mode() {
         assert!((8..=248).contains(&hits), "mode {}: {hits}", job.mode());
         modes.push(job.mode());
     }
-    assert_eq!(modes, [1, 5, 5, 5, 2, 3]);
+    assert_eq!(modes, [1, 5, 5, 5, 5, 5, 2, 3]);
     let mut b = LqsbGpuBackend {
         ctx: std::ptr::null_mut(),
         table_version: TABLE_VERSION,
@@ -2308,6 +2308,121 @@ fn model_agrees_on_tags_87_star_jobs() {
             assert!(
                 model_hit.is_some(),
                 "TV7 Model must find the winning tags-87 spend"
+            );
+            assert_eq!(model_hit, def_hit);
+            let matched = lock
+                .match_tx(&found.tx, 0, epoch_tpl.amount)
+                .unwrap()
+                .expect("lock.match_tx must confirm the winning spend");
+            assert_eq!(matched, found.sol);
+        }
+    }
+}
+
+/// TV7 star-topology `tags-79-h256-turbo` and `tags-87-h256` jobs (Mode 5 epoch, Mode 1 fresh,
+/// Mode 4 aligned) at both production and test lengths: verify full 9-gate star header
+/// (`topology = 1`, `order[0] == 6` Dual-52 `D_6` and `order[1] == 0` `D_0` for both production
+/// kinds, 10 templates `D_0..D_9`, 168 signed keys), round-trip serialization, TV7 table build,
+/// exact bit-for-bit parity across TV7 `Model`, `Job::try_index`, and `fast::Plan`, and
+/// end-to-end `search::tags_h256` / `TagsH256Lock::match_tx`.
+#[test]
+fn model_agrees_on_tags_h256_star_jobs() {
+    use crate::spend::{EpochWidth, SpendMode};
+    use crate::tags_h256::TagsH256Lock;
+
+    for (name, layout, is_test, expected_width) in [
+        (
+            "tags-79-h256-turbo",
+            crate::kind::TagsH256Layout::turbo_79(),
+            false,
+            EpochWidth::Bits20,
+        ),
+        (
+            "tags-87-h256",
+            crate::kind::TagsH256Layout::prod_87(),
+            false,
+            EpochWidth::Bits28,
+        ),
+        (
+            "tags-h256-test",
+            test_lengths::tags_h256(),
+            true,
+            EpochWidth::Bits28,
+        ),
+    ] {
+        let lock = TagsH256Lock::from_key(&VaultKey([0x57; 32]), layout).unwrap();
+        let seed = SearchSeed::saved([0x68; 32]);
+
+        let epoch_tpl = mode_template(SpendMode::TwoLevel).with_width(expected_width);
+        let j_epoch = job::tags_h256_epoch_job(&lock, &epoch_tpl, &seed, 0).unwrap();
+        assert_eq!(j_epoch.topology(), job::Topology::Star, "{name}");
+        assert_eq!(j_epoch.windows.len(), 9, "{name}");
+        assert_eq!(j_epoch.keys.len(), 168, "{name}");
+        let Body::PinsEpoch(ref ep) = j_epoch.body else {
+            unreachable!()
+        };
+        assert_eq!(ep.digests.len(), 10, "{name}");
+        if !is_test {
+            // Both tags-79-h256-turbo and tags-87-h256 MUST scan Dual-52 D_6 first, then D_0.
+            assert_eq!(ep.order[0], 6, "{name}: D_6 must be scanned first");
+            assert_eq!(ep.order[1], 0, "{name}: D_0 must be scanned second");
+        }
+        assert_eq!(Job::from_bytes(&j_epoch.to_bytes()).unwrap(), j_epoch);
+
+        let tab = table(&j_epoch).unwrap();
+        let words: Vec<u32> = tab
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(words[2], TABLE_VERSION, "{name}");
+        assert_eq!(words[13], 1, "{name} star topology");
+        assert_eq!(words[14] as usize + 168, words[15] as usize, "{name}");
+        assert_eq!(words[15] as usize + BKT_WORDS, words[12] as usize, "{name}");
+        assert_eq!(words[12] as usize + NEAR_WORDS, words.len(), "{name}");
+
+        let fresh_tpl = template(Family::Pins);
+        let j_fresh = job::tags_h256_nonce_job(&lock, &fresh_tpl, &seed).unwrap();
+        assert_eq!(j_fresh.topology(), job::Topology::Star, "{name}");
+        assert_eq!(Job::from_bytes(&j_fresh.to_bytes()).unwrap(), j_fresh);
+
+        let aligned_tpl = mode_template(SpendMode::FreshAligned);
+        let j_aligned = job::tags_h256_nonce_job(&lock, &aligned_tpl, &seed).unwrap();
+        assert_eq!(j_aligned.topology(), job::Topology::Star, "{name}");
+        assert_eq!(Job::from_bytes(&j_aligned.to_bytes()).unwrap(), j_aligned);
+
+        let ks_epoch: Vec<u64> = (0..64).chain([(1 << 32) - 2, (1 << 32) - 1]).collect();
+        agree(&wide(&j_epoch), &ks_epoch);
+        agree(&j_epoch, &(0..512).collect::<Vec<_>>());
+        for j in [&j_epoch, &j_fresh, &j_aligned] {
+            let wj = wide(j);
+            let plan = crate::fast::Plan::new(&wj);
+            let mut fast_out = Vec::new();
+            plan.run(&wj, 0, 64, &mut fast_out);
+            let def: Vec<Hit> = (0..64).filter_map(|k| wj.try_index(k)).collect();
+            assert_eq!(
+                fast_out,
+                def,
+                "{name} fast::Plan vs try_index mode {}",
+                j.mode()
+            );
+            agree(&wj, &(0..64).collect::<Vec<_>>());
+        }
+
+        if is_test {
+            let ctrl = Control::new();
+            let Outcome::Found(found) =
+                search::tags_h256(&lock, &epoch_tpl, &seed, None, &ctrl, &opts()).unwrap()
+            else {
+                panic!("expected search::tags_h256 to find a spend at test lengths");
+            };
+            let width = epoch_tpl.width();
+            let (epoch, local_k) = width.split(found.k);
+            let win_job = job::tags_h256_epoch_job(&lock, &epoch_tpl, &seed, epoch).unwrap();
+            let model_hit = model_hits(&win_job, [u64::from(local_k)].into_iter())[0];
+            let def_hit = win_job.try_index(u64::from(local_k));
+            assert!(
+                model_hit.is_some(),
+                "TV7 Model must find the winning tags-h256 spend"
             );
             assert_eq!(model_hit, def_hit);
             let matched = lock

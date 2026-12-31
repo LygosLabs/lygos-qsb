@@ -36,6 +36,7 @@ pub const OP_RIPEMD160: u8 = 0xa6;
 pub const OP_SHA1: u8 = 0xa7;
 pub const OP_SHA256: u8 = 0xa8;
 pub const OP_HASH160: u8 = 0xa9;
+pub const OP_HASH256: u8 = 0xaa;
 pub const OP_CODESEPARATOR: u8 = 0xab;
 pub const OP_CHECKSIG: u8 = 0xac;
 pub const OP_CHECKSIGVERIFY: u8 = 0xad;

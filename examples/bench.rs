@@ -133,6 +133,17 @@ fn one(kind: LockKind, run: u64, opts: &Options) -> Result<Run, QsbError> {
             gate::verify_tags_87(lock.public(), &funding, &signed)?;
             f.k
         }
+        VaultLock::TagsH256(lock) => {
+            let funding = fund(&lock.public().script_pubkey())?;
+            let tpl = template(kind, &funding)?;
+            let Outcome::Found(f) = search::tags_h256(&lock, &tpl, &seed, None, &control, opts)?
+            else {
+                return Err(QsbError::Job("cancelled".into()));
+            };
+            let signed = lock.assemble(&f.tx, &funding, &f.sol)?;
+            gate::verify_tags_h256(lock.public(), &funding, &signed)?;
+            f.k
+        }
     };
     Ok(Run {
         secs: start.elapsed().as_secs_f64(),

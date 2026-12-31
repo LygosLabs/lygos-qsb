@@ -37,7 +37,9 @@ fn vectors(name: &str) -> Value {
 fn layout_of(kind: LockKind) -> PinsLayout {
     match kind.layout() {
         Layout::Pins(l) => l,
-        Layout::Legacy(_) | Layout::TagsV2(_) | Layout::Tags87(_) => panic!("a pins kind"),
+        Layout::Legacy(_) | Layout::TagsV2(_) | Layout::Tags87(_) | Layout::TagsH256(_) => {
+            panic!("a pins kind")
+        }
     }
 }
 
@@ -107,7 +109,27 @@ fn extract_lean_byte_array(dir: &str, rel_path: &str, def_name: &str) -> Vec<u8>
         .collect()
 }
 
-/// All three shipped SegWit lock bodies against the Lean certificate files directly, for a checkout
+fn extract_lean_theorem_byte_array(dir: &str, rel_path: &str, thm_name: &str) -> Vec<u8> {
+    let src = std::fs::read_to_string(format!("{dir}/{rel_path}")).unwrap();
+    let needle = format!("theorem {thm_name}");
+    let start = src
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing `{needle}` in {rel_path}"));
+    let rest = &src[start..];
+    let marker = "ByteArray.mk #[";
+    let arr_start = rest
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing `{marker}` after `{needle}` in {rel_path}"));
+    let body = &rest[arr_start + marker.len()..];
+    let body = &body[..body.find(']').unwrap()];
+    body.split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| u8::from_str_radix(t.trim_start_matches("0x"), 16).unwrap())
+        .collect()
+}
+
+/// All shipped SegWit lock bodies against the Lean certificate files directly, for a checkout
 /// named by `PQSB_LEAN_DIR`: `PQSB_LEAN_DIR=../pqsb-lean cargo test --test proven -- --ignored`.
 #[test]
 #[ignore = "needs PQSB_LEAN_DIR, a checkout of pqsb-lean"]
@@ -158,6 +180,45 @@ fn the_body_matches_the_lean_file() {
         proven::TAGS87_TEST_BODY,
         "TAGS87_TEST_BODY mismatch vs Tag87Certificates.lean",
     );
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/TagsH256Certificates.lean",
+            "tags87H256BodyExpected",
+        ),
+        proven::TAGS87_H256_BODY,
+        "TAGS87_H256_BODY mismatch vs TagsH256Certificates.lean",
+    );
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/TagsH256Certificates.lean",
+            "tags87H256TestBodyExpected",
+        ),
+        proven::TAGS87_H256_TEST_BODY,
+        "TAGS87_H256_TEST_BODY mismatch vs TagsH256Certificates.lean",
+    );
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/TagH256Bytecode.lean",
+            "tags79H256TurboBodyExpected",
+        ),
+        proven::TAGS79_H256_TURBO_BODY,
+        "TAGS79_H256_TURBO_BODY mismatch vs TagH256Bytecode.lean",
+    );
+    assert_eq!(
+        sha256::Hash::hash(&proven::TAGS79_H256_TURBO_BODY)
+            .to_byte_array()
+            .as_slice(),
+        extract_lean_theorem_byte_array(
+            &dir,
+            "PQSB/Script/TagH256Bytecode.lean",
+            "tagH256Body_d79_sha256",
+        )
+        .as_slice(),
+        "TAGS79_H256_TURBO_BODY SHA-256 mismatch vs TagH256Bytecode.lean::tagH256Body_d79_sha256",
+    );
 }
 
 /// Every derived vector, of both kinds Lean writes a script for: the proven output is the one Espresso derived.
@@ -190,6 +251,8 @@ fn every_derived_vault_rebuilds() {
         LockKind::Tags80,
         LockKind::Tags80V2,
         LockKind::Tags87,
+        LockKind::Tags79H256Turbo,
+        LockKind::Tags87H256,
         LockKind::Pins80,
     ] {
         for network in [Network::Mainnet, Network::Testnet4, Network::Regtest] {
@@ -287,6 +350,44 @@ fn anything_but_the_proven_bytes_is_refused() {
     let spk = proven::p2wsh(&good);
     assert_eq!(&spk[..2], &[0x00, 0x20]);
     assert_eq!(&spk[2..], &sha256::Hash::hash(&good).to_byte_array());
+
+    // Zero-RIPEMD tags-h256 proven script checks: wrong count, wrong pad size, unknown limits refused.
+    let VaultLock::TagsH256(h256_lock) =
+        VaultLock::derive(&[3; 32], Network::Regtest, LockKind::Tags79H256Turbo, 4).unwrap()
+    else {
+        panic!()
+    };
+    let hp = h256_lock.public();
+    assert_eq!(
+        proven::tags_h256_script(
+            &hp.coms,
+            &hp.pubkey,
+            &hp.layout.d,
+            hp.layout.pad_bytes,
+            &hp.pad_seed
+        )
+        .unwrap(),
+        hp.script
+    );
+    assert!(proven::tags_h256_script(
+        &hp.coms[..83],
+        &hp.pubkey,
+        &hp.layout.d,
+        hp.layout.pad_bytes,
+        &hp.pad_seed
+    )
+    .is_err());
+    assert!(proven::tags_h256_script(
+        &hp.coms,
+        &hp.pubkey,
+        &[58, 59, 59, 59, 59, 59, 56, 59, 59],
+        hp.layout.pad_bytes,
+        &hp.pad_seed
+    )
+    .is_err());
+    assert!(
+        proven::tags_h256_script(&hp.coms, &hp.pubkey, &hp.layout.d, 17, &hp.pad_seed).is_err()
+    );
 }
 
 // ---- The count at release ------------------------------------------------

@@ -39,8 +39,14 @@ use common::chain;
 
 const SEED: [u8; 32] = [0x5a; 32];
 
-/// All `two-level` epoch widths: `2^24` (`tags-80-v2`), `2^28` (other new searches), and `2^32` (legacy).
-const WIDTHS: [EpochWidth; 3] = [EpochWidth::Bits24, EpochWidth::Bits28, EpochWidth::Bits32];
+/// All `two-level` epoch widths: `2^20` (`tags-79-h256-turbo`), `2^24` (`tags-80-v2`), `2^28` (other new
+/// searches), and `2^32` (legacy).
+const WIDTHS: [EpochWidth; 4] = [
+    EpochWidth::Bits20,
+    EpochWidth::Bits24,
+    EpochWidth::Bits28,
+    EpochWidth::Bits32,
+];
 
 fn seed() -> SearchSeed {
     SearchSeed::saved(SEED)
@@ -760,10 +766,10 @@ fn an_old_two_level_checkpoint_resumes_at_2_32() {
 #[test]
 fn tags_v2_two_level_uses_bits24_and_resumes_across_epoch_boundary() {
     for kind in LockKind::ALL {
-        let expected = if kind == LockKind::Tags80V2 {
-            EpochWidth::Bits24
-        } else {
-            EpochWidth::Bits28
+        let expected = match kind {
+            LockKind::Tags79H256Turbo => EpochWidth::Bits20,
+            LockKind::Tags80V2 => EpochWidth::Bits24,
+            _ => EpochWidth::Bits28,
         };
         assert_eq!(EpochWidth::for_kind(kind), expected, "{kind}");
     }
@@ -1522,4 +1528,301 @@ fn tags_v2_and_87_enforce_sighash_sequence_and_unique_commitments() {
     let mut signed = v2_acp_found.tx.clone();
     signed.input[0].witness = wit;
     assert!(core(&signed, &v2_acp.public().script_pubkey(), 100_000));
+}
+
+/// `EpochWidth::Bits20` checkpoints (`LQSBCKP3`, trailing byte `20`), resumes across a `2^20` epoch
+/// boundary on `tags-h256`, and enforces width limits on production `tags-79-h256-turbo` (only `Bits20`)
+/// and production `tags-87-h256` (`Bits28`, `Bits24`, `Bits20`, rejecting `Bits32`).
+#[test]
+fn tags_h256_two_level_widths_checkpoints_and_enforcement() {
+    use lygos_qsb::kind::TagsH256Layout;
+    use lygos_qsb::tags_h256::TagsH256Lock;
+
+    assert_eq!(EpochWidth::from_bits(20), Some(EpochWidth::Bits20));
+    assert_eq!(u8::from(EpochWidth::Bits20), 20);
+    assert_eq!(EpochWidth::try_from(20u8), Ok(EpochWidth::Bits20));
+    assert_eq!(EpochWidth::Bits20.tries(), 1 << 20);
+
+    // 1. Production tags-79-h256-turbo rejects Bits24/Bits28/Bits32, permits Bits20.
+    let turbo = TagsH256Lock::from_key(&VaultKey([0x79; 32]), TagsH256Layout::turbo_79()).unwrap();
+    for bad_width in [EpochWidth::Bits24, EpochWidth::Bits28, EpochWidth::Bits32] {
+        let bad_tpl = template(SpendMode::TwoLevel, 1).with_width(bad_width);
+        let err = search::tags_h256(
+            &turbo,
+            &bad_tpl,
+            &seed(),
+            None,
+            &Control::new(),
+            &opts(1, 64),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, QsbError::Shape(_)),
+            "tags-79-h256-turbo must reject {bad_width:?}, got {err:?}"
+        );
+    }
+    {
+        let ok_tpl = template(SpendMode::TwoLevel, 1).with_width(EpochWidth::Bits20);
+        let cancelled = Control::new();
+        cancelled.cancel();
+        let out =
+            search::tags_h256(&turbo, &ok_tpl, &seed(), None, &cancelled, &opts(1, 64)).unwrap();
+        assert!(matches!(out, Outcome::Cancelled(_)));
+    }
+
+    // 2. Production tags-87-h256 rejects Bits32, permits Bits28/Bits24/Bits20.
+    let prod87 = TagsH256Lock::from_key(&VaultKey([0x87; 32]), TagsH256Layout::prod_87()).unwrap();
+    {
+        let bad_tpl = template(SpendMode::TwoLevel, 1).with_width(EpochWidth::Bits32);
+        let err = search::tags_h256(
+            &prod87,
+            &bad_tpl,
+            &seed(),
+            None,
+            &Control::new(),
+            &opts(1, 64),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, QsbError::Shape(_)),
+            "tags-87-h256 must reject Bits32, got {err:?}"
+        );
+    }
+    for ok_width in [EpochWidth::Bits28, EpochWidth::Bits24, EpochWidth::Bits20] {
+        let ok_tpl = template(SpendMode::TwoLevel, 1).with_width(ok_width);
+        let cancelled = Control::new();
+        cancelled.cancel();
+        let out =
+            search::tags_h256(&prod87, &ok_tpl, &seed(), None, &cancelled, &opts(1, 64)).unwrap();
+        assert!(matches!(out, Outcome::Cancelled(_)), "{ok_width:?}");
+    }
+
+    // 3. Bits20 checkpoint round-trip & resume across the 2^20 epoch boundary.
+    let lock = TagsH256Lock::from_key(&VaultKey([0x7a; 32]), test_lengths::tags_h256()).unwrap();
+    let tpl = template(SpendMode::TwoLevel, 1)
+        .with_width(EpochWidth::for_kind(LockKind::Tags79H256Turbo));
+    assert_eq!(tpl.width(), EpochWidth::Bits20);
+
+    let start = EpochWidth::Bits20.tries() - 3;
+    let id = job::tags_h256_epoch_job(&lock, &tpl, &seed(), 0)
+        .unwrap()
+        .id();
+    let c20 = Checkpoint {
+        job: id,
+        mode: SpendMode::TwoLevel,
+        width: Some(EpochWidth::Bits20),
+        next_k: start,
+        stage: None,
+        done: 7,
+    };
+    let bytes = c20.to_bytes();
+    assert_eq!(&bytes[..8], b"LQSBCKP3");
+    assert_eq!(*bytes.last().unwrap(), 20);
+    let back = Checkpoint::from_bytes(&bytes).unwrap();
+    assert_eq!(back, c20);
+    assert_eq!(back.epoch(), (0, (1 << 20) - 3));
+
+    for other in [EpochWidth::Bits24, EpochWidth::Bits28, EpochWidth::Bits32] {
+        let wrong = Checkpoint {
+            width: Some(other),
+            ..c20.clone()
+        };
+        assert!(search::tags_h256(
+            &lock,
+            &tpl,
+            &seed(),
+            Some(&wrong),
+            &Control::new(),
+            &opts(2, 64),
+        )
+        .is_err());
+    }
+
+    let Outcome::Found(got) = search::tags_h256(
+        &lock,
+        &tpl,
+        &seed(),
+        Some(&back),
+        &Control::new(),
+        &opts(4, 64),
+    )
+    .unwrap() else {
+        panic!("expected tags_h256 Bits20 search to find a spend across epoch boundary");
+    };
+    assert!(
+        got.k >= EpochWidth::Bits20.tries(),
+        "expected hit in epoch >= 1"
+    );
+    let (epoch, rank) = EpochWidth::Bits20.split(got.k);
+    assert!(epoch >= 1);
+    assert_eq!(got.tx, tpl.tx_at(&seed(), got.k));
+    assert_eq!(
+        got.tx.output[1].script_pubkey.as_bytes()[2..],
+        epoch_salt(&SEED, epoch)
+    );
+    assert_eq!(
+        got.tx.lock_time.to_consensus_u32(),
+        rank ^ epoch_mask(&SEED, epoch)
+    );
+    assert!(lock.match_tx(&got.tx, 0, tpl.amount).unwrap().is_some());
+}
+
+/// `tags-79-h256-turbo` and `tags-87-h256` reject unsupported `sighash_type` values, duplicate
+/// 32-byte commitments, invalid pubkey prefixes, mismatched `(GrindSlot, sighash_type)`,
+/// non-final `Sequence::MAX` in `Mode5LockTime`, shift overflows, and achieve exact deterministic
+/// lowest-`k` parity across 1 vs 8 threads.
+#[test]
+fn tags_h256_enforce_sighash_sequence_unique_commitments_and_determinism() {
+    use bitcoin::Sequence;
+    use lygos_qsb::kind::TagsH256Layout;
+    use lygos_qsb::tags_h256::{self, GrindH256Options, TagsH256Lock, TagsH256Public};
+    use lygos_qsb::tags_v2::GrindSlot;
+
+    let make_distinct32 = |start: u32, count: usize| -> Vec<[u8; 32]> {
+        (start..start + count as u32)
+            .map(|n| {
+                let mut c = [0u8; 32];
+                c[..4].copy_from_slice(&n.to_be_bytes());
+                c
+            })
+            .collect()
+    };
+
+    // 1. Invalid sighash_type (0x02) rejected in from_key and for_layout.
+    let invalid_layout = TagsH256Layout {
+        sighash_type: 0x02,
+        ..test_lengths::tags_h256()
+    };
+    assert!(TagsH256Lock::from_key(&VaultKey([0x12; 32]), invalid_layout.clone()).is_err());
+    assert!(TagsH256Public::for_layout(
+        invalid_layout,
+        make_distinct32(1, tags_h256::N_POOL),
+        [2; 33],
+        &[1; 32],
+    )
+    .is_err());
+
+    // 2. Duplicate 32-byte commitments and invalid pubkey prefix rejected in for_layout.
+    {
+        let mut coms = make_distinct32(1, tags_h256::N_POOL);
+        coms[10] = coms[0];
+        assert!(
+            TagsH256Public::for_layout(TagsH256Layout::prod_87(), coms, [2; 33], &[1; 32]).is_err()
+        );
+    }
+    {
+        let coms = make_distinct32(1, tags_h256::N_POOL);
+        assert!(
+            TagsH256Public::for_layout(TagsH256Layout::turbo_79(), coms, [4; 33], &[1; 32])
+                .is_err()
+        );
+    }
+
+    // 3. Grind guards: (AnyoneCanPaySequence, 0x01) and non-Sequence::MAX Mode5LockTime rejected.
+    let lock = TagsH256Lock::from_key(&VaultKey([0x24; 32]), test_lengths::tags_h256()).unwrap();
+    let base_tx = template(SpendMode::TwoLevel, 1).tx_with(&[0u8; 32], 0);
+    let ctrl = Control::new();
+
+    assert!(tags_h256::grind(
+        &lock,
+        &base_tx,
+        0,
+        100_000,
+        &SEED,
+        GrindSlot::AnyoneCanPaySequence,
+        &ctrl,
+        2,
+    )
+    .is_err());
+
+    let mut non_final_tx = base_tx.clone();
+    non_final_tx.input[0].sequence = Sequence(0xffff_fffe);
+    assert!(tags_h256::grind(
+        &lock,
+        &non_final_tx,
+        0,
+        100_000,
+        &SEED,
+        GrindSlot::Mode5LockTime,
+        &ctrl,
+        2,
+    )
+    .is_err());
+
+    // 4. grind_with_options rejects u64 shift overflow.
+    for bad_opts in [
+        GrindH256Options {
+            start_epoch: 1u64 << 36,
+            max_epochs: 1,
+            max_safe_locktime: None,
+        },
+        GrindH256Options {
+            start_epoch: u64::MAX,
+            max_epochs: 1,
+            max_safe_locktime: None,
+        },
+    ] {
+        assert!(tags_h256::grind_with_options(
+            &lock,
+            &base_tx,
+            0,
+            100_000,
+            &SEED,
+            GrindSlot::Mode5LockTime,
+            bad_opts,
+            &ctrl,
+            1,
+        )
+        .is_err());
+    }
+
+    // 5. Multi-thread grind determinism: 1 thread vs 8 threads yield exact lowest k.
+    let single = tags_h256::grind(
+        &lock,
+        &base_tx,
+        0,
+        100_000,
+        &SEED,
+        GrindSlot::Mode5LockTime,
+        &ctrl,
+        1,
+    )
+    .unwrap();
+    let parallel = tags_h256::grind(
+        &lock,
+        &base_tx,
+        0,
+        100_000,
+        &SEED,
+        GrindSlot::Mode5LockTime,
+        &ctrl,
+        8,
+    )
+    .unwrap();
+    assert_eq!(single.k, parallel.k);
+    assert_eq!(single.sol, parallel.sol);
+    assert_eq!(single.tx, parallel.tx);
+
+    // 6. OP_RETURN-salted 0x81 on tags-h256 keeps lock_time == 0 and passes Core consensus.
+    let mut acp_layout = test_lengths::tags_h256();
+    acp_layout.sighash_type = lygos_qsb::tags_v2::SIGHASH_ALL_ANYONECANPAY;
+    let acp = TagsH256Lock::from_key(&VaultKey([0x25; 32]), acp_layout).unwrap();
+    let acp_found = tags_h256::grind(
+        &acp,
+        &base_tx,
+        0,
+        100_000,
+        &SEED,
+        GrindSlot::AnyoneCanPaySequence,
+        &ctrl,
+        4,
+    )
+    .unwrap();
+    assert_eq!(acp_found.tx.lock_time, bitcoin::absolute::LockTime::ZERO);
+    let wit = acp
+        .assemble_witness(&acp_found.tx, 0, 100_000, &acp_found.sol)
+        .unwrap();
+    let mut signed = acp_found.tx.clone();
+    signed.input[0].witness = wit;
+    assert!(core(&signed, &acp.public().script_pubkey(), 100_000));
 }

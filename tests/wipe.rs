@@ -189,6 +189,42 @@ fn secret_temporaries_are_wiped_before_they_are_freed() {
             "tags-87 freed an unwiped copy of its secrets"
         );
     }
+
+    // Zero-RIPEMD OP_HASH256 Locks (`tags-79-h256-turbo` and `tags-87-h256`): deriving the vault,
+    // checking windows, and building signed tables must free zero unwiped scalar copies.
+    for (idx, h256_layout) in [
+        (15u8, lygos_qsb::kind::TagsH256Layout::turbo_79()),
+        (17u8, lygos_qsb::kind::TagsH256Layout::prod_87()),
+    ] {
+        let h256_key = VaultKey([idx; 32]);
+        let probe =
+            lygos_qsb::tags_h256::TagsH256Lock::from_key(&h256_key, h256_layout.clone()).unwrap();
+        let s0 = probe.scalars()[0];
+        let s_last = probe.scalars()[lygos_qsb::tags_h256::N_POOL - 1];
+        drop(probe);
+        let mut sk_msg = [0u8; 40];
+        sk_msg[..32].copy_from_slice(&h256_key.0);
+        sk_msg[32..].copy_from_slice(b"owner_sk");
+        let owner = U256::from_be_bytes(&lygos_qsb::sha256::sha256(&sk_msg)).reduce();
+        for scalar in [s0, s_last, owner] {
+            watch(&scalar);
+            assert_eq!(
+                freed_with_secrets(|| {
+                    let lock = lygos_qsb::tags_h256::TagsH256Lock::from_key(
+                        &h256_key,
+                        h256_layout.clone(),
+                    )
+                    .unwrap();
+                    drop(Zeroizing::new(predicate::signed_table(lock.scalars())));
+                    std::hint::black_box(lock.proven_script_pubkey().unwrap());
+                    drop(lock);
+                }),
+                0,
+                "{} freed an unwiped copy of its secrets",
+                h256_layout.kind_label
+            );
+        }
+    }
 }
 
 /// Deriving, proving and dropping a heap-boxed receive lock (`VaultLock::derive_receive`) leaves no
@@ -490,6 +526,137 @@ fn tags_v2_and_tags_87_jobs_and_witness_assembly_wipe_secrets() {
             }),
             0,
             "tags-87 witness assembly freed an unwiped secret or tag opening"
+        );
+    }
+}
+
+/// `tags-79-h256-turbo` and `tags-87-h256` vault derivation (`VaultLock::derive`), epoch and nonce
+/// jobs, and witness assembly wipe all secret scalars, `owner_sk`, tag openings, and job bytes on drop.
+#[test]
+fn tags_h256_jobs_and_witness_assembly_wipe_secrets() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, TxOut, Txid};
+    use lygos_qsb::job;
+    use lygos_qsb::kind::{Family, LockKind, VaultLock};
+    use lygos_qsb::spend::{EpochWidth, SearchSeed, SpendMode, SpendTemplate};
+    use lygos_qsb::Network;
+
+    let _one = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut spk = vec![0x00, 0x14];
+    spk.extend([0x33; 20]);
+    let out = TxOut {
+        value: Amount::from_sat(90_000),
+        script_pubkey: ScriptBuf::from_bytes(spk),
+    };
+    let funding = OutPoint {
+        txid: Txid::from_byte_array([0x1a; 32]),
+        vout: 0,
+    };
+    let seed = SearchSeed::saved([0x45; 32]);
+    let s21 = [0x62; 32];
+
+    for kind in [LockKind::Tags79H256Turbo, LockKind::Tags87H256] {
+        let VaultLock::TagsH256(probe) =
+            VaultLock::derive(&s21, Network::Mainnet, kind, 0).unwrap()
+        else {
+            unreachable!()
+        };
+        let tpl_epoch = SpendTemplate::new(Family::Pins, funding, 100_000, vec![out.clone()])
+            .unwrap()
+            .with_mode(SpendMode::TwoLevel)
+            .unwrap()
+            .with_width(EpochWidth::for_kind(kind));
+        let tpl_nonce =
+            SpendTemplate::new(Family::Pins, funding, 100_000, vec![out.clone()]).unwrap();
+        let ep = job::tags_h256_epoch_job(&probe, &tpl_epoch, &seed, 0).unwrap();
+        let keys = [
+            ep.keys[0],
+            ep.keys[ep.keys.len() - 1],
+            probe.scalars()[0],
+            probe.scalars()[lygos_qsb::tags_h256::N_POOL - 1],
+        ];
+        drop(ep);
+        drop(probe);
+        for k in keys {
+            watch(&k);
+            assert_eq!(
+                freed_with_secrets(|| {
+                    let VaultLock::TagsH256(lock) =
+                        VaultLock::derive(&s21, Network::Mainnet, kind, 0).unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    std::hint::black_box(lock.proven_script_pubkey().unwrap());
+                    let j_ep = job::tags_h256_epoch_job(&lock, &tpl_epoch, &seed, 0).unwrap();
+                    drop(std::hint::black_box(j_ep.to_bytes()));
+                    std::hint::black_box(j_ep.id());
+                    drop(j_ep);
+                    let j_n = job::tags_h256_nonce_job(&lock, &tpl_nonce, &seed).unwrap();
+                    drop(std::hint::black_box(j_n.to_bytes()));
+                    std::hint::black_box(j_n.id());
+                    drop(j_n);
+                    drop(lock);
+                }),
+                0,
+                "{kind} vault or job bytes freed an unwiped scalar"
+            );
+        }
+    }
+
+    // Witness assembly (owner_sk + deferred tag openings + Sigmas) wipes all secret temporaries.
+    let vk = VaultKey([0x75; 32]);
+    let lock =
+        lygos_qsb::tags_h256::TagsH256Lock::from_key(&vk, test_lengths::tags_h256()).unwrap();
+    let fu = lygos_qsb::spend::Funding::unverified(
+        funding,
+        TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: ScriptBuf::from_bytes(lock.public().script_pubkey()),
+        },
+    );
+    let tpl = SpendTemplate::for_kind(LockKind::Tags87H256, &fu, vec![out])
+        .unwrap()
+        .with_mode(SpendMode::TwoLevel)
+        .unwrap();
+    let base = tpl.tx_with(&[0u8; 32], 0);
+    let found = lygos_qsb::tags_h256::grind(
+        &lock,
+        &base,
+        0,
+        fu.amount(),
+        &[0x67; 32],
+        lygos_qsb::tags_v2::GrindSlot::Mode5LockTime,
+        &lygos_qsb::search::Control::new(),
+        2,
+    )
+    .unwrap();
+    let mut sk_msg = [0u8; 40];
+    sk_msg[..32].copy_from_slice(&vk.0);
+    sk_msg[32..].copy_from_slice(b"owner_sk");
+    let owner = U256::from_be_bytes(&lygos_qsb::sha256::sha256(&sk_msg)).reduce();
+    let tag_scalar = lock.scalars()[found.sol.tags[0]];
+    let unused_idx = (0..lygos_qsb::tags_h256::N_POOL)
+        .find(|i| !found.sol.entries.contains(i) && !found.sol.tags.contains(i))
+        .unwrap();
+    let unused_scalar = lock.scalars()[unused_idx];
+    for (label, secret) in [
+        ("owner_sk", owner),
+        ("tag_scalar", tag_scalar),
+        ("unused_scalar", unused_scalar),
+    ] {
+        watch(&secret);
+        assert_eq!(
+            freed_with_secrets(|| {
+                let w = lock
+                    .assemble_witness(&found.tx, 0, fu.amount(), &found.sol)
+                    .unwrap();
+                drop(std::hint::black_box(w));
+            }),
+            0,
+            "tags-h256 witness assembly freed an unwiped {label}"
         );
     }
 }

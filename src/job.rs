@@ -11,8 +11,9 @@
 //!    deleted from the script code of repetition i's first digest; with the fixed second digest it must find one.
 //! 4. pins aligned (dev): mode 1 with the AES nonce of [`crate::aes`] and the nonce output padded so the nonce starts
 //!    a block of the outputs. The same body as mode 1.
-//! 5. pins epoch (dev, `two-level`): one epoch, up to `2^32` tries (a search scans its first `2^24` for `tags-80-v2`,
-//!    `2^28` for other kinds, or `2^32` for a search started before narrower widths). hashOutputs is fixed (the
+//! 5. pins epoch (dev, `two-level`): one epoch, up to `2^32` tries (a search scans its first `2^20` for
+//!    `tags-79-h256-turbo`, `2^24` for `tags-80-v2`, `2^28` for other kinds, or `2^32` for a search started before
+//!    narrower widths). hashOutputs is fixed (the
 //!    epoch's salt); try j puts
 //!    the locktime `j ^ mask` into the last 32 bytes of each digest's preimage (hashOutputs' last 24, the locktime,
 //!    the hash type), the digests' slot. No nonce or hashOutputs is hashed per try.
@@ -36,6 +37,7 @@ use crate::script::push;
 use crate::sha256::{self, Sha256};
 use crate::spend::{epoch_mask, epoch_salt, SearchSeed, SpendMode, SpendTemplate};
 use crate::tags_87::Tags87Lock;
+use crate::tags_h256::TagsH256Lock;
 use crate::tags_v2::TagsV2Lock;
 use crate::tx::{
     bip143_preimage, legacy_digest, legacy_preimage, outputs_bytes, varint, SIGHASH_ALL,
@@ -84,8 +86,9 @@ pub enum Topology {
     /// Chain (`0`): position `i` checks `(D_{i+1}, D_i)` (`pins-80`, `mpins-80-dev`, `tags-80`).
     #[default]
     Chain,
-    /// Star (`1`): position `i` checks `(D_h, D_i)` against the shared hub `D_h` (`tags-80-v2` and future star
-    /// locks), with 4-neighbor dual-bank distinct-entry tracking on bank-tagged `kid`s.
+    /// Star (`1`): position `i` checks `(D_h, D_i)` against the shared hub `D_h` (`tags-80-v2`, `tags-87`,
+    /// `tags-79-h256-turbo`, and `tags-87-h256`), with 4-neighbor dual-bank distinct-entry tracking on bank-tagged
+    /// `kid`s.
     Star,
 }
 
@@ -1557,6 +1560,129 @@ pub fn tags_87_nonce_job(
     let outputs = Template::new(&outs, outs.len() - 32)?;
     let digests = tags_87_digest_templates(lock, &tx, tpl.amount, 40)?;
     let (windows, keys, kid, order) = tags_87_parts(lock)?;
+    Ok(Job {
+        windows,
+        keys,
+        kid,
+        body: Body::PinsNonce(PinsNonce {
+            prf,
+            topology: Topology::Star,
+            seed: *seed.expose(),
+            outputs,
+            digests,
+            order,
+        }),
+    })
+}
+
+/// Build the sorted signed `(keys, kid)` table for a single-bank `TagsH256Lock` (`168` signed keys,
+/// untagged `kid` so TV7 star-topology treats all entries as belonging to the single bank).
+/// Orders gates by `(d[i], Reverse(i))` so both `tags-79-h256-turbo` and `tags-87-h256` scan the
+/// Dual-52 `D_6` (`244 B`) gate first in the GPU/CPU hot loop.
+fn tags_h256_parts(lock: &TagsH256Lock) -> Result<PinsParts, QsbError> {
+    let p = lock.public();
+    let windows = p
+        .layout
+        .d
+        .iter()
+        .map(|d| Window::of(*d))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = Zeroizing::new(signed_table(lock.scalars()));
+    let (keys, kid) = split_table(&rows);
+    let mut order: Vec<u32> = (0..crate::tags_h256::H_GATES)
+        .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+        .collect();
+    order.sort_by_key(|&i| {
+        (
+            p.layout.d.get(i as usize).copied().unwrap_or(u8::MAX),
+            std::cmp::Reverse(i),
+        )
+    });
+    Ok((windows, keys, kid, order))
+}
+
+fn tags_h256_digest_templates(
+    lock: &TagsH256Lock,
+    tx: &Transaction,
+    amount: u64,
+    back: usize,
+) -> Result<Vec<Template>, QsbError> {
+    let p = lock.public();
+    let sh = u32::from(p.layout.sighash_type);
+    let mut digests = Vec::with_capacity(p.code_offsets.len());
+    for &off in &p.code_offsets {
+        let code = p.script.get(off..).unwrap_or_default();
+        let pre = bip143_preimage(tx, 0, code, amount, sh)?;
+        digests.push(Template::new(&pre, pre.len() - back)?);
+    }
+    Ok(digests)
+}
+
+/// Mode 5 for a `TagsH256Lock` (`tags-79-h256-turbo` or `tags-87-h256`) and a `two-level` spend
+/// template: full 9-gate star-topology job (`D_0..D_9`, 9 windows, `order` starting with Dual-52
+/// `D_6` then `D_0`, `168` signed keys, `topology = Star`).
+pub fn tags_h256_epoch_job(
+    lock: &TagsH256Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    epoch: u64,
+) -> Result<Job, QsbError> {
+    tpl.expect_family(Family::Pins)?;
+    if tpl.mode() != SpendMode::TwoLevel {
+        return Err(QsbError::Job(
+            "an epoch job is for a two-level spend".into(),
+        ));
+    }
+    let tx = tpl.tx_with(&epoch_salt(seed.expose(), epoch), 0);
+    let p = lock.public();
+    let sh = u32::from(p.layout.sighash_type);
+    let first_off = p.code_offsets.first().copied().unwrap_or(0);
+    let pre = bip143_preimage(
+        &tx,
+        0,
+        p.script.get(first_off..).unwrap_or_default(),
+        tpl.amount,
+        sh,
+    )?;
+    let mut value = [0u8; 32];
+    value.copy_from_slice(pre.get(pre.len() - 32..).unwrap_or(&[0; 32]));
+    let digests = tags_h256_digest_templates(lock, &tx, tpl.amount, 32)?;
+    let (windows, keys, kid, order) = tags_h256_parts(lock)?;
+    Ok(Job {
+        windows,
+        keys,
+        kid,
+        body: Body::PinsEpoch(PinsEpoch {
+            topology: Topology::Star,
+            value,
+            mask: epoch_mask(seed.expose(), epoch),
+            digests,
+            order,
+        }),
+    })
+}
+
+/// Mode 1 (or Mode 4) for a `TagsH256Lock` (`tags-79-h256-turbo` or `tags-87-h256`) and a `fresh`
+/// / `fresh-aligned` spend template: full 9-gate star-topology job (`D_0..D_9`, 9 windows, `168`
+/// signed keys, `topology = Star`).
+pub fn tags_h256_nonce_job(
+    lock: &TagsH256Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+) -> Result<Job, QsbError> {
+    tpl.expect_family(Family::Pins)?;
+    let prf = match tpl.mode() {
+        SpendMode::Fresh => NoncePrf::Sha256,
+        SpendMode::FreshAligned => NoncePrf::AesXor,
+        SpendMode::TwoLevel => {
+            return Err(QsbError::Job("a two-level spend runs epoch jobs".into()))
+        }
+    };
+    let tx = tpl.tx(&[0u8; 32]);
+    let outs = outputs_bytes(&tx.output);
+    let outputs = Template::new(&outs, outs.len() - 32)?;
+    let digests = tags_h256_digest_templates(lock, &tx, tpl.amount, 40)?;
+    let (windows, keys, kid, order) = tags_h256_parts(lock)?;
     Ok(Job {
         windows,
         keys,

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::legacy::LegacyLock;
 use crate::pins::PinsLock;
 use crate::tags_87::Tags87Lock;
+use crate::tags_h256::TagsH256Lock;
 use crate::tags_v2::TagsV2Lock;
 use crate::{Network, QsbError};
 
@@ -54,17 +55,31 @@ pub enum LockKind {
     /// `2^-82.183` unconditional all-18-key peeling (`2^-86.994` matched-key) forgery bound. See `crate::tags_87`.
     #[serde(rename = "tags-87")]
     Tags87,
+    /// `tags-79-h256-turbo`: Zero-RIPEMD Turbo Lock (`N=84`, `H=9`, `g=5`, `D = [58, 59×5, 58, 59×2]`),
+    /// `OP_HASH256` 32-byte openings + `OP_SHA256` 32-byte deferred tags, `3,111 B / 201 ops`, `~10.88M` expected
+    /// tries, `EpochWidth::Bits20`, `2^-78.854` unconditional all-18-key (`2^-78.994` matched-key) in-flight /
+    /// `~124.8 b` Grover preimage resistance. See `crate::tags_h256`.
+    #[serde(rename = "tags-79-h256-turbo")]
+    Tags79H256Turbo,
+    /// `tags-87-h256`: Zero-RIPEMD Standard+ Lock (`N=84`, `H=9`, `g=5`, `D = [58, 59×5, 57, 59×2]`),
+    /// `OP_HASH256` 32-byte openings + `OP_SHA256` 32-byte deferred tags, `3,111 B / 201 ops`,
+    /// `EpochWidth::Bits28`, `2^-82.183` unconditional all-18-key peeling (`2^-86.994` matched-key) in-flight /
+    /// `~124.8 b` Grover preimage resistance. See `crate::tags_h256`.
+    #[serde(rename = "tags-87-h256")]
+    Tags87H256,
 }
 
 impl LockKind {
     /// Every kind.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Legacy124,
         Self::Pins80,
         Self::Mpins80Dev,
         Self::Tags80,
         Self::Tags80V2,
         Self::Tags87,
+        Self::Tags79H256Turbo,
+        Self::Tags87H256,
     ];
 
     /// The id: `<family>-<level>`.
@@ -76,6 +91,8 @@ impl LockKind {
             Self::Tags80 => "tags-80",
             Self::Tags80V2 => "tags-80-v2",
             Self::Tags87 => "tags-87",
+            Self::Tags79H256Turbo => "tags-79-h256-turbo",
+            Self::Tags87H256 => "tags-87-h256",
         }
     }
 
@@ -94,22 +111,30 @@ impl LockKind {
     pub fn family(self) -> Family {
         match self {
             Self::Legacy124 => Family::Legacy,
-            Self::Pins80 | Self::Mpins80Dev | Self::Tags80 | Self::Tags80V2 | Self::Tags87 => {
-                Family::Pins
-            }
+            Self::Pins80
+            | Self::Mpins80Dev
+            | Self::Tags80
+            | Self::Tags80V2
+            | Self::Tags87
+            | Self::Tags79H256Turbo
+            | Self::Tags87H256 => Family::Pins,
         }
     }
 
     /// Whether this kind can make a receive vault (derivation spec v1, section 2.1): Standard (`tags-80`) only.
     /// Legacy (`legacy-124`) has no Bitcoin address, retired SegWit kinds (`pins-80`, `mpins-80-dev`) make no new
-    /// vaults, and `tags-80-v2` / `tags-87` are explicitly refused under receive-v1 until a dedicated receive spec
-    /// defines their receive branch.
+    /// vaults, and `tags-80-v2` / `tags-87` / `tags-79-h256-turbo` / `tags-87-h256` are explicitly refused under
+    /// receive-v1 until a dedicated receive spec defines their receive branch.
     pub fn supports_receive(self) -> bool {
         match self {
             Self::Tags80 => true,
-            Self::Legacy124 | Self::Pins80 | Self::Mpins80Dev | Self::Tags80V2 | Self::Tags87 => {
-                false
-            }
+            Self::Legacy124
+            | Self::Pins80
+            | Self::Mpins80Dev
+            | Self::Tags80V2
+            | Self::Tags87
+            | Self::Tags79H256Turbo
+            | Self::Tags87H256 => false,
         }
     }
 
@@ -156,6 +181,10 @@ impl LockKind {
             Self::Tags80V2 => Layout::TagsV2(TagsV2Layout::opt_v2()),
             // Standard+ Lock (`opt-87-1b-n84-d6d0`): single-bank N=84, deferred g=5, star-topology.
             Self::Tags87 => Layout::Tags87(Tags87Layout::prod()),
+            // Zero-RIPEMD Turbo Lock (`tags-79-h256-turbo`): single-bank N=84, OP_HASH256 + OP_SHA256.
+            Self::Tags79H256Turbo => Layout::TagsH256(TagsH256Layout::turbo_79()),
+            // Zero-RIPEMD Standard+ Lock (`tags-87-h256`): single-bank N=84, OP_HASH256 + OP_SHA256.
+            Self::Tags87H256 => Layout::TagsH256(TagsH256Layout::prod_87()),
         }
     }
 }
@@ -226,6 +255,18 @@ impl LockKind {
                 crate::tags_87::Tags87Public::for_layout(layout, coms, [2; 33], &[1; 32])?
                     .spend_vsize_with(output_scripts, nonce_script_len)
             }
+            Layout::TagsH256(layout) => {
+                let coms: Vec<[u8; 32]> = (1u32..=u32::try_from(crate::tags_h256::N_POOL)
+                    .unwrap_or(0))
+                    .map(|n| {
+                        let mut com = [0u8; 32];
+                        com[..4].copy_from_slice(&n.to_be_bytes());
+                        com
+                    })
+                    .collect();
+                crate::tags_h256::TagsH256Public::for_layout(layout, coms, [2; 33], &[1; 32])?
+                    .spend_vsize_with(output_scripts, nonce_script_len)
+            }
         })
     }
 }
@@ -249,6 +290,8 @@ pub enum VaultLock {
     TagsV2(Box<TagsV2Lock>),
     /// Standard+ Lock (`tags-87`).
     Tags87(Box<Tags87Lock>),
+    /// Zero-RIPEMD `OP_HASH256` Lock (`tags-79-h256-turbo`, `tags-87-h256`).
+    TagsH256(Box<TagsH256Lock>),
 }
 
 impl VaultLock {
@@ -270,11 +313,15 @@ impl VaultLock {
                 Self::TagsV2(Box::new(TagsV2Lock::derive(slip21, network, index)?))
             }
             LockKind::Tags87 => Self::Tags87(Box::new(Tags87Lock::derive(slip21, network, index)?)),
+            LockKind::Tags79H256Turbo | LockKind::Tags87H256 => Self::TagsH256(Box::new(
+                TagsH256Lock::derive(slip21, network, kind, index)?,
+            )),
         })
     }
 
     /// Receive vault `index` of `kind` from the wallet's SLIP-21 key. Standard (`tags-80`) only; refuses any kind
-    /// where [`LockKind::supports_receive`] is false (including `tags-80-v2` and `tags-87`).
+    /// where [`LockKind::supports_receive`] is false (including `tags-80-v2`, `tags-87`, `tags-79-h256-turbo`, and
+    /// `tags-87-h256`).
     pub fn derive_receive(
         slip21: &[u8; 32],
         network: Network,
@@ -289,7 +336,9 @@ impl VaultLock {
             | LockKind::Pins80
             | LockKind::Mpins80Dev
             | LockKind::Tags80V2
-            | LockKind::Tags87 => Err(QsbError::Setup(format!(
+            | LockKind::Tags87
+            | LockKind::Tags79H256Turbo
+            | LockKind::Tags87H256 => Err(QsbError::Setup(format!(
                 "{kind} does not support receive vaults"
             ))),
         }
@@ -302,6 +351,7 @@ impl VaultLock {
             Self::Pins(p) => p.public().script_pubkey(),
             Self::TagsV2(v2) => v2.public().script_pubkey(),
             Self::Tags87(v) => v.public().script_pubkey(),
+            Self::TagsH256(v) => v.public().script_pubkey(),
         }
     }
 
@@ -312,20 +362,22 @@ impl VaultLock {
             Self::Pins(p) => p.public().script_hash(),
             Self::TagsV2(v2) => v2.public().script_hash(),
             Self::Tags87(v) => v.public().script_hash(),
+            Self::TagsH256(v) => v.public().script_hash(),
         }
     }
 
     /// The scriptPubKey a funding may pay, checked before anything is built or signed: for a SegWit vault the proven
     /// script rebuilt from the lock's own commitments and key, compared byte for byte with the witness script and its
     /// P2WSH output ([`PinsLock::proven_script_pubkey`], [`TagsV2Lock::proven_script_pubkey`],
-    /// [`Tags87Lock::proven_script_pubkey`]); a kind with no proven script (`mpins-80-dev`) is refused. Legacy pays
-    /// its own bare script.
+    /// [`Tags87Lock::proven_script_pubkey`], [`TagsH256Lock::proven_script_pubkey`]); a kind with no proven script
+    /// (`mpins-80-dev`) is refused. Legacy pays its own bare script.
     pub fn funding_script_pubkey(&self) -> Result<Vec<u8>, QsbError> {
         match self {
             Self::Legacy(l) => Ok(l.public().script.clone()),
             Self::Pins(p) => p.proven_script_pubkey().map(|spk| spk.to_vec()),
             Self::TagsV2(v2) => v2.proven_script_pubkey().map(|spk| spk.to_vec()),
             Self::Tags87(v) => v.proven_script_pubkey().map(|spk| spk.to_vec()),
+            Self::TagsH256(v) => v.proven_script_pubkey().map(|spk| spk.to_vec()),
         }
     }
 }
@@ -496,7 +548,7 @@ pub struct Tags87Layout {
 }
 
 impl Tags87Layout {
-    /// Production `tags-87` (`2,103 B`, `201 ops`, `87.05`-bit PQ, `mu = 1`, `SIGHASH_ALL`).
+    /// Production `tags-87` (`2,103 B`, `201 ops`, `2^-82.183` all-18-key / `2^-86.994` matched, `mu = 1`, `SIGHASH_ALL`).
     pub const fn prod() -> Self {
         Self {
             kind_label: "tags-87",
@@ -539,6 +591,112 @@ impl Tags87Layout {
     }
 }
 
+/// Zero-RIPEMD `OP_HASH256` Lock (`tags-79-h256-turbo` and `tags-87-h256`) layout parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagsH256Layout {
+    /// The family's word in the derivation label (`"tags-79-h256-turbo"` or `"tags-87-h256"`).
+    pub kind_label: &'static str,
+    /// The level's word in the derivation label (`"79"`, `"87"`, or `"test"` in test builds).
+    pub level: &'static str,
+    /// Exact DER lengths `d_0 .. d_8` for Gates `0..8`.
+    pub d: [u8; crate::tags_h256::H_GATES],
+    /// Trailing truthy push size in bytes (`18` = `PUSH(17)`).
+    pub pad_bytes: usize,
+    /// Sighash byte committed in PQSB openings (`0x01` or `0x81`).
+    pub sighash_type: u8,
+}
+
+impl TagsH256Layout {
+    /// Production `tags-79-h256-turbo` (`3,111 B`, `201 ops`, `D = [58, 59×5, 58, 59×2]`,
+    /// `~10.88M` expected tries, `2^-78.854` all-18-key / `2^-78.994` matched, `~124.8 b` Grover,
+    /// `EpochWidth::Bits20`, `SIGHASH_ALL`).
+    pub const fn turbo_79() -> Self {
+        Self {
+            kind_label: "tags-79-h256-turbo",
+            level: "79",
+            d: crate::tags_h256::LIMITS_79_TURBO,
+            pad_bytes: crate::tags_h256::PAD_BYTES,
+            sighash_type: crate::tx::SIGHASH_ALL,
+        }
+    }
+
+    /// Production `tags-79-h256-turbo` with `SIGHASH_ALL | ANYONECANPAY` (`0x81`).
+    pub const fn turbo_79_anyonecanpay() -> Self {
+        Self {
+            sighash_type: crate::tags_v2::SIGHASH_ALL_ANYONECANPAY,
+            ..Self::turbo_79()
+        }
+    }
+
+    /// Production `tags-87-h256` (`3,111 B`, `201 ops`, `D = [58, 59×5, 57, 59×2]`,
+    /// `2^-82.183` all-18-key / `2^-86.994` matched, `~124.8 b` Grover, `EpochWidth::Bits28`, `SIGHASH_ALL`).
+    pub const fn prod_87() -> Self {
+        Self {
+            kind_label: "tags-87-h256",
+            level: "87",
+            d: crate::tags_h256::LIMITS_87,
+            pad_bytes: crate::tags_h256::PAD_BYTES,
+            sighash_type: crate::tx::SIGHASH_ALL,
+        }
+    }
+
+    /// Production `tags-87-h256` with `SIGHASH_ALL | ANYONECANPAY` (`0x81`).
+    pub const fn prod_87_anyonecanpay() -> Self {
+        Self {
+            sighash_type: crate::tags_v2::SIGHASH_ALL_ANYONECANPAY,
+            ..Self::prod_87()
+        }
+    }
+
+    /// Fast CI test layout (`d = [58, 59×8]`, `3,111 B / 201 ops`, zero `[64..=73]` dead-zone hits).
+    #[cfg(any(test, feature = "test-lengths"))]
+    pub const fn test_layout() -> Self {
+        Self {
+            level: "test",
+            d: [58, 59, 59, 59, 59, 59, 59, 59, 59],
+            ..Self::prod_87()
+        }
+    }
+
+    /// Tightest gate index evaluated in the hot loop alongside Hub `D_9`. Prefers `D_6` (`244 B`,
+    /// `mod 64 = 52`) on ties so both `tags-79-h256-turbo` and `tags-87-h256` hit the Dual-52 floor.
+    pub fn tight_gate(&self) -> usize {
+        if self.d[crate::tags_h256::TIGHT_GATE] <= *self.d.iter().min().unwrap_or(&59) {
+            crate::tags_h256::TIGHT_GATE
+        } else {
+            self.d
+                .iter()
+                .enumerate()
+                .min_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
+                .map_or(crate::tags_h256::TIGHT_GATE, |(i, _)| i)
+        }
+    }
+
+    /// Secondary tight gate (`D_0` at `d = 58`), checked before computing the remaining 7 digests.
+    pub fn second_gate(&self) -> Option<usize> {
+        let tg = self.tight_gate();
+        if tg != crate::tags_h256::SECOND_GATE && self.d[crate::tags_h256::SECOND_GATE] < 59 {
+            Some(crate::tags_h256::SECOND_GATE)
+        } else {
+            self.d
+                .iter()
+                .enumerate()
+                .filter(|&(i, &v)| i != tg && v < 59)
+                .min_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
+                .map(|(i, _)| i)
+        }
+    }
+
+    /// Default two-level epoch width for this layout (`Bits20` for `tags-79-h256-turbo`, `Bits28` otherwise).
+    pub fn epoch_width(&self) -> crate::spend::EpochWidth {
+        if self.kind_label == "tags-79-h256-turbo" || self.d == crate::tags_h256::LIMITS_79_TURBO {
+            crate::spend::EpochWidth::Bits20
+        } else {
+            crate::spend::EpochWidth::Bits28
+        }
+    }
+}
+
 /// A kind's layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Layout {
@@ -550,6 +708,8 @@ pub enum Layout {
     TagsV2(TagsV2Layout),
     /// Standard+ Lock (`tags-87`).
     Tags87(Tags87Layout),
+    /// Zero-RIPEMD `OP_HASH256` Lock (`tags-79-h256-turbo`, `tags-87-h256`).
+    TagsH256(TagsH256Layout),
 }
 
 impl Layout {
@@ -560,6 +720,7 @@ impl Layout {
             Self::Pins(p) => (p.kind_label, p.level),
             Self::TagsV2(v) => (v.kind_label, v.level),
             Self::Tags87(v) => (v.kind_label, v.level),
+            Self::TagsH256(v) => (v.kind_label, v.level),
         }
     }
 }
@@ -569,7 +730,7 @@ impl Layout {
 /// production build enables.
 #[cfg(any(test, feature = "test-lengths"))]
 pub mod test_lengths {
-    use super::{LegacyLayout, PinRule, PinsLayout, Tags87Layout, TagsV2Layout};
+    use super::{LegacyLayout, PinRule, PinsLayout, Tags87Layout, TagsH256Layout, TagsV2Layout};
 
     /// Legacy 124's sizes, every T at 59 bytes.
     pub fn legacy() -> LegacyLayout {
@@ -657,6 +818,12 @@ pub mod test_lengths {
             ..Tags87Layout::prod()
         }
     }
+
+    /// Zero-RIPEMD `OP_HASH256` Lock (`tags-87-h256`) at test lengths: `d = [58, 59, 59, 59, 59, 59, 59, 59, 59]`
+    /// (`3,111 B / 201 ops`, zero `[64..=73]` dead-zone hits, `~30k` tries / `< 1 ms` on CPU).
+    pub fn tags_h256() -> TagsH256Layout {
+        TagsH256Layout::test_layout()
+    }
 }
 
 #[cfg(test)]
@@ -696,6 +863,7 @@ mod tests {
                         VaultLock::Pins(p) => p.public().spend_vsize(&outputs),
                         VaultLock::TagsV2(v2) => v2.public().spend_vsize(&outputs),
                         VaultLock::Tags87(v) => v.public().spend_vsize(&outputs),
+                        VaultLock::TagsH256(v) => v.public().spend_vsize(&outputs),
                     };
                     assert_eq!(
                         kind.spend_vsize_bound(&outputs).unwrap(),

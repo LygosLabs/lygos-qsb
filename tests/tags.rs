@@ -215,7 +215,9 @@ fn derive_case(c: &Value) -> PinsLock {
         "tags-test" => test_lengths::tags(),
         _ => match LockKind::from_id(id).unwrap().layout() {
             Layout::Pins(l) => l,
-            Layout::Legacy(_) | Layout::TagsV2(_) | Layout::Tags87(_) => panic!("a pins layout"),
+            Layout::Legacy(_) | Layout::TagsV2(_) | Layout::Tags87(_) | Layout::TagsH256(_) => {
+                panic!("a pins layout")
+            }
         },
     };
     let index = u32::try_from(c["index"].as_u64().unwrap()).unwrap();

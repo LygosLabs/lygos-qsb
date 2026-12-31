@@ -92,6 +92,7 @@ pub mod sha256;
 pub mod spend;
 pub mod tags;
 pub mod tags_87;
+pub mod tags_h256;
 pub mod tags_v2;
 pub mod tx;
 pub mod u256;

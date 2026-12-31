@@ -1,7 +1,6 @@
 //! Standard+ Lock (`tags-87`, `opt-87-1b-n84-d6d0`): post-quantum single-sig P2WSH with
-//! Lean-certified `2^-82.183` unconditional all-18-key peeling (`2^-86.994` matched-key, design
-//! target `87.05` bits) forgery bound (`2,103 B <= 3,600 B`, `201 / 201` consensus ops, `54`
-//! witness items, `1,142 vB` spend).
+//! Lean-certified `2^-82.183` unconditional all-18-key peeling (`2^-86.994` matched-key) forgery
+//! bound (`2,103 B <= 3,600 B`, `201 / 201` consensus ops, `54` witness items, `1,142 vB` spend).
 //!
 //! Combines:
 //! - Single-bank commitment pool (`N = 84` `PUSH(20)`s, zero `OP_IF`/`OP_ELSE`/`OP_ENDIF` branching,
@@ -56,7 +55,7 @@ pub const H_GATES: usize = 9;
 pub const G_TAGS: usize = 5;
 /// Trailing truthy push size (`PUSH(17)` = `1 + 17 = 18 B`) aligning both `D_6` and `D_9` to `mod 64 = 52`.
 pub const PAD_BYTES: usize = 18;
-/// Production window limits `[d_0 .. d_8]` (`87.0508` bits PQ, zero `[64..=73]` dead-zone hits).
+/// Production window limits `[d_0 .. d_8]` (`2^-82.183` all-18-key / `2^-86.994` matched, zero `[64..=73]` dead-zone hits).
 pub const LIMITS: [u8; H_GATES] = [58, 59, 59, 59, 59, 59, 57, 59, 59];
 /// Tightest gate (`d = 57` at `D_6`, `244 B`, `mod 64 = 52`).
 pub const TIGHT_GATE: usize = 6;
@@ -126,7 +125,7 @@ fn derive_scalars(seed: &[u8; 32]) -> Result<Zeroizing<Vec<U256>>, QsbError> {
         .overflowing_sub(&U256::ONE)
         .0;
 
-    let mut cells: Vec<usize> = (0..N_POOL).collect();
+    let mut cells = Zeroizing::new(core::array::from_fn::<usize, N_POOL, _>(|i| i));
     for i in (1..N_POOL).rev() {
         let mut msg = Zeroizing::new([0u8; 40]);
         msg[..32].copy_from_slice(seed);

@@ -921,11 +921,15 @@ fn check_jobs() -> Result<Vec<Job>, QsbError> {
         VaultLock::Pins(pins),
         VaultLock::TagsV2(tags_v2),
         VaultLock::Tags87(plus),
+        VaultLock::TagsH256(turbo79),
+        VaultLock::TagsH256(h256_87),
         VaultLock::Legacy(legacy),
     ) = (
         vault(LockKind::Tags80)?,
         vault(LockKind::Tags80V2)?,
         vault(LockKind::Tags87)?,
+        vault(LockKind::Tags79H256Turbo)?,
+        vault(LockKind::Tags87H256)?,
         vault(LockKind::Legacy124)?,
     )
     else {
@@ -947,6 +951,8 @@ fn check_jobs() -> Result<Vec<Job>, QsbError> {
         job::pins_epoch_job(&pins, &epoch, &seed, 0)?,
         job::tags_v2_epoch_job(&tags_v2, &epoch, &seed, 0)?,
         job::tags_87_epoch_job(&plus, &epoch, &seed, 0)?,
+        job::tags_h256_epoch_job(&turbo79, &epoch, &seed, 0)?,
+        job::tags_h256_epoch_job(&h256_87, &epoch, &seed, 0)?,
         job::legacy_nonce_job(&legacy, &old, &seed)?,
         job::legacy_subset_job(&legacy, &old.tx(&[0x51; 32]), 1, &[])?.0,
     ];

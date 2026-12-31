@@ -8,10 +8,11 @@
 //! scriptSig under consensus (a padded number still passes there), which changes the txid and not the outpoint
 //! spent: track a legacy spend by the vault's funding outpoint, never by txid alone.
 
+use bitcoin::hashes::{sha256, sha256d, Hash};
 use bitcoin::Transaction;
 
 use crate::interp::{verify_input, Flags};
-use crate::kind::{Family, PinRule, PinsLayout, Tags87Layout, TagsV2Layout};
+use crate::kind::{Family, PinRule, PinsLayout, Tags87Layout, TagsH256Layout, TagsV2Layout};
 use crate::legacy::{Lab, LegacyPublic};
 use crate::pins::{
     arrangements_allowed, check_disclosure, layout_arrangements, PinsPublic,
@@ -20,6 +21,7 @@ use crate::pins::{
 use crate::script::{decode_num, is_minimal_push, num, tokenize};
 use crate::spend::{check_shape_as, check_shape_paying, check_value, Funding, SpendMode};
 use crate::tags_87::Tags87Public;
+use crate::tags_h256::TagsH256Public;
 use crate::tags_v2::TagsV2Public;
 use crate::QsbError;
 
@@ -719,6 +721,181 @@ pub fn verify_tags_87(
     tx: &Transaction,
 ) -> Result<[u8; 32], QsbError> {
     verify_tags_87_as(p, funding, tx, SpendMode::Fresh)
+}
+
+/// What `tx`'s witness discloses for a zero-RIPEMD `tags-79-h256-turbo` / `tags-87-h256` spend.
+pub fn tags_h256_disclosure(tx: &Transaction) -> Result<Disclosure, QsbError> {
+    tags_87_disclosure(tx)
+}
+
+/// The sign each position of `tx`'s `tags-79-h256-turbo` / `tags-87-h256` witness takes over
+/// star-topology digests `(D_i, D_9)`.
+pub fn tags_h256_signs(
+    layout: &TagsH256Layout,
+    tx: &Transaction,
+    amount: u64,
+) -> Result<Vec<i8>, QsbError> {
+    let w: Vec<&[u8]> = tx
+        .input
+        .first()
+        .map_or_default(|i| i.witness.iter().collect());
+    let Some((script, items)) = w.split_last() else {
+        return Err(QsbError::Gate("no witness".into()));
+    };
+    tags_87_disclosure_of(items)?;
+    let mut codes = vec![0usize];
+    codes.extend(crate::script::separators_after(script)?);
+    if codes.len() != crate::tags_h256::H_GATES + 1 {
+        return Err(QsbError::Gate("a separator per position".into()));
+    }
+    let dig = codes
+        .iter()
+        .map(|at| {
+            let code = script.get(*at..).unwrap_or_default();
+            crate::tx::bip143_digest(tx, 0, code, amount, u32::from(layout.sighash_type))
+        })
+        .collect::<Result<Vec<[u8; 32]>, QsbError>>()?;
+    let Some(z_hub) = dig.get(crate::tags_h256::H_GATES) else {
+        return Err(QsbError::Gate("missing hub digest".into()));
+    };
+    let mut signs = Vec::with_capacity(crate::tags_h256::H_GATES);
+    for (i, &(si, ti, ai, bi)) in crate::tags_87::WITNESS_POSITIONS.iter().enumerate() {
+        let (Some(&opening), Some(&t), Some(&a), Some(&b)) =
+            (items.get(si), items.get(ti), items.get(ai), items.get(bi))
+        else {
+            return Err(QsbError::Gate(format!("gate {i}: item missing")));
+        };
+        let s = opening_scalar(opening)
+            .ok_or_else(|| QsbError::Gate(format!("gate {i}: the opening isn't DER")))?;
+        let Some(zi) = dig.get(i) else {
+            return Err(QsbError::Gate("gate digest".into()));
+        };
+        let mut taken = Vec::new();
+        for e in [1i8, -1] {
+            if let Some((te, ae, be)) =
+                crate::tags_v2::predicate_items_sighash(z_hub, zi, &s, e, layout.sighash_type)?
+            {
+                if te.as_slice() == t && ae.as_slice() == a && be.as_slice() == b {
+                    taken.push(e);
+                }
+            }
+        }
+        let [e] = taken.as_slice() else {
+            return Err(QsbError::Gate(format!(
+                "gate {i}: the items are neither sign's"
+            )));
+        };
+        signs.push(*e);
+    }
+    Ok(signs)
+}
+
+/// Whether `tx`'s `tags-79-h256-turbo` / `tags-87-h256` witness discloses exactly `picks`
+/// (`(entry, sign)` for gates `0..9`) with exact `mu == 1`.
+pub fn tags_h256_discloses_picks(
+    layout: &TagsH256Layout,
+    tx: &Transaction,
+    amount: u64,
+    picks: &[(usize, i8)],
+) -> bool {
+    let entries: Vec<usize> = picks.iter().map(|(j, _)| *j).collect();
+    let signs: Vec<i8> = picks.iter().map(|(_, e)| *e).collect();
+    let Ok(seen) = tags_h256_disclosure(tx) else {
+        return false;
+    };
+    let Ok((w_nums, tags)) = crate::tags_h256::check_disclosure(&entries) else {
+        return false;
+    };
+    seen.numbers == w_nums
+        && seen.entries == entries
+        && seen.tags == tags
+        && tags_h256_signs(layout, tx, amount).is_ok_and(|s| s == signs)
+}
+
+/// Verify a zero-RIPEMD `tags-79-h256-turbo` / `tags-87-h256` spend in `mode`: shape, funding,
+/// standardness, exact `mu == 1`, explicit 32-byte `OP_HASH256` opening + 32-byte `OP_SHA256`
+/// deferred tag checks, consensus, and policy. Returns the nonce/salt.
+pub fn verify_tags_h256_as(
+    p: &TagsH256Public,
+    funding: &Funding,
+    tx: &Transaction,
+    mode: SpendMode,
+) -> Result<[u8; 32], QsbError> {
+    let nonce = check_shape_as(tx, Family::Pins, funding.outpoint(), mode)?;
+    let spk = p.script_pubkey();
+    check_funding(&spk, funding, tx)?;
+    let w: Vec<&[u8]> = tx
+        .input
+        .first()
+        .map_or_default(|i| i.witness.iter().collect());
+    let Some((script, items)) = w.split_last() else {
+        return Err(QsbError::Gate("no witness".into()));
+    };
+    if *script != p.script.as_slice() {
+        return Err(QsbError::Gate(
+            "the witness script is not the vault's".into(),
+        ));
+    }
+    crate::tags_h256::assert_zero_ripemd(script)?;
+    crate::tags_87::check_witness_standard(script, items)?;
+    let Disclosure { entries, tags, .. } = tags_87_disclosure_of(items)?;
+    let entries_arr: [usize; crate::tags_h256::H_GATES] = entries
+        .as_slice()
+        .try_into()
+        .map_err(|_| QsbError::Gate("tags-h256 entry count".into()))?;
+    let tags_arr: [usize; crate::tags_h256::G_TAGS] = tags
+        .as_slice()
+        .try_into()
+        .map_err(|_| QsbError::Gate("tags-h256 tag count".into()))?;
+    let left = crate::tags_h256::arrangements_cap2(&entries_arr, &tags_arr);
+    if left != 1 {
+        return Err(QsbError::Gate(format!(
+            "tags-h256 disclosure leaves {left} arrangements (2 means 2 or more), not exactly one"
+        )));
+    }
+    // Verify 32-byte OP_HASH256 openings against pool commitments.
+    for (i, &(si, _, _, _)) in crate::tags_87::WITNESS_POSITIONS.iter().enumerate() {
+        let Some(&opening) = items.get(si) else {
+            return Err(QsbError::Gate(format!("gate {i}: missing opening")));
+        };
+        let Some(&entry) = entries_arr.get(i) else {
+            return Err(QsbError::Gate(format!("gate {i}: missing entry")));
+        };
+        let Some(expected_com) = p.coms.get(entry) else {
+            return Err(QsbError::Gate(format!("gate {i}: entry out of range")));
+        };
+        if sha256d::Hash::hash(opening).to_byte_array() != *expected_com {
+            return Err(QsbError::Gate(format!(
+                "gate {i}: OP_HASH256 opening does not match commitment"
+            )));
+        }
+    }
+    // Verify 32-byte OP_SHA256 deferred tags (W[33..=37] hold tag_4..tag_0 in reverse order).
+    for (j, &t_idx) in tags_arr.iter().enumerate() {
+        let Some(&tag_pre) = items.get(37 - j) else {
+            return Err(QsbError::Gate(format!("tag {j}: missing witness item")));
+        };
+        let Some(expected_com) = p.coms.get(t_idx) else {
+            return Err(QsbError::Gate(format!("tag {j}: index out of range")));
+        };
+        if tag_pre.len() != 32 || sha256::Hash::hash(tag_pre).to_byte_array() != *expected_com {
+            return Err(QsbError::Gate(format!(
+                "tag {j}: OP_SHA256 preimage does not match 32-byte commitment"
+            )));
+        }
+    }
+    run(tx, &spk, funding.amount(), Flags::CONSENSUS, "consensus")?;
+    run(tx, &spk, funding.amount(), Flags::STANDARD, "policy")?;
+    Ok(nonce)
+}
+
+/// Verify a `fresh` zero-RIPEMD `tags-79-h256-turbo` / `tags-87-h256` spend.
+pub fn verify_tags_h256(
+    p: &TagsH256Public,
+    funding: &Funding,
+    tx: &Transaction,
+) -> Result<[u8; 32], QsbError> {
+    verify_tags_h256_as(p, funding, tx, SpendMode::Fresh)
 }
 
 /// A legacy spend of the vault's `funding`: shape, money, canonical items, consensus and the standard rules that
