@@ -31,6 +31,8 @@ truncation inequality
 | `tags-88-v2` (88b) | `2^28` | `< 589613 / (10^6 · 2^32)  < 2^-32.762` | `< 1.01854` (`< 0.027` bits; exact `0.0265`) | `< 1.0369` (`< 0.053` bits) |
 | `tags-87` (87b)    | `2^28` | `< 3579517 / (10^6 · 2^32) < 2^-30.160` | `< 1.117`  (`< 0.160` bits; exact `0.1584`) | `< 1.224`  (`< 0.292` bits) |
 | `tags-87` (87b)    | `2^24` | `< 3579517 / (10^6 · 2^32) < 2^-30.160` | `< 1.0071` (`< 0.011` bits; exact `0.0101`) | `< 1.014`  (`< 0.021` bits) |
+| `tags-87-h256`     | `2^28` | `< 3579517 / (10^6 · 2^32) < 2^-30.160` | `< 1.117`  (`< 0.160` bits; exact `0.1584`) | `< 1.224`  (`< 0.292` bits) |
+| `tags-87-h256`     | `2^24` | `< 3579517 / (10^6 · 2^32) < 2^-30.160` | `< 1.0071` (`< 0.011` bits; exact `0.0101`) | `< 1.014`  (`< 0.021` bits) |
 | `tags-79-h256-turbo` | `2^20` | `< 9163564 / (10^4 · 2^32) < 2^-22.160` | `< 1.117` (`< 0.160` bits; exact `0.1584`) | `< 1.224` (`< 0.292` bits) |
 | `tags-79-h256-turbo` | `2^22` | `< 9163564 / (10^4 · 2^32) < 2^-22.160` | `< 1.514` (`< 0.599` bits; exact `0.5977`) | `< 1.895` (`< 0.923` bits) |
 -/
@@ -1375,5 +1377,89 @@ theorem tags79Turbo_twoLevel_C_B22_bits :
     ∧ ((1895 : ℚ) / 1000) ^ 1000 < 2 ^ 923 :=
   ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
    nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-! ### 9. `tags-87-h256` (single-bank `N = 84, H = 9, g = 5, D = [58, 59×5, 58, 59, 58]`) at `B = 2^28` and `B = 2^24`
+
+Because `multiPins84RawThetaNum tags87H256D = multiPins84RawThetaNum tags87D87` identically
+(`a_58^3 · a_59^6 = a_57 · a_58 · a_59^7`), `tags87H256RawP = tags87RawP ≈ 8.334212 × 10⁻¹⁰ =
+2^(-30.160235)` and inherits the exact tight epoch-ratio bounds `< 1.117` (`< 0.160` bits) at
+`B = 2^28` and `< 1.0071` (`< 0.011` bits) at `B = 2^24`.
+-/
+
+/-- Exact raw single-bank per-challenge probability for `tags-87-h256`
+(`N = 84, H = 9, d = [58, 59, 59, 59, 59, 59, 58, 59, 58]`). -/
+def tags87H256RawP : ℚ := (multiPins84RawThetaNum tags87H256D : ℚ) / (secpQ : ℚ) ^ 9
+
+/-- Compact rational upper bound on `tags87H256RawP`: `3579517 / (10^6 · 2^32) = tags87PMax`. -/
+def tags87H256PMax : ℚ := tags87PMax
+
+/-- Exact equality `tags87H256RawP = tags87RawP`. -/
+theorem tags87H256RawP_eq_tags87RawP : tags87H256RawP = tags87RawP := by
+  unfold tags87H256RawP tags87RawP
+  rw [multiPins84RawThetaNum_87H256_eq]
+
+theorem tags87H256RawP_pos : 0 < tags87H256RawP := by
+  rw [tags87H256RawP_eq_tags87RawP]
+  exact tags87RawP_pos
+
+/-- Kernel-checked rational upper bound `tags87H256RawP < tags87H256PMax`. -/
+theorem tags87H256RawP_lt_pMax : tags87H256RawP < tags87H256PMax := by
+  rw [tags87H256RawP_eq_tags87RawP]
+  exact tags87RawP_lt_pMax
+
+/-- Power-of-two upper bound `tags87H256RawP < 2^(-30.160)` from
+`MultiPins84.multiPins84_raw_nonce_counts_87H256`. -/
+theorem tags87H256RawP_lt_pow2 : tags87H256RawP ^ 1000 * 2 ^ 30160 < 1 := by
+  rw [tags87H256RawP_eq_tags87RawP]
+  exact tags87RawP_lt_pow2
+
+/-- **Tight `C_K` certificate for `tags-87-h256` at `B = 2^28`:** `C_K < 1.117` (`< 0.160` bits). -/
+theorem tags87H256_twoLevel_C_B28_lt : epochRatio (2 ^ 28) tags87H256RawP < 1117 / 1000 := by
+  rw [tags87H256RawP_eq_tags87RawP]
+  exact tags87_twoLevel_C_B28_lt
+
+/-- **Division-free epoch ratio bound for `tags-87-h256` at `B = 2^28`:** holds for every
+`0 ≤ p ≤ tags87H256PMax`. -/
+theorem tags87H256_twoLevel_ratio_B28_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87H256PMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (1117 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  tags87_twoLevel_ratio_B28_le hp0 hple
+
+/-- **Crude Bernoulli bound for `tags-87-h256` at `B = 2^28`:** `1 + B · p_max < 1.224`
+(`< 0.292` bits). -/
+theorem tags87H256_twoLevel_bernoulli_B28_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87H256PMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (1224 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  tags87_twoLevel_bernoulli_B28_le hp0 hple
+
+/-- Bit-loss certificates for `tags-87-h256` at `B = 2^28`:
+`log₂(1.117) < 0.160` bits (tight) and `log₂(1.224) < 0.292` bits (crude Bernoulli). -/
+theorem tags87H256_twoLevel_C_B28_bits :
+    ((1117 : ℚ) / 1000) ^ 1000 < 2 ^ 160
+    ∧ ((1224 : ℚ) / 1000) ^ 1000 < 2 ^ 292 :=
+  tags87_twoLevel_C_B28_bits
+
+/-- **Tight `C_K` certificate for `tags-87-h256` at `B = 2^24`:** `C_K < 1.0071`
+(`< 0.011` bits). -/
+theorem tags87H256_twoLevel_C_B24_lt : epochRatio (2 ^ 24) tags87H256RawP < 10071 / 10000 := by
+  rw [tags87H256RawP_eq_tags87RawP]
+  exact tags87_twoLevel_C_B24_lt
+
+/-- **Division-free epoch ratio bound for `tags-87-h256` at `B = 2^24`:** holds for every
+`0 ≤ p ≤ tags87H256PMax`. -/
+theorem tags87H256_twoLevel_ratio_B24_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87H256PMax) :
+    ((2 ^ 24 : ℕ) : ℚ) * p ≤ (10071 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 24)) :=
+  tags87_twoLevel_ratio_B24_le hp0 hple
+
+/-- **Crude Bernoulli bound for `tags-87-h256` at `B = 2^24`:** `1 + B · p_max < 1.014`
+(`< 0.021` bits). -/
+theorem tags87H256_twoLevel_bernoulli_B24_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87H256PMax) :
+    ((2 ^ 24 : ℕ) : ℚ) * p ≤ (1014 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 24)) :=
+  tags87_twoLevel_bernoulli_B24_le hp0 hple
+
+/-- Bit-loss certificates for `tags-87-h256` at `B = 2^24`:
+`log₂(1.0071) < 0.011` bits (tight) and `log₂(1.014) < 0.021` bits (crude Bernoulli). -/
+theorem tags87H256_twoLevel_C_B24_bits :
+    ((10071 : ℚ) / 10000) ^ 1000 < 2 ^ 11
+    ∧ ((1014 : ℚ) / 1000) ^ 1000 < 2 ^ 21 :=
+  tags87_twoLevel_C_B24_bits
 
 end PQSB

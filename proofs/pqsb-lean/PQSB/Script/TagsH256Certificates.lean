@@ -16,6 +16,18 @@ import all Init.Data.ByteArray.Basic
 
 @[expose] public section
 
+namespace PQSB.Script
+
+/-- Production `tags-87-h256` window profile `[58, 59, 59, 59, 59, 59, 58, 59, 58]`
+(balanced `3×58` at gates 0, 6, 8: lifts unconditional all-18-key security to `86.8436 b` while
+preserving exact Dual-52 `D_6 = 244 B / D_9 = 180 B` and zero RIPEMD-160). -/
+def tag87H256D : Fin 9 → ℕ := fun i =>
+  match i.val with
+  | 0 | 6 | 8 => 58
+  | _ => 59
+
+end PQSB.Script
+
 namespace PQSB.Script.TagsH256Certificates
 
 /-! A successful audit entails a successful parse. Only instruction boundaries
@@ -131,16 +143,16 @@ def tags87H256BodyExpected : ByteArray := ByteArray.mk #[
   0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x34, 0x79, 0xad, 0xab, 0x6d, 0x01, 0x49, 0x79,
   0x01, 0x41, 0x79, 0x82, 0x79, 0xad, 0x01, 0x31, 0x79, 0xad, 0xab, 0x01, 0x3f, 0x79, 0x82, 0x79,
   0xad, 0x01, 0x4a, 0x79, 0x01, 0x30, 0x79, 0xad, 0xab, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d,
-  0x6d, 0x6d, 0x6d, 0x01, 0x2a, 0x79, 0x82, 0x79, 0xad, 0x01, 0x39, 0x79, 0x01, 0x1b, 0x79, 0xad,
+  0x6d, 0x6d, 0x6d, 0x01, 0x39, 0x79, 0x01, 0x2b, 0x79, 0x82, 0x79, 0xad, 0x01, 0x1b, 0x79, 0xad,
   0xab, 0x01, 0x29, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1a, 0x79, 0xad, 0xab, 0x6d,
-  0x01, 0x26, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x17, 0x79, 0xad, 0x6d, 0x6d, 0x6d,
+  0x6d, 0x01, 0x39, 0x79, 0x01, 0x25, 0x79, 0x82, 0x79, 0xad, 0x01, 0x15, 0x79, 0xad, 0x6d, 0x6d,
   0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0xab, 0x5f, 0xaf, 0xad, 0xad, 0xad
 ]
 
-theorem tags87H256Body_eq : body9 84 tag87D87 = tags87H256BodyExpected := by decide +kernel
+theorem tags87H256Body_eq : body9 84 tag87H256D = tags87H256BodyExpected := by decide +kernel
 
 theorem tags87H256Body_audit :
-    (body9 84 tag87D87).size = 286 ∧ Certified (body9 84 tag87D87) 200 := by
+    (body9 84 tag87H256D).size = 286 ∧ Certified (body9 84 tag87H256D) 200 := by
   rw [tags87H256Body_eq]
   decide +kernel
 
@@ -245,7 +257,7 @@ theorem script_certificate {N bytes ops : ℕ} {cs : Fin N → ByteArray} {pub b
 
 theorem tags87H256_script (test : Bool) {cs : Fin 84 → ByteArray} {pub pad : ByteArray}
     (hc : ∀ j, (cs j).size = 32) (hp : pub.size = 33) (ht : pad.size = 17) :
-    let b := body9 84 (if test then tag87DTest else tag87D87)
+    let b := body9 84 (if test then tag87DTest else tag87H256D)
     let expected := if test then tags87H256TestBodyExpected else tags87H256BodyExpected
     (script cs pub b pad).data.toList = wire cs pub expected pad ∧
       (script cs pub b pad).size = 3111 ∧ Certified (script cs pub b pad) 201 := by
@@ -383,5 +395,10 @@ def preimageLength (body : ByteArray) (k : ℕ) : Option ℕ := do
 def DualAligned (body : ByteArray) : Prop :=
   preimageLength body 6 = some 244 ∧ preimageLength body 9 = some 180 ∧
   244 % 64 = 52 ∧ 180 % 64 = 52
+
+theorem tags87H256Body_dualAligned : DualAligned (body9 84 tag87H256D) := by
+  rw [tags87H256Body_eq]
+  unfold DualAligned
+  decide +kernel
 
 end PQSB.Script.TagsH256Certificates

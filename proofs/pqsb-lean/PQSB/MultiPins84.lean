@@ -70,6 +70,15 @@ def tags79TurboD : Fin 9 → ℕ := ![58, 59, 59, 59, 59, 59, 58, 59, 59]
 gates first for the `arrNum` peeling bound on the symmetric star topology `(D_i, D_9)`). -/
 def tags79TurboDSorted : Fin 9 → ℕ := ![58, 58, 59, 59, 59, 59, 59, 59, 59]
 
+/-- Production window profile `d = [58, 59, 59, 59, 59, 59, 58, 59, 58]` of `tags-87-h256`
+(balanced `3×58` at gates 0, 6, 8: lifts unconditional all-18-key security by `+4.66 b` to
+`86.8436 b` while preserving exact Dual-52 `D_6 = 244 B / D_9 = 180 B`). -/
+def tags87H256D : Fin 9 → ℕ := ![58, 59, 59, 59, 59, 59, 58, 59, 58]
+
+/-- Sorted window profile `[58, 58, 58, 59, 59, 59, 59, 59, 59]` of `tags-87-h256` (tightest
+gates first for the matched-key peeling bound on the symmetric star topology `(D_i, D_9)`). -/
+def tags87H256DSorted : Fin 9 → ℕ := ![58, 58, 58, 59, 59, 59, 59, 59, 59]
+
 
 /-! ### The `[P2(0,1), F3sf(2,3,4), F21(5,6,7), F1(8)]` pool rule (`N = 84, H = 9, g = 5`) -/
 
@@ -1390,6 +1399,53 @@ theorem tags79Turbo_terms_79 :
     ∧ (arrExc tags79TurboDSorted ^ 1000 * 2 ^ 87026 < (secpQ ^ 10) ^ 1000
       ∧ (secpQ ^ 10) ^ 1000 < arrExc tags79TurboDSorted ^ 1000 * 2 ^ 87027) := by decide +kernel
 
+/-- Star-topology matched-key main term for `tags-87-h256` (`μ = 1`, `tags87H256DSorted =
+[58, 58, 58, 59×6]`): `q · ∏_i (4 L_i) = q^10 · 2^(-87.000)`. -/
+def tags87H256MatchedMain : ℕ :=
+  secpQ * ∏ i : Fin 9, 4 * Lmax (tags87H256DSorted i - 28)
+
+/-- Star-topology matched-key exceptional sum for `tags-87-h256` (`tags87H256DSorted`, no `(9)_{k+1}`
+factor since the star topology fixes the arrangement `(f, g)` before peeling):
+`∑_k (∏_{m<k} 4 L_m) · excNum(D_k) · q^(8-k) ≈ q^10 · 2^(-90.197)` (dominated by `Δ_58`). -/
+def tags87H256MatchedExc : ℕ :=
+  ∑ k : Fin 9,
+    (∏ m : Fin 9, if m < k then 4 * Lmax (tags87H256DSorted m - 28) else 1) *
+    excNum (tags87H256DSorted k) * secpQ ^ (8 - k.val)
+
+/-- Star-topology matched-key numerator for `tags-87-h256` (`μ = 1`):
+`tags87H256MatchedMain + tags87H256MatchedExc ≈ q^10 · 2^(-86.850685)`. -/
+def tags87H256MatchedNum : ℕ := tags87H256MatchedMain + tags87H256MatchedExc
+
+set_option maxRecDepth 100000 in
+/-- **86.850-bit star-topology matched-key forgery target for `tags-87-h256`**
+(`tags87H256DSorted = [58, 58, 58, 59×6]`, `μ = 1`): main term `2^(-87.000)` plus star-peeling
+exceptional term `≈ Δ_58 ≈ 2^(-90.197)` gives `α ≈ 2^(-86.850685)`, certified as
+`2^(-86.851) < α-bound < 2^(-86.850)`. -/
+theorem tags87H256_target_87 :
+    tags87H256MatchedNum ^ 1000 * 2 ^ 86850 < (secpQ ^ 10) ^ 1000
+    ∧ (secpQ ^ 10) ^ 1000 < tags87H256MatchedNum ^ 1000 * 2 ^ 86851 := by decide +kernel
+
+set_option maxRecDepth 100000 in
+/-- Separate main-term and star-peeling exceptional-term brackets for `tags-87-h256`
+(`tags87H256DSorted`, `μ = 1`):
+- main term `∏ p_i`: `2^(-87.000) < main < 2^(-86.999)` (`≈ 2^(-87.000000)`),
+- star exceptional term `∑ (∏_{m<k} p_m) Δ_k`: `2^(-90.198) < exc < 2^(-90.197)`. -/
+theorem tags87H256_terms_87 :
+    (tags87H256MatchedMain ^ 1000 * 2 ^ 86999 < (secpQ ^ 10) ^ 1000
+      ∧ (secpQ ^ 10) ^ 1000 < tags87H256MatchedMain ^ 1000 * 2 ^ 87000)
+    ∧ (tags87H256MatchedExc ^ 1000 * 2 ^ 90197 < (secpQ ^ 10) ^ 1000
+      ∧ (secpQ ^ 10) ^ 1000 < tags87H256MatchedExc ^ 1000 * 2 ^ 90198) := by decide +kernel
+
+set_option maxRecDepth 100000 in
+/-- Chained-digest `arrNum 1` reference bracket for `tags87H256DSorted = [58, 58, 58, 59×6]`
+(`μ = 1`): with the chained-digest `(9)_{i+1}` factor, `9 · Δ_58 ≈ 2^(-87.027)` adds to
+`main = 2^(-87.000)` giving `2^(-86.014) < arrNum 1 / q^10 < 2^(-86.013)`. The star topology
+avoids `(9)_{i+1}` and achieves `tags87H256_target_87` (`< 2^(-86.850)` matched,
+`< 2^(-86.843)` unconditional all-18-key). -/
+theorem tags87H256_chained_target_86 :
+    arrNum 1 tags87H256DSorted ^ 1000 * 2 ^ 86013 < (secpQ ^ 10) ^ 1000
+    ∧ (secpQ ^ 10) ^ 1000 < arrNum 1 tags87H256DSorted ^ 1000 * 2 ^ 86014 := by decide +kernel
+
 section Model
 
 variable [Fact secpQ.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod secpQ) E]
@@ -1465,6 +1521,22 @@ theorem tags79Turbo_forgery_79 (C : CurveData secpQ E) (hr : C.r.val = secpR)
   tag87_forgery_lt C hr hc tags79TurboDSorted (by decide) s y0 y1 G Tg 1 hA 1000 78994
     tags79Turbo_target_79.1
 
+open scoped Classical in
+/-- Chained-digest forgery bound for `tags-87-h256` (`tags87H256DSorted = [58, 58, 58, 59×6]`,
+`μ ≤ 1`): `α < 2^(-86.013)`. (On the shipped star topology, `TagH256Main` proves the tighter
+`< 2^(-86.850)` matched-key and `< 2^(-86.843)` unconditional all-18-key bounds.) -/
+theorem tags87H256_chained_forgery_86 (C : CurveData secpQ E) (hr : C.r.val = secpR)
+    (hc : C.c = secpP - secpQ) (s : Fin 84 → ZMod secpQ)
+    (y0 y1 : Fin 9 → Fin 256 → ZMod secpQ) (G Tg : Finset (Fin 84))
+    (hA : tag87ArrangementCount 84 G Tg ≤ 1) :
+    (((univ.filter fun z : Fin (9 + 1) → ZMod secpQ =>
+        ∃ f : Fin 9 → Fin 84, ∃ g : Fin 5 → Fin 84, IsTag87Arrangement 84 G Tg f g ∧
+          ∀ i, RelaxedAccepts C (tags87H256DSorted i) (s (f i)) (y0 i) (y1 i)
+            (z i.succ) (z i.castSucc)).card : ℚ)
+        / (secpQ : ℚ) ^ 10) ^ 1000 * 2 ^ 86013 < 1 :=
+  tag87_forgery_lt C hr hc tags87H256DSorted (by decide) s y0 y1 G Tg 1 hA 1000 86013
+    tags87H256_chained_target_86.1
+
 end Model
 
 
@@ -1507,5 +1579,21 @@ theorem multiPins84_raw_nonce_counts_79Turbo :
     multiPins84RawThetaNum tags79TurboD ^ 1000 * 2 ^ 22160 < (secpQ ^ 9) ^ 1000
     ∧ (secpQ ^ 9) ^ 1000 < multiPins84RawThetaNum tags79TurboD ^ 1000 * 2 ^ 22161 := by
   decide +kernel
+
+/-- Exact identity of the raw single-bank nonce numerator between `tags-87-h256` (`3×58, 6×59`)
+and `tags-87` (`1×57, 1×58, 7×59`), since `a_58 / a_59 = 2^(-8)` and `a_57 / a_59 = 2^(-16)`
+yield `a_58^3 · a_59^6 = a_57 · a_58 · a_59^7` identically. -/
+theorem multiPins84RawThetaNum_87H256_eq :
+    multiPins84RawThetaNum tags87H256D = multiPins84RawThetaNum tags87D87 := by
+  decide +kernel
+
+/-- **Raw single-bank per-challenge probability bracket** for `tags-87-h256` (`3×58, 6×59`) before
+empirical schedule/`μ = 1` filters: `2^(-30.161) < p_raw < 2^(-30.160)` (exact match to
+`tags-87`). -/
+theorem multiPins84_raw_nonce_counts_87H256 :
+    multiPins84RawThetaNum tags87H256D ^ 1000 * 2 ^ 30160 < (secpQ ^ 9) ^ 1000
+    ∧ (secpQ ^ 9) ^ 1000 < multiPins84RawThetaNum tags87H256D ^ 1000 * 2 ^ 30161 := by
+  rw [multiPins84RawThetaNum_87H256_eq]
+  exact multiPins84_raw_nonce_counts
 
 end PQSB

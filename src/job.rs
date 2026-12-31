@@ -1577,8 +1577,9 @@ pub fn tags_87_nonce_job(
 
 /// Build the sorted signed `(keys, kid)` table for a single-bank `TagsH256Lock` (`168` signed keys,
 /// untagged `kid` so TV7 star-topology treats all entries as belonging to the single bank).
-/// Orders gates by `(d[i], Reverse(i))` so both `tags-79-h256-turbo` and `tags-87-h256` scan the
-/// Dual-52 `D_6` (`244 B`) gate first in the GPU/CPU hot loop.
+/// Orders gates by `(d[i], i != tight_gate, Reverse(i))` so both `tags-79-h256-turbo` and
+/// `tags-87-h256` scan Dual-52 `D_6` (`244 B`, `q = 11, r = 0, nb = 1`) first in the GPU/CPU hot
+/// loop, and `tags-87-h256` scans `D_8` (`206 B`, `nb = 1`) second.
 fn tags_h256_parts(lock: &TagsH256Lock) -> Result<PinsParts, QsbError> {
     let p = lock.public();
     let windows = p
@@ -1589,12 +1590,14 @@ fn tags_h256_parts(lock: &TagsH256Lock) -> Result<PinsParts, QsbError> {
         .collect::<Result<Vec<_>, _>>()?;
     let rows = Zeroizing::new(signed_table(lock.scalars()));
     let (keys, kid) = split_table(&rows);
+    let tight_g = u32::try_from(p.layout.tight_gate()).unwrap_or(u32::MAX);
     let mut order: Vec<u32> = (0..crate::tags_h256::H_GATES)
         .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
         .collect();
     order.sort_by_key(|&i| {
         (
             p.layout.d.get(i as usize).copied().unwrap_or(u8::MAX),
+            i != tight_g,
             std::cmp::Reverse(i),
         )
     });
@@ -1620,7 +1623,7 @@ fn tags_h256_digest_templates(
 
 /// Mode 5 for a `TagsH256Lock` (`tags-79-h256-turbo` or `tags-87-h256`) and a `two-level` spend
 /// template: full 9-gate star-topology job (`D_0..D_9`, 9 windows, `order` starting with Dual-52
-/// `D_6` then `D_0`, `168` signed keys, `topology = Star`).
+/// `D_6` then `second_gate()`, `168` signed keys, `topology = Star`).
 pub fn tags_h256_epoch_job(
     lock: &TagsH256Lock,
     tpl: &SpendTemplate,

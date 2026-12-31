@@ -385,8 +385,33 @@ fn anything_but_the_proven_bytes_is_refused() {
         &hp.pad_seed
     )
     .is_err());
+    assert!(proven::tags_h256_script(
+        &hp.coms,
+        &hp.pubkey,
+        &[58, 59, 59, 59, 59, 59, 57, 59, 59],
+        hp.layout.pad_bytes,
+        &hp.pad_seed
+    )
+    .is_err());
     assert!(
         proven::tags_h256_script(&hp.coms, &hp.pubkey, &hp.layout.d, 17, &hp.pad_seed).is_err()
+    );
+    let VaultLock::TagsH256(h87_lock) =
+        VaultLock::derive(&[3; 32], Network::Regtest, LockKind::Tags87H256, 4).unwrap()
+    else {
+        panic!()
+    };
+    let h87p = h87_lock.public();
+    assert_eq!(
+        proven::tags_h256_script(
+            &h87p.coms,
+            &h87p.pubkey,
+            &h87p.layout.d,
+            h87p.layout.pad_bytes,
+            &h87p.pad_seed
+        )
+        .unwrap(),
+        h87p.script
     );
 }
 

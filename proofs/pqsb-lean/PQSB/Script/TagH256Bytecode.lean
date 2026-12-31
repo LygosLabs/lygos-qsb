@@ -13,14 +13,15 @@ Exact SegWit v0 bytecode emitter and certificates for Lygos's RIPEMD-160-free `O
   Hub `D_9` (`OP_15 OP_CHECKMULTISIGVERIFY 3× OP_CHECKSIGVERIFY`), and trailing 17-byte truthy
   pad (`PUSH(17)` = `18` bytes) — `3,111 B ≤ 3,600 B`, `201 ≤ 201` consensus ops.
 * Kernel-checked byte-for-byte agreement with `TagsH256Certificates.body9 84`,
-  `TagsH256Certificates.tags87H256BodyExpected` (`tags-87-h256`), and
-  `tags79H256TurboBodyExpected` (`tags-79-h256-turbo`, SHA-256 `ea7d80d7...`).
+  `TagsH256Certificates.tags87H256BodyExpected` (`tags-87-h256`, `D = [58, 59×5, 58, 59, 58]`,
+  SHA-256 `7b3543ef...`), and `tags79H256TurboBodyExpected` (`tags-79-h256-turbo`,
+  SHA-256 `ea7d80d7...`).
 -/
 module
 
 public import PQSB.Script.Tag87Certificates
 public import PQSB.Script.TagsH256Certificates
--- Expose the conformance hasher for kernel reduction of `tagH256Body_d79_sha256`.
+-- Expose the conformance hasher for kernel reduction of `tagH256Body_d87_sha256` and `tagH256Body_d79_sha256`.
 import all ScriptConformance.Hash
 import all ScriptConformance.Hex
 import all Init.Data.Range.Basic
@@ -114,7 +115,7 @@ theorem tagH256PickPhase_eq_pick9 :
 /-! ### Full script, post-`OP_CODESEPARATOR` slices, and byte-exact certificates -/
 
 /-- Complete constant body between the 84 `PUSH(32)` pool pushes and trailing `<pad>` (`286` bytes
-for both `tag87D87` and `tag79TurboD`). -/
+for both `tag87H256D` and `tag79TurboD`). -/
 def tagH256Body (limits : Fin 9 → ℕ) : ByteArray :=
   tagH256PickPhase ++ tag87GatesFrom limits 0 ++ tag87HubBody
 
@@ -232,15 +233,25 @@ def tags79H256TurboBodyExpected : ByteArray := ByteArray.mk #[
   0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0xab, 0x5f, 0xaf, 0xad, 0xad, 0xad
 ]
 
-/-- Exact byte-for-byte equality of `tagH256Body tag87D87` with `TagsH256Certificates.body9 84 tag87D87`. -/
+/-- Exact byte-for-byte equality of `tagH256Body tag87H256D` with
+`TagsH256Certificates.body9 84 tag87H256D`. -/
 theorem tagH256Body_d87_eq_body9 :
-    tagH256Body tag87D87 = TagsH256Certificates.body9 84 tag87D87 := by decide +kernel
+    tagH256Body tag87H256D = TagsH256Certificates.body9 84 tag87H256D := by decide +kernel
 
-/-- Exact byte-for-byte equality of `tagH256Body tag87D87` with
+/-- Exact byte-for-byte equality of `tagH256Body tag87H256D` with
 `TagsH256Certificates.tags87H256BodyExpected` (Rust `tags-87-h256` fixture). -/
 theorem tagH256Body_d87_eq_expected :
-    tagH256Body tag87D87 = TagsH256Certificates.tags87H256BodyExpected := by
+    tagH256Body tag87H256D = TagsH256Certificates.tags87H256BodyExpected := by
   rw [tagH256Body_d87_eq_body9, TagsH256Certificates.tags87H256Body_eq]
+
+set_option maxHeartbeats 20000000 in
+/-- Kernel-checked SHA-256 digest of `tagH256Body tag87H256D` (`7b3543ef...`). -/
+theorem tagH256Body_d87_sha256 :
+    ScriptConformance.Hash.sha256 (tagH256Body tag87H256D) = ByteArray.mk #[
+      0x7b, 0x35, 0x43, 0xef, 0x99, 0x9f, 0x08, 0x58, 0x3c, 0x15, 0x19, 0xce, 0xa2, 0x8e, 0x79, 0x4b,
+      0x0b, 0x58, 0x4c, 0x56, 0xa3, 0xcc, 0xd8, 0xca, 0xe2, 0xae, 0xf5, 0x61, 0x8d, 0x97, 0xef, 0xf5] := by
+  rw [tagH256Body_d87_eq_expected]
+  decide +kernel
 
 /-- Exact byte-for-byte equality of `tagH256Body tag79TurboD` with
 `TagsH256Certificates.body9 84 tag79TurboD`. -/
@@ -264,8 +275,8 @@ theorem tagH256Body_d79_sha256 :
 /-- Exact equality of the full `tagH256Script` for `tags-87-h256` with
 `TagsH256Certificates.script`. -/
 theorem tagH256Script_d87_eq_certScript (coms : Fin 84 → ByteArray) (pub pad : ByteArray) :
-    tagH256Script coms pub pad tag87D87 =
-      TagsH256Certificates.script coms pub (TagsH256Certificates.body9 84 tag87D87) pad := by
+    tagH256Script coms pub pad tag87H256D =
+      TagsH256Certificates.script coms pub (TagsH256Certificates.body9 84 tag87H256D) pad := by
   unfold tagH256Script TagsH256Certificates.script
   rw [tagH256Body_d87_eq_body9]
 
@@ -278,7 +289,7 @@ theorem tagH256Script_d79_eq_certScript (coms : Fin 84 → ByteArray) (pub pad :
   rw [tagH256Body_d79_eq_body9]
 
 theorem tagH256Body_d87_audit :
-    (tagH256Body tag87D87).size = 286 ∧ TagsH256Certificates.Certified (tagH256Body tag87D87) 200 := by
+    (tagH256Body tag87H256D).size = 286 ∧ TagsH256Certificates.Certified (tagH256Body tag87H256D) 200 := by
   rw [tagH256Body_d87_eq_body9]
   exact TagsH256Certificates.tags87H256Body_audit
 
@@ -293,11 +304,11 @@ theorem tagH256Body_d79_audit :
 `tags-87-h256`. -/
 theorem tagH256Script_d87_cert (coms : Fin 84 → ByteArray) (pub pad : ByteArray)
     (hc : ∀ j, (coms j).size = 32) (hpub : pub.size = 33) (hpad : pad.size = 17) :
-    (tagH256Script coms pub pad tag87D87).size = 3111 ∧
-    (tagH256Script coms pub pad tag87D87).size ≤ 3600 ∧
-    countOpsScript (tagH256Script coms pub pad tag87D87) = some 201 ∧
+    (tagH256Script coms pub pad tag87H256D).size = 3111 ∧
+    (tagH256Script coms pub pad tag87H256D).size ≤ 3600 ∧
+    countOpsScript (tagH256Script coms pub pad tag87H256D) = some 201 ∧
     201 ≤ MAX_OPS ∧
-    TagsH256Certificates.NoRipemd (tagH256Script coms pub pad tag87D87) := by
+    TagsH256Certificates.NoRipemd (tagH256Script coms pub pad tag87H256D) := by
   rw [tagH256Script_d87_eq_certScript]
   have h := TagsH256Certificates.tags87H256_script false hc hpub hpad
   simp only [Bool.false_eq_true, ↓reduceIte] at h
@@ -371,6 +382,14 @@ theorem tag79TurboD_deadZone_zero_hits :
 /-- Full gate/dead-zone audit for `tags-79-h256-turbo`. -/
 theorem tag79TurboD_deadZone_audit : tag87DeadZoneFree tag79TurboD = true := by decide
 
+/-- `tags-87-h256` (`d = [58, 59×5, 58, 59, 58]`): **0 dead-zone hits in `[64..=73]`** at
+every gate `0..8`. -/
+theorem tag87H256D_deadZone_zero_hits :
+    ∀ i : Fin 9, tag87GateDeadZoneHits tag87H256D i = 0 := by decide
+
+/-- Full gate/dead-zone audit for `tags-87-h256`. -/
+theorem tag87H256D_deadZone_audit : tag87DeadZoneFree tag87H256D = true := by decide
+
 /-- **Operational `m = 5` pool-isolation theorem for `tagH256`:** on ANY stack of shape
 `rolled :: topRest ++ poolCur ++ belowCur` where `topRest.length = tag87TagCheckTop k - 1` and
 `poolCur.length ≤ tag87TagCheckPoolAfter k + 1 + k.val`, executing
@@ -394,9 +413,10 @@ theorem tagH256_fixed_tag_roll_never_touches_pool {ops : CryptoOps} {ver : SigVe
   Tag87Certificates.tag87_fixed_tag_roll_never_touches_pool k htop hpool hrun
 
 /-- Exact BIP-143 `D_6` (`244 B`) and `D_9` (`180 B`) SHA-256 preimage alignment (`% 64 = 52`)
-for both `tags-87-h256` (`tag87D87`) and `tags-79-h256-turbo` (`tag79TurboD`). -/
+for both `tags-87-h256` (`tag87H256D`) and `tags-79-h256-turbo` (`tag79TurboD`). -/
 theorem tagH256_d6_d9_alignment (coms : Fin 84 → ByteArray) (pub pad : ByteArray)
-    (hpad : pad.size = 17) (limits : Fin 9 → ℕ) (hlim : limits = tag87D87 ∨ limits = tag79TurboD) :
+    (hpad : pad.size = 17) (limits : Fin 9 → ℕ)
+    (hlim : limits = tag87H256D ∨ limits = tag79TurboD) :
     ((tagH256CodeAfterSep coms pub pad limits ⟨6, by omega⟩).size = 87 ∧
      156 + 1 + (tagH256CodeAfterSep coms pub pad limits ⟨6, by omega⟩).size = 244 ∧
      (156 + 1 + (tagH256CodeAfterSep coms pub pad limits ⟨6, by omega⟩).size) % 64 = 52) ∧

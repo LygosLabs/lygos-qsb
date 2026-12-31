@@ -7,11 +7,11 @@
 //!
 //! Both lock kinds share the identical `N = 84`, `H = 9`, `g = 5`, `m = 5`, `OP_15 CMSV + 3× CSV`
 //! script engine and asymmetric deferred post-tag schedule `[P2(0,1), F3sf(2,3,4), F21(5,6,7), F1(8)]`,
-//! differing only in `d[6]`, derivation label, and default `EpochWidth`:
+//! differing only in `d[8]`, derivation label, and default `EpochWidth`:
 //! - `tags-79-h256-turbo`: `D = [58, 59×5, 58, 59×2]`, `~10.88M` expected tries, `EpochWidth::Bits20`,
 //!   `2^-78.854` unconditional all-18-key (`2^-78.994` matched-key) in-flight / `~124.8 b` Grover at rest.
-//! - `tags-87-h256`: `D = [58, 59×5, 57, 59×2]`, `~2.77B` expected tries, `EpochWidth::Bits28`,
-//!   `2^-82.183` unconditional all-18-key peeling (`2^-86.994` matched-key) in-flight / `~124.8 b` Grover at rest.
+//! - `tags-87-h256`: `D = [58, 59×5, 58, 59, 58]`, `~2.77B` expected tries, `EpochWidth::Bits28`,
+//!   `2^-86.843` unconditional all-18-key (`2^-86.850` matched-key) in-flight / `~124.8 b` Grover at rest.
 
 #![allow(
     clippy::indexing_slicing,
@@ -55,8 +55,8 @@ pub const SCRIPT_BYTES: usize = 3_111;
 pub const SCRIPT_OPS: usize = 201;
 /// Production window limits `[d_0 .. d_8]` for `tags-79-h256-turbo` (`2^-78.854` all-18-key / `2^-78.994` matched, `~10.88M` tries).
 pub const LIMITS_79_TURBO: [u8; H_GATES] = [58, 59, 59, 59, 59, 59, 58, 59, 59];
-/// Production window limits `[d_0 .. d_8]` for `tags-87-h256` (`2^-82.183` all-18-key / `2^-86.994` matched, `~2.77B` tries).
-pub const LIMITS_87: [u8; H_GATES] = [58, 59, 59, 59, 59, 59, 57, 59, 59];
+/// Production window limits `[d_0 .. d_8]` for `tags-87-h256` (`2^-86.843` all-18-key / `2^-86.850` matched, `~2.77B` tries).
+pub const LIMITS_87: [u8; H_GATES] = [58, 59, 59, 59, 59, 59, 58, 59, 58];
 
 #[inline]
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -1599,6 +1599,14 @@ mod tests {
                 u32::from(SIGHASH_ALL),
             )
             .unwrap();
+            let pre8 = crate::tx::bip143_preimage(
+                &tx,
+                0,
+                &p.script[p.code_offsets[8]..],
+                funding.amount(),
+                u32::from(SIGHASH_ALL),
+            )
+            .unwrap();
             let pre9 = crate::tx::bip143_preimage(
                 &tx,
                 0,
@@ -1608,11 +1616,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(pre6.len(), 244, "{name} D_6");
+            assert_eq!(pre8.len(), 206, "{name} D_8");
             assert_eq!(pre9.len(), 180, "{name} D_9");
             assert_eq!(pre6.len() % 64, 52, "{name} D_6 mod 64");
             assert_eq!(pre9.len() % 64, 52, "{name} D_9 mod 64");
 
-            // Check worst-case spend vsize (~1,394 vB for 1 P2WPKH + 34 B OP_RETURN).
+            // Check worst-case spend vsize (1,394 vB for 1 P2WPKH + 34 B OP_RETURN).
             let p2wpkh: Vec<u8> = [0x00, 0x14].into_iter().chain([0x44; 20]).collect();
             let vsize = p.spend_vsize(&[&p2wpkh]);
             assert!(
@@ -1634,8 +1643,90 @@ mod tests {
 
         let prod87 = TagsH256Layout::prod_87();
         assert_eq!(prod87.tight_gate(), TIGHT_GATE);
-        assert_eq!(prod87.second_gate(), Some(SECOND_GATE));
+        assert_eq!(prod87.second_gate(), Some(8));
         assert_eq!(prod87.epoch_width(), EpochWidth::Bits28);
+    }
+
+    #[cfg(all(feature = "search", not(target_arch = "wasm32")))]
+    #[test]
+    fn tags_h256_gate8_d58_spend_core26_and_bit_flip_rejections() {
+        use crate::spend::SearchSeed;
+        use crate::tags_v2::GrindSlot;
+
+        // Exercise the exact balanced `d[8] = 58` (`sigma_first = true`, `D_8 = 206 B`) Gate-8
+        // bytecode path of production `tags-87-h256` end-to-end against Rust interpreter and
+        // Bitcoin Core 26.0 (`bitcoinconsensus`).
+        let bal_gate8_layout = TagsH256Layout {
+            d: [58, 59, 59, 59, 59, 59, 59, 59, 58],
+            ..test_lengths::tags_h256()
+        };
+        let lock = TagsH256Lock::from_key(&VaultKey([0x88; 32]), bal_gate8_layout).unwrap();
+        let p = lock.public();
+        assert_eq!(p.script.len(), SCRIPT_BYTES);
+        assert_eq!(count_ops(&p.script).unwrap(), SCRIPT_OPS);
+        assert_zero_ripemd(&p.script).unwrap();
+        // Tail from Gate 8 (`code_offsets[8]`) through end of body must match `TAGS87_H256_BODY[255..]`.
+        let body_start = 35 + N_POOL * 33;
+        assert_eq!(p.code_offsets[8], body_start + 255);
+        assert_eq!(
+            &p.script[body_start + 255..body_start + 286],
+            &crate::proven::TAGS87_H256_BODY[255..]
+        );
+
+        let spk = p.script_pubkey();
+        let funding = dummy_funding(spk.clone(), 500_000, 12);
+        let dest = TxOut {
+            value: Amount::from_sat(490_000),
+            script_pubkey: ScriptBuf::from_bytes(
+                [0x00, 0x14].into_iter().chain([0x66; 20]).collect(),
+            ),
+        };
+        let tpl = SpendTemplate::for_funding(Family::Pins, &funding, vec![dest])
+            .unwrap()
+            .with_mode(SpendMode::TwoLevel)
+            .unwrap();
+        let base_tx = tpl.tx_with(&[0u8; 32], 0);
+        let seed = SearchSeed::saved([0x87; 32]);
+        let ctrl = crate::search::Control::new();
+
+        let found = grind(
+            &lock,
+            &base_tx,
+            0,
+            funding.amount(),
+            seed.expose(),
+            GrindSlot::Mode5LockTime,
+            &ctrl,
+            std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
+        )
+        .unwrap();
+        assert_eq!(
+            lock.verify_tx(&found.tx, 0, funding.amount()).unwrap(),
+            Some(found.sol.clone())
+        );
+
+        let signed = lock
+            .assemble_as(&found.tx, &funding, &found.sol, SpendMode::TwoLevel)
+            .unwrap();
+        verify_core26(&signed, 0, &spk, funding.amount());
+
+        // Single-bit flips on Gate 8's witness items (Sigma_8=W[0], B_8=W[1], T_8=W[21], A_8=W[42])
+        // must be rejected by both gate and interpreter.
+        let orig_wit: Vec<Vec<u8>> = signed.input[0].witness.iter().map(<[u8]>::to_vec).collect();
+        for slot in [0usize, 1, 21, 42] {
+            let mut bad = signed.clone();
+            let mut w = orig_wit.clone();
+            w[slot][0] ^= 0x01;
+            bad.input[0].witness = Witness::from_slice(&w);
+            assert!(
+                verify_tags_h256_as(lock.public(), &funding, &bad, SpendMode::TwoLevel).is_err(),
+                "Gate 8 bit flip in slot {slot} must be rejected by gate"
+            );
+            assert!(
+                verify_input(&bad, 0, &spk, funding.amount(), Flags::STANDARD).is_err(),
+                "Gate 8 bit flip in slot {slot} must be rejected by interp"
+            );
+        }
     }
 
     #[cfg(all(feature = "search", not(target_arch = "wasm32")))]

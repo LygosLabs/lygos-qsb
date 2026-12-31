@@ -898,6 +898,8 @@ fn tags_h256_deterministic_derivation_scripts_and_spends() {
         &h87_prod.public().script[body_start..body_start + 286],
         &proven::TAGS87_H256_BODY[..]
     );
+    assert_eq!(h87_prod.public().layout.tight_gate(), 6);
+    assert_eq!(h87_prod.public().layout.second_gate(), Some(8));
     let VaultLock::TagsH256(h87_again) =
         VaultLock::derive(&s21, Network::Mainnet, LockKind::Tags87H256, 0).unwrap()
     else {
@@ -1146,12 +1148,18 @@ fn tags_h256_deterministic_derivation_scripts_and_spends() {
         "0cfb892884c79df853f7f897c1a7c7cff2f9ea2d5c96021f5001eb9dabfdf5bf"
     );
     assert_eq!(
+        LockKind::Tags87H256
+            .spend_vsize_bound_as(&dest_scripts, SpendMode::TwoLevel)
+            .unwrap(),
+        1_394
+    );
+    assert_eq!(
         hex::encode(h87_prod.public().script_pubkey()),
-        "0020182547c65ac68dfe033f040effdda84127b139b011f271eefa0d9bdebdb1bdeb"
+        "0020cdf9ffbb9f1a9f53a5d82ab326f351bd343f31bc2194184fe871453183d6bcbc"
     );
     assert_eq!(
         h87_prod.public().script_hash(),
-        "ea5a3b87ad2d21444bc3f3c29ca3224d09290cea7bdb252fe2a133589bbecc14"
+        "96c259767a1230eb2cdb2438e9d61efd6b3500283c84423c64aa8ee37df71fe4"
     );
     assert_eq!(turbo_found.k, 20_826_334);
     assert_eq!(turbo_found.sol.entries, [69, 44, 49, 37, 2, 71, 41, 50, 52]);

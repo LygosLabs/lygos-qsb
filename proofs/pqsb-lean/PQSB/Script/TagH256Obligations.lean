@@ -16,7 +16,7 @@ zero `sorry`s):
    concrete `AdaptiveAdversary` query trees (`Q` distinct touched candidate labels including
    partial queries, plus `+ 1` for final verification of `finalLabel`), single-disclosure
    discipline (`μ ≤ 1`), and `bip143ModBiasTerm ≤ exp.epsReduce`. Uses the unconditional
-   all-18-key density bounds `2^(-78854/1000)` (`tags-79-h256-turbo`) and `2^(-82183/1000)`
+   all-18-key density bounds `2^(-78854/1000)` (`tags-79-h256-turbo`) and `2^(-86843/1000)`
    (`tags-87-h256`).
 2. **`TranscriptH256BadOpening`, `transcriptH256_good_output_bound_and_counted`,
    `BadHashOpeningH256ProbObligation`**: defines the bad `OP_HASH256`/`OP_SHA256` opening event
@@ -49,7 +49,7 @@ namespace PQSB.Script
 /-! ### Sampled transcripts, bad `OP_HASH256`/`OP_SHA256` opening bound, and classical game -/
 
 /-- Structural consistency of a sampled single-disclosure `tagH256` transcript `τ`
-(parameterized by `τ.exec.limits`, covering both `tag79TurboD` and `tag87D87`). -/
+(parameterized by `τ.exec.limits`, covering both `tag79TurboD` and `tag87H256D`). -/
 structure TranscriptH256Consistent {q : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E]
     [Module (ZMod q) E] (τ : Tags87Transcript q E) : Prop where
   hspec     : CryptoSpec τ.exec.ops τ.exec.curve τ.exec.dig τ.exec.decodePt
@@ -119,7 +119,7 @@ theorem transcriptH256_good_output_bound_and_counted
   exact ⟨⟨c, he, hbind⟩, hcnt⟩
 
 /-- Per-sample state of a `tagH256` single-disclosure experiment parameterized by `limits`
-(`tag79TurboD` for `tags-79-h256-turbo` or `tag87D87` for `tags-87-h256`) at secp256k1 order
+(`tag79TurboD` for `tags-79-h256-turbo` or `tag87H256D` for `tags-87-h256`) at secp256k1 order
 `secpQ`. -/
 structure VaultSampleH256 (limits : Fin 9 → ℕ) (E Query Answer Label : Type*)
     [Fact PQSB.secpQ.Prime] [AddCommGroup E] [Module (ZMod PQSB.secpQ) E] where
@@ -310,20 +310,20 @@ def Tags79H256TurboClassicalForgeObligation {E Ω Query Answer Label : Type*}
       ((Q + 1 : ℕ) : ℝ) * (Real.rpow 2 (-(78854 : ℝ) / 1000) + exp.epsReduce)
 
 /-- **Open obligation: classical changed-intent forgery bound for `tags-87-h256`.**
-Lifts the unconditional all-18-key per-trial density bound `α < 2^(-82183/1000)` over all
+Lifts the unconditional all-18-key per-trial density bound `α < 2^(-86843/1000)` over all
 `Q`-query classical adversaries (plus `+ 1` for final verification of `finalLabel`). -/
 def Tags87H256ClassicalForgeObligation {E Ω Query Answer Label : Type*}
     [Fact PQSB.secpQ.Prime] [AddCommGroup E] [Module (ZMod PQSB.secpQ) E]
     [Fintype Ω] [DecidableEq Label]
-    (Q : ℕ) (exp : TagH256VaultExperiment tag87D87 E Ω Query Answer Label) : Prop :=
+    (Q : ℕ) (exp : TagH256VaultExperiment tag87H256D E Ω Query Answer Label) : Prop :=
   0 ≤ exp.epsBinding ∧
   0 ≤ exp.epsFreshness ∧
   0 ≤ exp.epsHashModel ∧
   bip143ModBiasTerm ≤ exp.epsReduce ∧
   ∀ A : TagH256QueryAdversary exp Q,
-    exp.prob.pr (fun ω => WinsChangedIntentH256 tag87D87 (exp.transcript A ω)) ≤
+    exp.prob.pr (fun ω => WinsChangedIntentH256 tag87H256D (exp.transcript A ω)) ≤
       exp.epsBinding + exp.epsFreshness + exp.epsHashModel +
-      ((Q + 1 : ℕ) : ℝ) * (Real.rpow 2 (-(82183 : ℝ) / 1000) + exp.epsReduce)
+      ((Q + 1 : ℕ) : ℝ) * (Real.rpow 2 (-(86843 : ℝ) / 1000) + exp.epsReduce)
 
 /-! ### Bitcoin Core v26.0 consensus refinement, certification, and relay standardness -/
 
@@ -361,7 +361,7 @@ def CertifiedTagH256 (limits : Fin 9 → ℕ) (sha256 : ByteArray → ByteArray)
 abbrev CertifiedTags79H256Turbo := CertifiedTagH256 tag79TurboD
 
 /-- Per-instance certification for `tags-87-h256`. -/
-abbrev CertifiedTags87H256 := CertifiedTagH256 tag87D87
+abbrev CertifiedTags87H256 := CertifiedTagH256 tag87H256D
 
 /-- **Open obligation: every published production `tagH256` lock is certified.** -/
 def FundedTagH256CertifiedObligation

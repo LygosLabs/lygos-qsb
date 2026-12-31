@@ -15,7 +15,7 @@ Bridges:
        - Lygos Rust pure interpreter (`lygos_qsb::interp::verify_input`, PRE_TAPROOT)
        - Bitcoin Core 26.0 (`bitcoinconsensus::verify_with_flags`, VERIFY_ALL_PRE_TAPROOT)
      across 4,000+ valid and adversarial `tags-79-h256-turbo` (`D = [58, 59x5, 58, 59x2]`) and
-     `tags-87-h256` (`D = [58, 59x5, 57, 59x2]`) cases, asserting 0 disagreements.
+     `tags-87-h256` (`D = [58, 59x5, 58, 59, 58]`) cases, asserting 0 disagreements.
 
 Usage:
   python3 proofs/pqsb-lean/scripts/tags_h256_crosscheck.py \
@@ -49,7 +49,7 @@ DEFAULT_BRIDGE = (
 DEFAULT_LEAN_BIN = LEAN_DIR / ".lake" / "build" / "bin" / "pqsb-script-check"
 
 H256_D79_TURBO = [58, 59, 59, 59, 59, 59, 58, 59, 59]
-H256_D87 = [58, 59, 59, 59, 59, 59, 57, 59, 59]
+H256_D87 = [58, 59, 59, 59, 59, 59, 58, 59, 58]
 H256_DTEST = [58, 59, 59, 59, 59, 59, 59, 59, 59]
 
 OP_1 = 0x51

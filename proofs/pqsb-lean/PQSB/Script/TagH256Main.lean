@@ -30,12 +30,12 @@ remaining pick-phase hypotheses.
   2. `tags79H256Turbo_forgery_script` and `tags79H256Turbo_forgery_of_context`: **unconditional**
      over ALL 18 pubkeys `{A_0..8, B_0..8}` at every gate and ALL 256 sighash bytes:
      `α^1000 * 2^78854 < 1` (`α < 2^(-78.854)`).
-* **Production `tags-87-h256` secp256k1 density bounds (`d = [58, 59×5, 57, 59×2]`):**
+* **Production `tags-87-h256` secp256k1 density bounds (`d = [58, 59×5, 58, 59, 58]`):**
   1. `tags87H256_forgery_87_matched_script`: exact matched-key star density bound
-     `α^1000 * 2^86994 < 1` (`α < 2^(-86.994)`).
+     `α^1000 * 2^86850 < 1` (`α < 2^(-86.850)`).
   2. `tags87H256_forgery_87_script` and `tags87H256_forgery_87_of_context`: **unconditional**
      over ALL 18 pubkeys `{A_0..8, B_0..8}` at every gate and ALL 256 sighash bytes:
-     `α^1000 * 2^82183 < 1` (`α < 2^(-82.183)`).
+     `α^1000 * 2^86843 < 1` (`α < 2^(-86.843)`).
 * **Wire-witness completeness (`54` wire items = `53` payload `≤ 80` B + `3,111 B` `witnessScript`):**
   1. `tagsH256_complete_generic`,
   2. `tags79H256Turbo_complete`, `tags79H256Turbo_complete_wire`,
@@ -236,7 +236,7 @@ theorem tags79H256Turbo_forgery_of_context
 
 open scoped Classical in
 /-- Unconditional matched-key star-topology density bound for `tags-87-h256`:
-`α^1000 * 2^86994 < 1` (`α < 2^(-86.994)`). -/
+`α^1000 * 2^86850 < 1` (`α < 2^(-86.850)`). -/
 theorem tags87H256_forgery_87_matched_script
     (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
     (hc : C.c = PQSB.secpP - PQSB.secpQ)
@@ -247,8 +247,8 @@ theorem tags87H256_forgery_87_matched_script
     (sPool : Fin 84 → ZMod PQSB.secpQ)
     (yHub : Fin 256 → ZMod PQSB.secpQ) (yGate : Fin 9 → Fin 256 → ZMod PQSB.secpQ) :
     (((Finset.univ.filter fun z : Fin 10 → ZMod PQSB.secpQ =>
-        TagH256MatchedBindingRun C coms pub pad tag87D87 G Tg sPool yHub yGate z).card : ℚ)
-        / (PQSB.secpQ : ℚ) ^ 10) ^ 1000 * 2 ^ 86994 < 1 :=
+        TagH256MatchedBindingRun C coms pub pad tag87H256D G Tg sPool yHub yGate z).card : ℚ)
+        / (PQSB.secpQ : ℚ) ^ 10) ^ 1000 * 2 ^ 86850 < 1 :=
   tags87H256_forgery_87_matched_of_pick tagH256_pick_sound C hr hc coms pub pad
     hcoms hpub hpad G Tg hGcard hA sPool yHub yGate
 
@@ -256,7 +256,7 @@ open scoped Classical in
 /-- **Unconditional top-level script security theorem for `tags-87-h256`** (covering ALL 18
 pubkeys `{A_0..8, B_0..8}` at every gate and ALL 256 sighash bytes, `μ ≤ 1`, distinct low-S
 scalars, distinct non-`0x01` hub/gate digests):
-`α^1000 * 2^82183 < 1` (`α < 2^(-82.183)`). -/
+`α^1000 * 2^86843 < 1` (`α < 2^(-86.843)`). -/
 theorem tags87H256_forgery_87_script
     (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
     (hc : C.c = PQSB.secpP - PQSB.secpQ)
@@ -269,14 +269,14 @@ theorem tags87H256_forgery_87_script
     (yHub : Fin 256 → ZMod PQSB.secpQ) (yGate : Fin 9 → Fin 256 → ZMod PQSB.secpQ)
     (hdiff : ∀ (i : Fin 9) (v : Fin 256), v ≠ 1 → yHub v ≠ yGate i v) :
     (((Finset.univ.filter fun z : Fin 10 → ZMod PQSB.secpQ =>
-        TagH256BindingRun C coms pub pad tag87D87 G Tg sPool yHub yGate z).card : ℚ)
-        / (PQSB.secpQ : ℚ) ^ 10) ^ 1000 * 2 ^ 82183 < 1 :=
+        TagH256BindingRun C coms pub pad tag87H256D G Tg sPool yHub yGate z).card : ℚ)
+        / (PQSB.secpQ : ℚ) ^ 10) ^ 1000 * 2 ^ 86843 < 1 :=
   tags87H256_forgery_87_of_pick tagH256_pick_sound C hr hc coms pub pad
     hcoms hpub hpad G Tg hGcard hA sPool hs_dist yHub yGate hdiff
 
 open scoped Classical in
 /-- Unconditional top-level script security theorem for `tags-87-h256` over a fixed context
-family outside `Bad`: `α^1000 * 2^82183 < 1` (`α < 2^(-82.183)`). -/
+family outside `Bad`: `α^1000 * 2^86843 < 1` (`α < 2^(-86.843)`). -/
 theorem tags87H256_forgery_87_of_context
     (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
     (hc : C.c = PQSB.secpP - PQSB.secpQ)
@@ -293,19 +293,19 @@ theorem tags87H256_forgery_87_of_context
     (decOf : (Fin 10 → ZMod PQSB.secpQ) → ByteArray → Option E)
     (hspec : ∀ z, CryptoSpec (opsOf z) C (digOf z) (decOf z))
     (hz : ∀ z (k : Fin 10),
-      digOf z .witnessV0 (tagH256CodeAfterSep coms pub pad tag87D87 k) 1 = z k)
+      digOf z .witnessV0 (tagH256CodeAfterSep coms pub pad tag87H256D k) 1 = z k)
     (hyHub : ∀ z (v : Fin 256), v ≠ 1 →
-      digOf z .witnessV0 (tagH256CodeAfterSep coms pub pad tag87D87 (Fin.last 9)) v = yHub v)
+      digOf z .witnessV0 (tagH256CodeAfterSep coms pub pad tag87H256D (Fin.last 9)) v = yHub v)
     (hyGate : ∀ z (i : Fin 9) (v : Fin 256), v ≠ 1 →
-      digOf z .witnessV0 (tagH256CodeAfterSep coms pub pad tag87D87 i.castSucc) v = yGate i v)
+      digOf z .witnessV0 (tagH256CodeAfterSep coms pub pad tag87H256D i.castSucc) v = yGate i v)
     (Bad : (Fin 10 → ZMod PQSB.secpQ) → Prop)
     (hbad : ∀ z w c,
-      TagH256Extracted (opsOf z) C (digOf z) (decOf z) coms pub pad tag87D87 w c →
+      TagH256Extracted (opsOf z) C (digOf z) (decOf z) coms pub pad tag87H256D w c →
       Tag87OpeningBound C G Tg sPool w c ∨ Bad z) :
     (((Finset.univ.filter fun z : Fin 10 → ZMod PQSB.secpQ =>
-        (∃ w, evalSegwitV0 (opsOf z) (tagH256Script coms pub pad tag87D87) w = true) ∧
+        (∃ w, evalSegwitV0 (opsOf z) (tagH256Script coms pub pad tag87H256D) w = true) ∧
           ¬ Bad z).card : ℚ)
-        / (PQSB.secpQ : ℚ) ^ 10) ^ 1000 * 2 ^ 82183 < 1 :=
+        / (PQSB.secpQ : ℚ) ^ 10) ^ 1000 * 2 ^ 86843 < 1 :=
   tags87H256_forgery_87_of_context_of_pick tagH256_pick_sound C hr hc coms pub pad
     hcoms hpub hpad G Tg hGcard hA sPool hs_dist yHub yGate hdiff
     opsOf digOf decOf hspec hz hyHub hyGate Bad hbad
@@ -421,19 +421,19 @@ theorem tags87H256_complete
     (hS_open : ∀ i, parseStrictDER (Sigma i) = some (PQSB.secpR, sS i, 1) ∧
       0 < sS i ∧ sS i ≤ PQSB.secpQ / 2)
     (hstd : ownerSig.size ≤ 73 ∧
-      (∀ i, (B i).size = 33 ∧ (A i).size = 33 ∧ (T i).size = tag87D87 i) ∧
+      (∀ i, (B i).size = 33 ∧ (A i).size = 33 ∧ (T i).size = tag87H256D i) ∧
       (∀ k, (tags k).size = 32))
-    (hown : checkSig ops .witnessV0 (tagH256CodeAfterSep coms pub pad tag87D87 0)
+    (hown : checkSig ops .witnessV0 (tagH256CodeAfterSep coms pub pad tag87H256D 0)
       ownerSig pub = some true)
     (hgates : ∀ i : Fin 9,
-      Tag87GateChecks ops (tagH256Script coms pub pad tag87D87) coms pub tag87D87
+      Tag87GateChecks ops (tagH256Script coms pub pad tag87H256D) coms pub tag87H256D
         (mkTag87Witness ownerSig wNums tags Sigma B A T) i (.b i))
-    (hhub : Tag87HubChecks ops (tagH256Script coms pub pad tag87D87) coms pub tag87D87
+    (hhub : Tag87HubChecks ops (tagH256Script coms pub pad tag87H256D) coms pub tag87H256D
       (mkTag87Witness ownerSig wNums tags Sigma B A T)) :
     let w := mkTag87Witness ownerSig wNums tags Sigma B A T
-    evalSegwitV0 ops (tagH256Script coms pub pad tag87D87) w = true ∧
+    evalSegwitV0 ops (tagH256Script coms pub pad tag87H256D) w = true ∧
     w.length = 53 ∧ w.length ≤ 100 ∧ (∀ b ∈ w, b.size ≤ 80) ∧
-    (tagH256Script coms pub pad tag87D87).size = 3111 :=
+    (tagH256Script coms pub pad tag87H256D).size = 3111 :=
   tags87H256_complete_of_pickRun tagH256_pick_run ops coms pub pad hc hpub hpad hpadTrue
     es ts wNums rest hrun ownerSig tags Sigma B A T sS hS hT hS_open hstd hown hgates hhub
 
@@ -452,16 +452,16 @@ theorem tags87H256_complete_wire
     (hS_open : ∀ i, parseStrictDER (Sigma i) = some (PQSB.secpR, sS i, 1) ∧
       0 < sS i ∧ sS i ≤ PQSB.secpQ / 2)
     (hstd : ownerSig.size ≤ 73 ∧
-      (∀ i, (B i).size = 33 ∧ (A i).size = 33 ∧ (T i).size = tag87D87 i) ∧
+      (∀ i, (B i).size = 33 ∧ (A i).size = 33 ∧ (T i).size = tag87H256D i) ∧
       (∀ k, (tags k).size = 32))
-    (hown : checkSig ops .witnessV0 (tagH256CodeAfterSep coms pub pad tag87D87 0)
+    (hown : checkSig ops .witnessV0 (tagH256CodeAfterSep coms pub pad tag87H256D 0)
       ownerSig pub = some true)
     (hgates : ∀ i : Fin 9,
-      Tag87GateChecks ops (tagH256Script coms pub pad tag87D87) coms pub tag87D87
+      Tag87GateChecks ops (tagH256Script coms pub pad tag87H256D) coms pub tag87H256D
         (mkTag87Witness ownerSig wNums tags Sigma B A T) i (.b i))
-    (hhub : Tag87HubChecks ops (tagH256Script coms pub pad tag87D87) coms pub tag87D87
+    (hhub : Tag87HubChecks ops (tagH256Script coms pub pad tag87H256D) coms pub tag87H256D
       (mkTag87Witness ownerSig wNums tags Sigma B A T)) :
-    let sc := tagH256Script coms pub pad tag87D87
+    let sc := tagH256Script coms pub pad tag87H256D
     let wire := mkTag87WireWitness ownerSig wNums tags Sigma B A T sc
     wire.length = 54 ∧
     wire.getLast? = some sc ∧

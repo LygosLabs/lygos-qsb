@@ -4364,7 +4364,7 @@ fn cmd_grind_h256_prod(kind: LockKind, threads: usize, search_seed_byte: u8) {
             0x87u8,
             tags_h256::LIMITS_87,
             "tags-87-h256",
-            "D = [58, 59*5, 57, 59, 59]",
+            "D = [58, 59*5, 58, 59, 58]",
         ),
         _ => panic!("expected Tags79H256Turbo or Tags87H256"),
     };
@@ -4544,9 +4544,9 @@ fn emit_h256_prod_fixture_cases(
     valid_cat: &str,
     adv_cat: &str,
     label: &str,
-    expected_t0: usize,
-    expected_t6: usize,
+    expected_t: [usize; 3],
 ) {
+    let [expected_t0, expected_t6, expected_t8] = expected_t;
     let raw = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let v: Value = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {path}: {e}"));
     let spk = hex::decode(v["script_pubkey"].as_str().unwrap()).unwrap();
@@ -4566,9 +4566,14 @@ fn emit_h256_prod_fixture_cases(
         expected_t6,
         "{label}: T_6 length mismatch"
     );
+    assert_eq!(
+        w[T87_POSITIONS[8].1].len(),
+        expected_t8,
+        "{label}: T_8 length mismatch"
+    );
 
-    // Flip bit & pad over limit on T_0 and T_6
-    for (g, glen) in [(0usize, expected_t0), (6, expected_t6)] {
+    // Flip bit & pad over limit on T_0, T_6, and T_8
+    for (g, glen) in [(0usize, expected_t0), (6, expected_t6), (8, expected_t8)] {
         let ti = T87_POSITIONS[g].1;
         let mut m = w.clone();
         m[ti][glen / 2] ^= 0x01;
@@ -4792,13 +4797,14 @@ fn emit_h256_lock_mutations(
         }
 
         // Cross-layout tightened script checks:
-        // If current d[6] > 58 (test), test against turbo_79 (58) and prod_87 (57);
-        // if current d[6] == 58 (turbo_79), test against prod_87 (57).
-        for (target_name, target_layout) in [
-            ("turbo79_d58", TagsH256Layout::turbo_79()),
-            ("prod87_d57", TagsH256Layout::prod_87()),
+        // If current d[gate] > target.d[gate] (e.g., test-length d[6]=59 vs turbo_79 d[6]=58,
+        // or test/turbo_79 d[8]=59 vs prod_87 d[8]=58), verify tightened scripts reject both
+        // oversized and truncated T_gate signatures.
+        for (target_name, gate_idx, target_layout) in [
+            ("turbo79_d58_g6", 6usize, TagsH256Layout::turbo_79()),
+            ("prod87_d58_g8", 8usize, TagsH256Layout::prod_87()),
         ] {
-            if p.layout.d[6] <= target_layout.d[6] {
+            if p.layout.d[gate_idx] <= target_layout.d[gate_idx] {
                 continue;
             }
             let tight_script =
@@ -4809,7 +4815,7 @@ fn emit_h256_lock_mutations(
             emit_case(
                 out,
                 &cat("adv_der_length_limit"),
-                &format!("{target_name}_with_{}B_T6", p.layout.d[6]),
+                &format!("{target_name}_with_{}B_T{gate_idx}", p.layout.d[gate_idx]),
                 false,
                 &spk_tight,
                 f.amount(),
@@ -4817,11 +4823,11 @@ fn emit_h256_lock_mutations(
                 0,
             );
             let mut m_trunc = w.clone();
-            m_trunc[T87_POSITIONS[6].1].truncate(usize::from(target_layout.d[6]));
+            m_trunc[T87_POSITIONS[gate_idx].1].truncate(usize::from(target_layout.d[gate_idx]));
             emit_case(
                 out,
                 &cat("adv_der_length_limit"),
-                &format!("{target_name}_truncated_T6"),
+                &format!("{target_name}_truncated_T{gate_idx}"),
                 false,
                 &spk_tight,
                 f.amount(),
@@ -5504,8 +5510,7 @@ fn cmd_emit_spends_h256(d79_spend_path: Option<&str>, d87_spend_path: Option<&st
             "h256_79_valid_prod_d79",
             "h256_79_adv_prod_d79",
             "recorded_d79_turbo_signet_7_spend",
-            58,
-            58,
+            [58, 58, 59],
         );
     }
     if let Some(path) = d87_spend_path {
@@ -5515,8 +5520,7 @@ fn cmd_emit_spends_h256(d79_spend_path: Option<&str>, d87_spend_path: Option<&st
             "h256_87_valid_prod_d87",
             "h256_87_adv_prod_d87",
             "recorded_d87_h256_signet_7_spend",
-            58,
-            57,
+            [58, 58, 58],
         );
     }
 

@@ -61,9 +61,9 @@ pub enum LockKind {
     /// `~124.8 b` Grover preimage resistance. See `crate::tags_h256`.
     #[serde(rename = "tags-79-h256-turbo")]
     Tags79H256Turbo,
-    /// `tags-87-h256`: Zero-RIPEMD Standard+ Lock (`N=84`, `H=9`, `g=5`, `D = [58, 59×5, 57, 59×2]`),
+    /// `tags-87-h256`: Zero-RIPEMD Standard+ Lock (`N=84`, `H=9`, `g=5`, `D = [58, 59×5, 58, 59, 58]`),
     /// `OP_HASH256` 32-byte openings + `OP_SHA256` 32-byte deferred tags, `3,111 B / 201 ops`,
-    /// `EpochWidth::Bits28`, `2^-82.183` unconditional all-18-key peeling (`2^-86.994` matched-key) in-flight /
+    /// `EpochWidth::Bits28`, `2^-86.843` unconditional all-18-key (`2^-86.850` matched-key) in-flight /
     /// `~124.8 b` Grover preimage resistance. See `crate::tags_h256`.
     #[serde(rename = "tags-87-h256")]
     Tags87H256,
@@ -628,8 +628,8 @@ impl TagsH256Layout {
         }
     }
 
-    /// Production `tags-87-h256` (`3,111 B`, `201 ops`, `D = [58, 59×5, 57, 59×2]`,
-    /// `2^-82.183` all-18-key / `2^-86.994` matched, `~124.8 b` Grover, `EpochWidth::Bits28`, `SIGHASH_ALL`).
+    /// Production `tags-87-h256` (`3,111 B`, `201 ops`, `D = [58, 59×5, 58, 59, 58]`,
+    /// `2^-86.843` all-18-key / `2^-86.850` matched, `~124.8 b` Grover, `EpochWidth::Bits28`, `SIGHASH_ALL`).
     pub const fn prod_87() -> Self {
         Self {
             kind_label: "tags-87-h256",
@@ -672,19 +672,18 @@ impl TagsH256Layout {
         }
     }
 
-    /// Secondary tight gate (`D_0` at `d = 58`), checked before computing the remaining 7 digests.
+    /// Secondary tight gate (`i != tight_gate()` with `d[i] < 59`), preferring the tightest gate
+    /// and breaking ties by highest gate index `i` (shortest `scriptCode` after `OP_CODESEPARATOR`):
+    /// `Some(0)` for `tags-79-h256-turbo` and `Some(8)` (`D_8 = 206 B`, `nb = 1`, 2 SHA-256
+    /// compressions) for `tags-87-h256`.
     pub fn second_gate(&self) -> Option<usize> {
         let tg = self.tight_gate();
-        if tg != crate::tags_h256::SECOND_GATE && self.d[crate::tags_h256::SECOND_GATE] < 59 {
-            Some(crate::tags_h256::SECOND_GATE)
-        } else {
-            self.d
-                .iter()
-                .enumerate()
-                .filter(|&(i, &v)| i != tg && v < 59)
-                .min_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
-                .map(|(i, _)| i)
-        }
+        self.d
+            .iter()
+            .enumerate()
+            .filter(|&(i, &v)| i != tg && v < 59)
+            .min_by_key(|&(i, &v)| (v, std::cmp::Reverse(i)))
+            .map(|(i, _)| i)
     }
 
     /// Default two-level epoch width for this layout (`Bits20` for `tags-79-h256-turbo`, `Bits28` otherwise).

@@ -6,7 +6,8 @@ Interface specification for the 120-byte `OP_HASH256` + `OP_SHA256`
 `tags-87-h256` (`PQSB.Script.tagH256Script`):
 * `OP_SHA256` and `OP_HASH256` single-step operational inversions (`step_sha256_h256_iff`,
   `step_hash256_h256_iff`);
-* Window-profile validity for `tag79TurboD` (`tag79TurboD_limitsValid`);
+* Window-profile validity for `tag79TurboD` and `tag87H256D` (`tag79TurboD_limitsValid`,
+  `tag87H256D_limitsValid`);
 * Single-bank 84-commitment `PUSH(32)` characterization (`runs_tagH256PushComs_iff`);
 * Five-phase execution decomposition (`tagH256_run_phases`);
 * Prop-valued pick-phase interfaces (`TagH256PickLen`, `TagH256PickSound`, `TagH256PickRun`)
@@ -67,9 +68,13 @@ theorem step_hash256_h256_iff {S : Stack} {n pc pb : ℕ} {st' : ExecState} :
 
 end Hash256Steps
 
-/-! ### Window-profile validity for `tags-79-h256-turbo` -/
+/-! ### Window-profile validity for `tags-79-h256-turbo` and `tags-87-h256` -/
 
 theorem tag79TurboD_limitsValid : Tag87LimitsValid tag79TurboD := by
+  refine ⟨fun i => ?_, by decide⟩
+  fin_cases i <;> decide
+
+theorem tag87H256D_limitsValid : Tag87LimitsValid tag87H256D := by
   refine ⟨fun i => ?_, by decide⟩
   fin_cases i <;> decide
 

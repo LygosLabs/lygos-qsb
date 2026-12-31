@@ -2321,33 +2321,37 @@ fn model_agrees_on_tags_87_star_jobs() {
 
 /// TV7 star-topology `tags-79-h256-turbo` and `tags-87-h256` jobs (Mode 5 epoch, Mode 1 fresh,
 /// Mode 4 aligned) at both production and test lengths: verify full 9-gate star header
-/// (`topology = 1`, `order[0] == 6` Dual-52 `D_6` and `order[1] == 0` `D_0` for both production
-/// kinds, 10 templates `D_0..D_9`, 168 signed keys), round-trip serialization, TV7 table build,
-/// exact bit-for-bit parity across TV7 `Model`, `Job::try_index`, and `fast::Plan`, and
-/// end-to-end `search::tags_h256` / `TagsH256Lock::match_tx`.
+/// (`topology = 1`, `order[0] == 6` Dual-52 `D_6`, `order[1] == 0` for `tags-79-h256-turbo` and
+/// `order[1] == 8` `D_8 = 206 B` / `order[2] == 0` for `tags-87-h256`, 10 templates `D_0..D_9`,
+/// 168 signed keys), round-trip serialization, TV7 table build, exact bit-for-bit parity across
+/// TV7 `Model`, `Job::try_index`, and `fast::Plan`, and end-to-end `search::tags_h256` /
+/// `TagsH256Lock::match_tx`.
 #[test]
 fn model_agrees_on_tags_h256_star_jobs() {
     use crate::spend::{EpochWidth, SpendMode};
     use crate::tags_h256::TagsH256Lock;
 
-    for (name, layout, is_test, expected_width) in [
+    for (name, layout, is_test, expected_width, expected_second) in [
         (
             "tags-79-h256-turbo",
             crate::kind::TagsH256Layout::turbo_79(),
             false,
             EpochWidth::Bits20,
+            Some(0u32),
         ),
         (
             "tags-87-h256",
             crate::kind::TagsH256Layout::prod_87(),
             false,
             EpochWidth::Bits28,
+            Some(8u32),
         ),
         (
             "tags-h256-test",
             test_lengths::tags_h256(),
             true,
             EpochWidth::Bits28,
+            None,
         ),
     ] {
         let lock = TagsH256Lock::from_key(&VaultKey([0x57; 32]), layout).unwrap();
@@ -2362,10 +2366,13 @@ fn model_agrees_on_tags_h256_star_jobs() {
             unreachable!()
         };
         assert_eq!(ep.digests.len(), 10, "{name}");
-        if !is_test {
-            // Both tags-79-h256-turbo and tags-87-h256 MUST scan Dual-52 D_6 first, then D_0.
+        if let Some(sec) = expected_second {
+            // Both production kinds MUST scan Dual-52 D_6 first, then their shortest secondary gate.
             assert_eq!(ep.order[0], 6, "{name}: D_6 must be scanned first");
-            assert_eq!(ep.order[1], 0, "{name}: D_0 must be scanned second");
+            assert_eq!(ep.order[1], sec, "{name}: D_{sec} must be scanned second");
+            if name == "tags-87-h256" {
+                assert_eq!(ep.order[2], 0, "{name}: D_0 must be scanned third");
+            }
         }
         assert_eq!(Job::from_bytes(&j_epoch.to_bytes()).unwrap(), j_epoch);
 
@@ -2379,6 +2386,27 @@ fn model_agrees_on_tags_h256_star_jobs() {
         assert_eq!(words[14] as usize + 168, words[15] as usize, "{name}");
         assert_eq!(words[15] as usize + BKT_WORDS, words[12] as usize, "{name}");
         assert_eq!(words[12] as usize + NEAR_WORDS, words.len(), "{name}");
+        // Verify Dual-52 descriptor alignment on D_6 (desc 7) and Hub D_9 (desc 10), and nb == 1 on D_8 (desc 9).
+        let desc = |i: usize| {
+            (
+                words[DESC_AT + DESC_LEN * i + 1],
+                words[DESC_AT + DESC_LEN * i + 2],
+                words[DESC_AT + DESC_LEN * i + 3],
+                words[DESC_AT + DESC_LEN * i + 4],
+            )
+        };
+        assert_eq!(
+            desc(7),
+            (1, 11, 0, 0),
+            "{name}: D_6 must be Dual-52 (nb=1, q=11, r=0, spill=0)"
+        );
+        assert_eq!(
+            desc(10),
+            (1, 11, 0, 0),
+            "{name}: D_9 hub must be Dual-52 (nb=1, q=11, r=0, spill=0)"
+        );
+        assert_eq!(desc(9).0, 1, "{name}: D_8 must fit in 1 inner block (nb=1)");
+        assert_eq!(desc(9).3, 0, "{name}: D_8 must not spill");
 
         let fresh_tpl = template(Family::Pins);
         let j_fresh = job::tags_h256_nonce_job(&lock, &fresh_tpl, &seed).unwrap();

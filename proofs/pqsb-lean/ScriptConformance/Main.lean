@@ -706,7 +706,7 @@ private def runEmitTagsH256 : IO UInt32 := do
       let some pad := fromHex parts[2]! | do IO.eprintln "emit-tagsh256: bad pad"; return 1
       let limits : Fin 9 → Nat ←
         if parts.length == 3 || parts[3]! == "-" || parts[3]! == "87" || parts[3]! == "tags-87-h256" then
-          pure PQSB.Script.tag87D87
+          pure PQSB.Script.tag87H256D
         else if parts[3]! == "79" || parts[3]! == "turbo" || parts[3]! == "tags-79-h256-turbo" then
           pure tagH256D79Turbo
         else do
