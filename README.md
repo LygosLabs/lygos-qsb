@@ -8,21 +8,50 @@ For standalone, independent (including air-gapped) vault recovery from a 12- or 
 
 ---
 
-## Shipped Locks & Signing Modes
+## Shipped Locks: Security, Sizing & Benchmarks
 
-| Lock ID | App label | Script type | Openings / Reveal | Modeled in-flight forgery work (classical / idealized Grover) |
-|---|---|---|---|---|
-| `tags-79-h256-turbo` | Turbo Zero-RIPEMD (SegWit) | Single-bank P2WSH (`N = 84`, `h = 9`, `c = 5` deferred tags, `OP_15` multisig, `OP_HASH256` + `OP_SHA256`, **zero RIPEMD-160**, `3,111 B`) | `μ = 1` arrangement | `~2^79` (`2^-78.854` unconditional all-18-key / `2^-78.994` matched) / `~2^39.5` (`~2^124.8` Grover at rest) |
-| `tags-87-h256` | Standard+ Zero-RIPEMD (SegWit) | Single-bank P2WSH (`N = 84`, `h = 9`, `c = 5` deferred tags, `OP_15` multisig, `OP_HASH256` + `OP_SHA256`, **zero RIPEMD-160**, `3,111 B`) | `μ = 1` arrangement | `~2^87` matched (`2^-86.994`; `2^-82.183` unconditional all-18-key peeling) / `~2^41`–`2^43.5` (`~2^124.8` Grover at rest) |
-| `tags-80-v2` | Standard v2 (SegWit) | Dual-bank P2WSH (`N = 114`/bank: `73` shared + `41` private, `h = 8`, `c = 4` deferred tags, `3,592 B`) | `μ = 1` canonical bank | `~2^80` (`2^-79.725` unconditional all-16-key / `2^-79.999` matched) / `~2^40` |
-| `tags-87` | Standard+ (SegWit) | Single-bank P2WSH (`N = 84`, `h = 9`, `c = 5` deferred tags, `OP_15` multisig, `2,103 B`) | `μ = 1` arrangement | `~2^87` matched (`2^-86.994`; `2^-82.183` unconditional all-18-key peeling) / `~2^41`–`2^43.5` |
-| `tags-80` | Standard v1 (SegWit) | P2WSH (`N = 113`, 8 positions, 3 tags) | `μ = 1` arrangement | `~2^80` (`2^-79.999`) / `~2^40` |
-| `pins-80` | Standard (earlier SegWit) | P2WSH (`N = 79`, 9 positions, 4 pins) | `μ = 120` | `~2^80` (`2^-80.09`) / `~2^40` |
-| `legacy-124` | Enhanced (bare legacy) | Bare multisig-style script (`K = 206`) | 4 components | `~2^124` / `~2^62` |
+| Lock ID | App label | Hash / Layout | Script bytes / ops | Spend vsize (1-in 1-out) | Expected tries | At-rest Grover (P2WSH / disclosed pool) | In-flight forgery work (classical / idealized Grover) | Two-level epoch (`C_K` loss) |
+|---|---|---|---:|---:|---:|---|---|---|
+| `tags-79-h256-turbo` | Turbo Zero-RIPEMD | `OP_HASH256` + `OP_SHA256`, **zero RIPEMD-160** (`N = 84`, `h = 9`, `c = 5`, `OP_15` CMSV) | `3,111 B` / `201` | `1,394 vB` | `~10.9M` (`2^23.37`) | `~2^128` / `~2^124.8` | `2^-78.854` uncond. all-18-key (`2^-78.994` matched) / `~2^39.5` | `2^20` (`< 0.160 b`) |
+| `tags-87-h256` | Standard+ Zero-RIPEMD | `OP_HASH256` + `OP_SHA256`, **zero RIPEMD-160** (`N = 84`, `h = 9`, `c = 5`, `OP_15` CMSV) | `3,111 B` / `201` | `1,394 vB` | `~2.77B` (`2^31.37`) | `~2^128` / `~2^124.8` | `2^-82.183` uncond. all-18-key (`2^-86.994` matched) / `~2^41.1`–`2^43.5` | `2^28` (`< 0.160 b`) |
+| `tags-80-v2` | Standard v2 | `OP_HASH160` + `OP_RIPEMD160`, dual-bank (`73` shared + `41`/bank, `h = 8`, `c = 4`, `OP_12` CMSV) | `3,592 B` / `201` | `1,459 vB` | `~41.6M` (`2^25.31`) | `~2^128` / `~2^76.4` | `2^-79.725` uncond. all-16-key (`2^-79.999` matched) / `~2^40` | `2^24` (`< 0.405 b`) |
+| `tags-87` | Standard+ | `OP_HASH160` + `OP_RIPEMD160`, single-bank (`N = 84`, `h = 9`, `c = 5`, `OP_15` CMSV) | `2,103 B` / `201` | `1,142 vB` | `~2.77B` (`2^31.37`) | `~2^128` / `~2^76.8` | `2^-82.183` uncond. all-18-key (`2^-86.994` matched) / `~2^41.1`–`2^43.5` | `2^28` (`< 0.160 b`) |
+| `tags-80` | Standard v1 | `OP_HASH160` + `OP_RIPEMD160`, single-bank (`N = 113`, `h = 8`, `c = 3` tags) | `2,686 B` / `201` | `1,223 vB` | `~184M` (`2^27.46`) | `~2^128` / `~2^76.6` | `2^-79.999` / `~2^40` | `2^28` (`< 2.169 b`) |
+| `pins-80` | Standard (earlier) | `OP_HASH160` + `OP_RIPEMD160`, single-bank (`N = 79`, `h = 9`, `c = 4` pins, `μ ≤ 120`) | `1,985 B` / `201` | `1,104 vB` | `~3.71B` (`2^31.79`) | `~2^128` / `~2^76.8` | `2^-80.09` / `~2^40` | `2^28` (`< 0.055 b`) |
+| `legacy-124` | Enhanced (bare legacy) | `OP_SHA1`, 4-component bare script (`K = 206`, nonstandard funding `scriptPubKey`) | `9,987 B` / `199` | `1,795 vB` | `~2^28` nonce + `3×~2^26` sub | `~2^76` *(bare script)* | `~2^124` / `~2^62` | `fresh` only |
 
 *Legacy compatibility note:* `LockKind::Mpins80Dev` and `SpendMode::FreshAligned` remain exported solely for backwards compatibility with earlier internal test/recovery fixtures; they are retired and never used for new vaults.
 
-*Before a spend is broadcast, none of a vault's hash commitments have revealed openings on-chain; the modeled figures above apply to forging a competing transaction once an honest spend is in flight (modeled estimates, not a promise). See [`LYGOS-PROOFS.md`](LYGOS-PROOFS.md) for the exact proved bounds, epoch factors, and named assumptions.*
+*Notes on sizing & security:*
+- **Consensus ops** include `OP_CHECKMULTISIG[VERIFY]` pubkey counts (`186 + 15 = 201` for `tags-79-h256-turbo`, `tags-87-h256`, and `tags-87`; `189 + 12 = 201` for `tags-80-v2`; `181 + 18 = 199` for `legacy-124`). **Spend vsize** is the worst-case bound (`LockKind::spend_vsize_bound_as`) for 1 vault input paying 1 P2WPKH output plus the 34-byte `OP_RETURN` nonce output (`legacy-124` carries its `9,987 B` bare script in the funding transaction, not the spend).
+- **At rest vs. in flight:** Before a SegWit vault is spent, only its 32-byte `SHA-256` P2WSH script hash is on-chain (`~2^128` idealized Grover); even if a vault's `witnessScript` is disclosed beforehand, `tags-79-h256-turbo` and `tags-87-h256` eliminate 160-bit `OP_HASH160`/`OP_RIPEMD160` commitments completely (`~2^124.8` multi-target Grover over `N = 84` 256-bit `OP_HASH256` commitments). In-flight figures bound forging a competing spend once an honest spend is broadcast (modeled estimates, not a promise). See [`LYGOS-PROOFS.md`](LYGOS-PROOFS.md) for the exact Lean 4 theorems, epoch factors, and named assumptions.
+
+### Measured CPU Search Performance
+
+Measured with `examples/bench.rs` on an **AMD Ryzen 9 5950X** (16 cores / 32 threads, x86-64 `SHA-NI` backend, release profile, uncontended):
+
+| Lock ID | `fresh` throughput | `two-level` throughput | `two-level` speedup | End-to-end spend time (32T CPU, search + sign + consensus gate) |
+|---|---:|---:|---:|---|
+| `tags-79-h256-turbo` | `44.2 M tries/s` | **`197.3 M tries/s`** | `4.5×` | **p50 `0.08 s`**, p95 `0.19 s` *(10 measured spends)* |
+| `tags-80-v2` | `42.4 M tries/s` | **`204.4 M tries/s`** | `4.8×` | **p50 `0.14 s`**, p95 `0.59 s` *(10 measured spends)* |
+| `tags-80` | `36.3 M tries/s` | **`191.1 M tries/s`** | `5.3×` | **p50 `0.76 s`**, p95 `1.39 s` *(5 measured spends)* |
+| `tags-87-h256` | `38.9 M tries/s` | **`211.5 M tries/s`** | `5.4×` | `~13 s` mean / `~9 s` median *(expected at `2.77B` tries)* |
+| `tags-87` | `41.0 M tries/s` | **`207.4 M tries/s`** | `5.1×` | `~13 s` mean / `~9 s` median *(expected at `2.77B` tries)* |
+| `pins-80` | `35.7 M tries/s` | **`176.2 M tries/s`** | `4.9×` | `~21 s` mean / `~15 s` median *(expected at `3.71B` tries)* |
+| `legacy-124` | `51.4 M/s` nonce / `31.1 M/s` sub | — | — | **p50 `15.84 s`**, p95 `22.92 s` *(3 measured `fresh` spends)* |
+
+Reproduce every size, rate, and end-to-end spend timing locally:
+
+```sh
+cargo run --locked --release --example bench -- sizes
+cargo run --locked --release --example bench -- rates
+cargo run --locked --release --example bench -- tags-79-h256-turbo 10 0 0 two-level
+cargo run --locked --release --example bench -- tags-80-v2 10 0 0 two-level
+cargo run --locked --release --example bench -- tags-80 5 0 0 two-level
+cargo run --locked --release --example bench -- legacy-124 3 0 0 fresh
+```
+
+### Architecture Highlights
 
 - **Two-level (2×) signing & Star topology:** Fixes a 32-byte salt per epoch (`2^20` tries for `tags-79-h256-turbo`, `2^24` tries for `tags-80-v2`, `2^28` tries for `tags-87-h256`, `tags-87`, `tags-80`, and `pins-80`) and iterates masked `nLockTime` (with final sequence `0xffffffff`), saving the BIP-143 midstate and hashing only the final SHA-256 block per try. For all Star locks (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`), TV7 search adds an 18-bit Stage-1 filter, bucketed top-32 Stage-2 index, ARMv8 SHA-2, and x86-64 SHA-NI 2× acceleration (`src/fast_x86.rs`).
 - **Pre-funding script verification ([`src/proven.rs`](src/proven.rs)):** Independently rebuilds every SegWit vault script (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`) from Lean's certified bytecode layout before funding and rejects any single-byte mismatch.

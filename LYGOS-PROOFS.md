@@ -19,7 +19,7 @@ A quantum vault is spent by grinding: the device tries transactions until one ha
 | Opening / tag hash | `HASH160` / `RIPEMD160` | `HASH160` / `RIPEMD160` | `HASH160` / `RIPEMD160` | `HASH160` / `RIPEMD160` | **`HASH256` / `SHA256` (zero RIPEMD)** | **`HASH256` / `SHA256` (zero RIPEMD)** |
 | Committed openings | 79 | 113 | 155 total (`73` shared + `41`/bank) | 84 (single-bank) | 84 (single-bank) | 84 (single-bank) |
 | What a spend reveals | 9 pos, 4 pins | 8 pos, 3 tags | 8 pos, 4 deferred tags | 9 pos, 5 deferred tags | 9 pos, 5 deferred tags | 9 pos, 5 deferred tags |
-| Average tries to spend | 2^31.79 | 2^27.46 | 2^25.31 | 2^32.39 | **2^23.37 (~10.88M)** | 2^32.39 |
+| Average tries to spend | 2^31.79 | 2^27.46 | 2^25.31 | 2^31.37 (~2.77B) | **2^23.37 (~10.88M)** | 2^31.37 (~2.77B) |
 | Forgery bound (classical) | 2^-80.09 | 2^-79.999 | 2^-79.725 (all-16) / 2^-79.999 (matched) | 2^-82.183 (all-18) / 2^-86.994 (matched) | **2^-78.854 (all-18)** / 2^-78.994 (matched) | 2^-82.183 (all-18) / 2^-86.994 (matched) |
 | Two-level epoch | 2^28 (`< 0.055` b) | 2^28 (`< 2.169` b) | 2^24 (`< 0.405` b) | 2^28 (`< 0.160` b) | **2^20 (`< 0.160` b)** | **2^28 (`< 0.160` b)** |
 
@@ -69,7 +69,7 @@ Each try changes something in the transaction and re-hashes the BIP-143 signatur
 |---|---|
 | Standard (`pins-80`) + Normal | 1× |
 | Standard (`pins-80`) + 2× | 0.47× |
-| Standard+ (`tags-87` / `tags-87-h256`) + 2× | ~0.71× (1.5× more tries than `pins-80`, 4-compression aligned 2×) |
+| Standard+ (`tags-87` / `tags-87-h256`) + 2× | ~0.35× (~0.75× tries vs `pins-80`, 4-compression aligned 2×) |
 | SegWit v1 (`tags-80`) + Normal | 0.054× |
 | SegWit v1 (`tags-80`) + 2× | 0.029× (~35× faster) |
 | SegWit v2 (`tags-80-v2`) + 2× | ~0.0066× (~4.4× fewer tries than `tags-80` + 2×, ~150× faster than `pins-80` + Normal) |

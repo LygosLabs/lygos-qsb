@@ -2,15 +2,16 @@
 //! standard rules). Prints each run, then p50 and p95 of the time to a checked spend and the tries a second.
 //!
 //! ```text
-//! cargo run --release --example bench -- [legacy-124|pins-80|both] [runs] [threads] [first run]
+//! cargo run --release --example bench -- [kind|both] [runs] [threads] [first run] [fresh|two-level]
 //! cargo run --release --example bench -- rates [threads]
+//! cargo run --release --example bench -- sizes
 //! cargo run --release --example bench -- accept [pins-80|mpins-80-dev|tags-80] [log2 tries] [threads] [seed]
 //! ```
 //!
-//! `rates` times each job mode alone over a fixed range: the CPU's rate for each kind of try, the dev spend modes of
-//! every pins kind included (docs/business-logic/quantum-vaults.md, Experimental spend modes). `accept` scans one
-//! job over `2^log2 tries` nonces at real lengths and counts the candidates (every position passes) and the spends the
-//! signer would release (pins or tags met, the cutoff kept): the measured acceptance per try.
+//! `rates` times each shipped lock kind and signing mode over a fixed range (`fresh` and `two-level`), plus `legacy-124`
+//! nonce and subset modes. `sizes` prints exact witness/bare script byte lengths, consensus opcode counts (non-push ops
+//! plus `OP_CHECKMULTISIG[VERIFY]` pubkey counts), and 1-in 1-out P2WPKH spend vsize bounds for every shipped lock.
+//! `accept` scans one job over `2^log2 tries` nonces at real lengths and counts candidates and accepted spends.
 //!
 //! The vaults come from public test keys and the job seeds from the run number: nothing here is a secret.
 
@@ -83,7 +84,7 @@ fn vault(kind: LockKind) -> Result<VaultLock, QsbError> {
     )
 }
 
-fn one(kind: LockKind, run: u64, opts: &Options) -> Result<Run, QsbError> {
+fn one(kind: LockKind, run: u64, mode: SpendMode, opts: &Options) -> Result<Run, QsbError> {
     let seed = SearchSeed::saved(sha256(
         &[b"lygos-qsb bench".as_slice(), &run.to_le_bytes()].concat(),
     ));
@@ -103,45 +104,45 @@ fn one(kind: LockKind, run: u64, opts: &Options) -> Result<Run, QsbError> {
         }
         VaultLock::Pins(lock) => {
             let funding = fund(&lock.public().script_pubkey())?;
-            let tpl = template(kind, &funding)?;
+            let tpl = template(kind, &funding)?.with_mode(mode)?;
             let Outcome::Found(f) = search::pins(&lock, &tpl, &seed, None, &control, opts)? else {
                 return Err(QsbError::Job("cancelled".into()));
             };
-            let signed = lock.assemble(&f.tx, &funding, &f.sol)?;
-            gate::verify_pins(lock.public(), &funding, &signed)?;
+            let signed = lock.assemble_as(&f.tx, &funding, &f.sol, mode)?;
+            gate::verify_pins_as(lock.public(), &funding, &signed, mode)?;
             f.k
         }
         VaultLock::TagsV2(lock) => {
             let funding = fund(&lock.public().script_pubkey())?;
-            let tpl = template(kind, &funding)?;
+            let tpl = template(kind, &funding)?.with_mode(mode)?;
             let Outcome::Found(f) = search::tags_v2(&lock, &tpl, &seed, None, &control, opts)?
             else {
                 return Err(QsbError::Job("cancelled".into()));
             };
-            let signed = lock.assemble(&f.tx, &funding, &f.sol)?;
-            gate::verify_tags_v2(lock.public(), &funding, &signed)?;
+            let signed = lock.assemble_as(&f.tx, &funding, &f.sol, mode)?;
+            gate::verify_tags_v2_as(lock.public(), &funding, &signed, mode)?;
             f.k
         }
         VaultLock::Tags87(lock) => {
             let funding = fund(&lock.public().script_pubkey())?;
-            let tpl = template(kind, &funding)?;
+            let tpl = template(kind, &funding)?.with_mode(mode)?;
             let Outcome::Found(f) = search::tags_87(&lock, &tpl, &seed, None, &control, opts)?
             else {
                 return Err(QsbError::Job("cancelled".into()));
             };
-            let signed = lock.assemble(&f.tx, &funding, &f.sol)?;
-            gate::verify_tags_87(lock.public(), &funding, &signed)?;
+            let signed = lock.assemble_as(&f.tx, &funding, &f.sol, mode)?;
+            gate::verify_tags_87_as(lock.public(), &funding, &signed, mode)?;
             f.k
         }
         VaultLock::TagsH256(lock) => {
             let funding = fund(&lock.public().script_pubkey())?;
-            let tpl = template(kind, &funding)?;
+            let tpl = template(kind, &funding)?.with_mode(mode)?;
             let Outcome::Found(f) = search::tags_h256(&lock, &tpl, &seed, None, &control, opts)?
             else {
                 return Err(QsbError::Job("cancelled".into()));
             };
-            let signed = lock.assemble(&f.tx, &funding, &f.sol)?;
-            gate::verify_tags_h256(lock.public(), &funding, &signed)?;
+            let signed = lock.assemble_as(&f.tx, &funding, &f.sol, mode)?;
+            gate::verify_tags_h256_as(lock.public(), &funding, &signed, mode)?;
             f.k
         }
     };
@@ -152,102 +153,101 @@ fn one(kind: LockKind, run: u64, opts: &Options) -> Result<Run, QsbError> {
     })
 }
 
+fn segwit_rate_jobs(
+    kind: LockKind,
+    seed: &SearchSeed,
+) -> Result<[(&'static str, job::Job, u64, u64); 2], QsbError> {
+    const N: u64 = 200_000_000;
+    let (fresh_label, two_label, fresh_job, two_job) = match vault(kind)? {
+        VaultLock::Pins(lock) => {
+            let tpl = template(kind, &fund(&lock.public().script_pubkey())?)?;
+            let two_tpl = tpl.clone().with_mode(SpendMode::TwoLevel)?;
+            let labels = match kind {
+                LockKind::Pins80 => ("pins-80 nonce (fresh)", "pins-80 epoch (two-level)"),
+                _ => ("tags-80 nonce (fresh)", "tags-80 epoch (two-level)"),
+            };
+            (
+                labels.0,
+                labels.1,
+                job::pins_nonce_job(&lock, &tpl, seed)?,
+                job::pins_epoch_job(&lock, &two_tpl, seed, 0)?,
+            )
+        }
+        VaultLock::TagsV2(lock) => {
+            let tpl = template(kind, &fund(&lock.public().script_pubkey())?)?;
+            let two_tpl = tpl.clone().with_mode(SpendMode::TwoLevel)?;
+            (
+                "tags-80-v2 nonce (fresh)",
+                "tags-80-v2 epoch (two-level)",
+                job::tags_v2_nonce_job(&lock, &tpl, seed)?,
+                job::tags_v2_epoch_job(&lock, &two_tpl, seed, 0)?,
+            )
+        }
+        VaultLock::Tags87(lock) => {
+            let tpl = template(kind, &fund(&lock.public().script_pubkey())?)?;
+            let two_tpl = tpl.clone().with_mode(SpendMode::TwoLevel)?;
+            (
+                "tags-87 nonce (fresh)",
+                "tags-87 epoch (two-level)",
+                job::tags_87_nonce_job(&lock, &tpl, seed)?,
+                job::tags_87_epoch_job(&lock, &two_tpl, seed, 0)?,
+            )
+        }
+        VaultLock::TagsH256(lock) => {
+            let tpl = template(kind, &fund(&lock.public().script_pubkey())?)?;
+            let two_tpl = tpl.clone().with_mode(SpendMode::TwoLevel)?;
+            let labels = match kind {
+                LockKind::Tags79H256Turbo => (
+                    "tags-79-h256-turbo nonce (fresh)",
+                    "tags-79-h256-turbo epoch (two-level)",
+                ),
+                _ => (
+                    "tags-87-h256 nonce (fresh)",
+                    "tags-87-h256 epoch (two-level)",
+                ),
+            };
+            (
+                labels.0,
+                labels.1,
+                job::tags_h256_nonce_job(&lock, &tpl, seed)?,
+                job::tags_h256_epoch_job(&lock, &two_tpl, seed, 0)?,
+            )
+        }
+        VaultLock::Legacy(_) => return Err(QsbError::Job("expected SegWit kind".into())),
+    };
+    Ok([(fresh_label, fresh_job, 0, N), (two_label, two_job, 0, N)])
+}
+
 fn rates(opts: &Options) -> Result<(), QsbError> {
     let seed = SearchSeed::saved(sha256(b"lygos-qsb bench rates"));
+    let mut jobs = Vec::new();
+    for kind in [
+        LockKind::Tags79H256Turbo,
+        LockKind::Tags87H256,
+        LockKind::Tags80V2,
+        LockKind::Tags87,
+        LockKind::Tags80,
+        LockKind::Pins80,
+    ] {
+        jobs.extend(segwit_rate_jobs(kind, &seed)?);
+    }
     let VaultLock::Legacy(legacy) = vault(LockKind::Legacy124)? else {
         return Err(QsbError::Job("legacy-124".into()));
     };
-    let VaultLock::Pins(pins) = vault(LockKind::Pins80)? else {
-        return Err(QsbError::Job("pins-80".into()));
-    };
     let tpl = template(LockKind::Legacy124, &fund(&legacy.public().script)?)?;
-    let pins_tpl = template(LockKind::Pins80, &fund(&pins.public().script_pubkey())?)?;
     let tx = tpl.tx(&[7; 32]);
-    let VaultLock::Pins(mpins) = vault(LockKind::Mpins80Dev)? else {
-        return Err(QsbError::Job("mpins-80-dev".into()));
-    };
-    let mpins_tpl = template(
-        LockKind::Mpins80Dev,
-        &fund(&mpins.public().script_pubkey())?,
-    )?;
-    let aligned_tpl = pins_tpl.clone().with_mode(SpendMode::FreshAligned)?;
-    let epoch_tpl = pins_tpl.clone().with_mode(SpendMode::TwoLevel)?;
-    let mpins_aligned_tpl = mpins_tpl.clone().with_mode(SpendMode::FreshAligned)?;
-    let mpins_epoch_tpl = mpins_tpl.clone().with_mode(SpendMode::TwoLevel)?;
-    let VaultLock::Pins(tags) = vault(LockKind::Tags80)? else {
-        return Err(QsbError::Job("tags-80".into()));
-    };
-    let tags_tpl = template(LockKind::Tags80, &fund(&tags.public().script_pubkey())?)?;
-    let tags_aligned_tpl = tags_tpl.clone().with_mode(SpendMode::FreshAligned)?;
-    let tags_epoch_tpl = tags_tpl.clone().with_mode(SpendMode::TwoLevel)?;
-    let jobs = [
-        (
-            "pins-80 nonce (fresh)",
-            job::pins_nonce_job(&pins, &pins_tpl, &seed)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "mpins-80-dev nonce (fresh)",
-            job::pins_nonce_job(&mpins, &mpins_tpl, &seed)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "pins-80 aligned (fresh-aligned)",
-            job::pins_nonce_job(&pins, &aligned_tpl, &seed)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "pins-80 epoch (two-level)",
-            job::pins_epoch_job(&pins, &epoch_tpl, &seed, 0)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "mpins-80-dev aligned (fresh-aligned)",
-            job::pins_nonce_job(&mpins, &mpins_aligned_tpl, &seed)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "mpins-80-dev epoch (two-level)",
-            job::pins_epoch_job(&mpins, &mpins_epoch_tpl, &seed, 0)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "tags-80 nonce (fresh)",
-            job::pins_nonce_job(&tags, &tags_tpl, &seed)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "tags-80 aligned (fresh-aligned)",
-            job::pins_nonce_job(&tags, &tags_aligned_tpl, &seed)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "tags-80 epoch (two-level)",
-            job::pins_epoch_job(&tags, &tags_epoch_tpl, &seed, 0)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "legacy-124 nonce",
-            job::legacy_nonce_job(&legacy, &tpl, &seed)?,
-            0,
-            200_000_000,
-        ),
-        (
-            "legacy-124 subset (rep 1)",
-            job::legacy_subset_job(&legacy, &tx, 1, &[])?.0,
-            0,
-            50_000_000,
-        ),
-    ];
+    jobs.push((
+        "legacy-124 nonce",
+        job::legacy_nonce_job(&legacy, &tpl, &seed)?,
+        0,
+        200_000_000,
+    ));
+    jobs.push((
+        "legacy-124 subset (rep 1)",
+        job::legacy_subset_job(&legacy, &tx, 1, &[])?.0,
+        0,
+        50_000_000,
+    ));
     for (name, j, from, to) in jobs {
         let control = Control::new();
         let start = Instant::now();
@@ -259,6 +259,88 @@ fn rates(opts: &Options) -> Result<(), QsbError> {
             "{name}: {} tries in {secs:.2} s, {rate:.1} M tries/s, {} candidates",
             to - from,
             hits.len()
+        );
+    }
+    Ok(())
+}
+
+/// Count Bitcoin Core consensus ops for a script whose `OP_CHECKMULTISIG[VERIFY]` opcodes are immediately preceded by
+/// `OP_1..OP_16` (all shipped PQSB scripts). Returns `(static_non_push_ops, consensus_ops_with_cms_keys)`.
+fn count_script_ops(bytes: &[u8]) -> (usize, usize) {
+    use bitcoin::opcodes::all::{
+        OP_CHECKMULTISIG, OP_CHECKMULTISIGVERIFY, OP_PUSHNUM_1, OP_PUSHNUM_16,
+    };
+    use bitcoin::script::{Instruction, Script};
+
+    let mut static_ops = 0usize;
+    let mut cms_keys = 0usize;
+    let mut prev_small_num: Option<usize> = None;
+    for ins in Script::from_bytes(bytes).instructions() {
+        let Ok(ins) = ins else { break };
+        match ins {
+            Instruction::PushBytes(_) => prev_small_num = None,
+            Instruction::Op(op) => {
+                let b = op.to_u8();
+                if b > OP_PUSHNUM_16.to_u8() {
+                    static_ops += 1;
+                    if op == OP_CHECKMULTISIG || op == OP_CHECKMULTISIGVERIFY {
+                        if let Some(n) = prev_small_num {
+                            cms_keys += n;
+                        }
+                    }
+                    prev_small_num = None;
+                } else if (OP_PUSHNUM_1.to_u8()..=OP_PUSHNUM_16.to_u8()).contains(&b) {
+                    prev_small_num = Some(usize::from(b - OP_PUSHNUM_1.to_u8() + 1));
+                } else {
+                    prev_small_num = None;
+                }
+            }
+        }
+    }
+    (static_ops, static_ops + cms_keys)
+}
+
+fn sizes() -> Result<(), QsbError> {
+    let p2wpkh = {
+        let mut s = vec![0x00, 0x14];
+        s.extend([0x22; 20]);
+        s
+    };
+    let shipped = [
+        LockKind::Tags79H256Turbo,
+        LockKind::Tags87H256,
+        LockKind::Tags80V2,
+        LockKind::Tags87,
+        LockKind::Tags80,
+        LockKind::Pins80,
+        LockKind::Legacy124,
+    ];
+    println!(
+        "{:<20} {:>10} {:>10} {:>13} {:>14}",
+        "kind", "script_B", "static_op", "consensus_op", "spend_vsize_B"
+    );
+    for kind in shipped {
+        let script = match vault(kind)? {
+            VaultLock::Legacy(l) => l.public().script.clone(),
+            VaultLock::Pins(l) => l.public().script.clone(),
+            VaultLock::TagsV2(l) => l.public().script.clone(),
+            VaultLock::Tags87(l) => l.public().script.clone(),
+            VaultLock::TagsH256(l) => l.public().script.clone(),
+        };
+        let (static_ops, consensus_ops) = count_script_ops(&script);
+        let mode = if kind == LockKind::Legacy124 {
+            SpendMode::Fresh
+        } else {
+            SpendMode::TwoLevel
+        };
+        let vsize = kind.spend_vsize_bound_as(&[p2wpkh.as_slice()], mode)?;
+        println!(
+            "{:<20} {:>10} {:>10} {:>13} {:>14}",
+            kind.id(),
+            script.len(),
+            static_ops,
+            consensus_ops,
+            vsize
         );
     }
     Ok(())
@@ -316,6 +398,9 @@ fn main() -> Result<(), QsbError> {
         let seed: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
         return accept(kind, bits, seed, &opts);
     }
+    if args.first().map(String::as_str) == Some("sizes") {
+        return sizes();
+    }
     if args.first().map(String::as_str) == Some("rates") {
         let mut opts = Options::default();
         if let Some(t) = args.get(1).and_then(|s| s.parse().ok()) {
@@ -331,10 +416,19 @@ fn main() -> Result<(), QsbError> {
     let which = args.first().map_or("both", String::as_str);
     let runs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
     let mut opts = Options::default();
-    if let Some(t) = args.get(2).and_then(|s| s.parse().ok()) {
+    if let Some(t) = args
+        .get(2)
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&t| t > 0)
+    {
         opts.threads = t;
     }
     let first: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mode = match args.get(4).map(String::as_str) {
+        Some("two-level") => SpendMode::TwoLevel,
+        Some("fresh-aligned") => SpendMode::FreshAligned,
+        _ => SpendMode::Fresh,
+    };
     let kinds: Vec<LockKind> = match which {
         "both" => vec![
             LockKind::from_id("legacy-124")?,
@@ -343,15 +437,16 @@ fn main() -> Result<(), QsbError> {
         id => vec![LockKind::from_id(id)?],
     };
     println!(
-        "sha256 backend {:?}, {} threads",
+        "sha256 backend {:?}, {} threads, mode {}",
         sha256::backend(),
-        opts.threads
+        opts.threads,
+        mode.id()
     );
     for kind in kinds {
         let mut secs = Vec::new();
         let (mut tries, mut total) = (0u64, 0f64);
         for run in first..first + runs {
-            let r = one(kind, run, &opts)?;
+            let r = one(kind, run, mode, &opts)?;
             #[allow(clippy::cast_precision_loss, reason = "a rate to print")]
             let rate = r.tries as f64 / r.secs;
             println!(
