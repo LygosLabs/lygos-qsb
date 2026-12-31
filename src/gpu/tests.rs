@@ -2434,4 +2434,16 @@ fn model_agrees_on_tags_h256_star_jobs() {
     }
 }
 
+#[test]
+fn embedded_shaders_match_table_version() {
+    assert!(
+        METAL_SOURCE.contains(&format!("#define TABLE_VERSION {TABLE_VERSION}u")),
+        "metal/search.metal TABLE_VERSION mismatch"
+    );
+    assert!(
+        VULKAN_SOURCE.contains(&format!("const uint TABLE_VERSION = {TABLE_VERSION}u;")),
+        "vulkan/search.comp TABLE_VERSION mismatch"
+    );
+}
+
 mod combined;

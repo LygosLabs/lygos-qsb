@@ -37,8 +37,12 @@ use crate::spend::{SearchSeed, SpendMode, SpendTemplate};
 use crate::u256::{N, U256};
 use crate::{Network, QsbError};
 
-/// The Metal kernel's source, for the app to compile.
+/// The Metal kernel's source, for Apple hosts to compile.
 pub const METAL_SOURCE: &str = include_str!("../metal/search.metal");
+
+/// The Vulkan 1.1 compute shader's GLSL 450 source, for Linux, Windows, and Android hosts to
+/// compile via `glslc`.
+pub const VULKAN_SOURCE: &str = include_str!("../vulkan/search.comp");
 
 /// The table's magic, its first 8 bytes.
 pub const TABLE_MAGIC: [u8; 8] = *b"LQSBGPU1";

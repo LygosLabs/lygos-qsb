@@ -54,14 +54,14 @@ Add a pinned release tag to `Cargo.toml`:
 
 ```toml
 [dependencies]
-lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.3.0" }
+lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.3.1" }
 ```
 
 For `wasm32-unknown-unknown` builds (derivation, lock assembly, script verification, and search-job encoding without host threads):
 
 ```toml
 [dependencies]
-lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.3.0", default-features = false }
+lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.3.1", default-features = false }
 ```
 
 ---
