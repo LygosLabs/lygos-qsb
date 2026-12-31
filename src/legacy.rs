@@ -870,10 +870,10 @@ impl LegacyLock {
             return Err(QsbError::Shape("the spend is not unsigned".into()));
         }
         p.check_choice(choice)?;
-        for i in 0..4 {
+        for (i, &pick) in choice.pick.iter().enumerate() {
             let (z1, z0) = p.digests(tx, i, choice)?;
             let e = self.sign_at(tx, i, choice)?;
-            if !self.items_at(i, choice.pick[i], e, &z0, &z1)? {
+            if !self.items_at(i, pick, e, &z0, &z1)? {
                 return Err(QsbError::Solution(format!(
                     "repetition {i}: the opening does not pass"
                 )));

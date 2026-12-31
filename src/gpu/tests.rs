@@ -323,21 +323,158 @@ impl Model<'_> {
         out
     }
 
-    /// Mirrors `lqsb_pins_epoch`'s slot: the job's value, nLockTime set to `j ^ mask`.
-    fn epoch_value(&self, k: u64) -> [u32; 8] {
-        let val = self.t(16);
-        let mut v = [0u32; 8];
-        for (i, x) in v.iter_mut().enumerate() {
-            *x = self.j(val + 4 * i as u32).swap_bytes();
+    /// Mirrors `epoch_inner_const` + `outer`: 4-byte `nLockTime` slot at `pre.len() - 8` with advanced `mid` in `ctab`.
+    fn epoch_template_digest(&self, t: u32, lt_be: u32) -> [u32; 8] {
+        let d = DESC_AT as u32 + DESC_LEN as u32 * t;
+        let (mid_w, nb, q, r, spill, words, kws) = (
+            self.t(d),
+            self.t(d + 1),
+            self.t(d + 2),
+            self.t(d + 3),
+            self.t(d + 4),
+            self.t(d + 5),
+            self.t(d + 6),
+        );
+        let (sv0, sv1) = if r == 0 {
+            (lt_be, 0u32)
+        } else {
+            let sh = 8 * r;
+            (lt_be >> sh, lt_be << (32 - sh))
+        };
+        let mut w = [0u32; 16];
+        for (i, x) in w.iter_mut().enumerate() {
+            *x = self.t(words + i as u32);
         }
-        v[6] = ((k as u32) ^ self.j(val + 32)).swap_bytes();
-        v
+        w[q as usize] |= sv0;
+        if (q as usize) + 1 < 16 {
+            w[q as usize + 1] |= sv1;
+        }
+        let mut mid = [0u32; 8];
+        let mut pre = [0u32; 8];
+        for i in 0..8 {
+            mid[i] = self.t(mid_w + i as u32);
+            pre[i] = self.t(d + 8 + i as u32);
+        }
+        let mut st = Self::compress_from(&mid, &pre, q, &w);
+        let mut b = 1;
+        if spill == 1 {
+            for (i, x) in w.iter_mut().enumerate() {
+                *x = self.t(words + 16 + i as u32);
+            }
+            w[0] |= sv1;
+            Self::compress_words(&mut st, &w);
+            b = 2;
+        }
+        while b < nb {
+            let at = (kws + 64 * (b - 1 - spill)) as usize;
+            Self::compress_kw(&mut st, &self.tab[at..at + 64]);
+            b += 1;
+        }
+        Self::outer(&st)
+    }
+
+    /// Mirrors `lqsb_pins_epoch`: `lt_be = bswap((u32)k ^ mask)` straight into each digest's 4-byte slot.
+    fn epoch_positions(&self, k: u64) -> Option<u32> {
+        let val = self.t(16);
+        let lt_be = ((k as u32) ^ self.j(val + 32)).swap_bytes();
+        let h = self.t(17);
+        let order = self.t(18);
+        let topo = self.t(13);
+        if topo == 1 {
+            let o0 = self.j(order);
+            let z_hub_w = self.epoch_template_digest(1 + h, lt_be);
+            let first_gate_w = self.epoch_template_digest(1 + o0, lt_be);
+            if !self.near_top18(z_hub_w[0], first_gate_w[0])
+                || !self.near_top32(o0, z_hub_w[0], first_gate_w[0])
+            {
+                return None;
+            }
+            let z_hub = Self::limbs(&z_hub_w);
+            let mut b0_ok = true;
+            let mut b1_ok = true;
+            let mut seen_b0 = [0u32; 8];
+            let mut seen_b1 = [0u32; 8];
+            let mut last_b0 = 0u32;
+            let mut last_b1 = 0u32;
+            for p in 0..h {
+                let i = if p == 0 { o0 } else { self.j(order + 4 * p) };
+                let z_gate_w = if p == 0 {
+                    first_gate_w
+                } else {
+                    self.epoch_template_digest(1 + i, lt_be)
+                };
+                if !self.star_gate_check(
+                    i,
+                    &z_hub,
+                    &z_gate_w,
+                    &mut b0_ok,
+                    &mut b1_ok,
+                    &mut seen_b0,
+                    &mut seen_b1,
+                    &mut last_b0,
+                    &mut last_b1,
+                ) {
+                    return None;
+                }
+            }
+            return Some(if b0_ok { last_b0 } else { last_b1 });
+        }
+        let mut kid = 0;
+        for p in 0..h {
+            let i = self.j(order + 4 * p);
+            let z1_w = self.epoch_template_digest(1 + i, lt_be);
+            let z0_w = self.epoch_template_digest(2 + i, lt_be);
+            let z1 = Self::limbs(&z1_w);
+            let z0 = Self::limbs(&z0_w);
+            kid = self.check(i, z0_w[0], z1_w[0], &z0, &z1, p == 0)?;
+        }
+        Some(kid)
     }
 
     /// The positions of a pins try from its digests' slot value, as `pins_try` and `pins_verify_cold` take them.
     fn pins_positions(&self, outs: &[u32; 8]) -> Option<u32> {
         let h = self.t(17);
         let order = self.t(18);
+        let topo = self.t(13);
+        if topo == 1 {
+            let o0 = self.j(order);
+            let z_hub_w = self.template_digest(1 + h, outs);
+            let first_gate_w = self.template_digest(1 + o0, outs);
+            if !self.near_top18(z_hub_w[0], first_gate_w[0])
+                || !self.near_top32(o0, z_hub_w[0], first_gate_w[0])
+            {
+                return None;
+            }
+            let z_hub = Self::limbs(&z_hub_w);
+            let mut b0_ok = true;
+            let mut b1_ok = true;
+            let mut seen_b0 = [0u32; 8];
+            let mut seen_b1 = [0u32; 8];
+            let mut last_b0 = 0u32;
+            let mut last_b1 = 0u32;
+            for p in 0..h {
+                let i = if p == 0 { o0 } else { self.j(order + 4 * p) };
+                let z_gate_w = if p == 0 {
+                    first_gate_w
+                } else {
+                    self.template_digest(1 + i, outs)
+                };
+                if !self.star_gate_check(
+                    i,
+                    &z_hub,
+                    &z_gate_w,
+                    &mut b0_ok,
+                    &mut b1_ok,
+                    &mut seen_b0,
+                    &mut seen_b1,
+                    &mut last_b0,
+                    &mut last_b1,
+                ) {
+                    return None;
+                }
+            }
+            return Some(if b0_ok { last_b0 } else { last_b1 });
+        }
         let mut kid = 0;
         for p in 0..h {
             let i = self.j(order + 4 * p);
@@ -350,16 +487,20 @@ impl Model<'_> {
         Some(kid)
     }
 
-    /// Stage 1 filter: mirrors `search.metal`'s `near_top16` on raw (unreduced) top digest words.
-    fn near_top16(&self, z0_top: u32, z1_top: u32) -> bool {
+    /// Stage 1 filter: mirrors `search.metal`'s `near_top18` on raw (unreduced) top digest words.
+    fn near_top18(&self, z0_top: u32, z1_top: u32) -> bool {
         if z0_top == u32::MAX || z1_top == u32::MAX {
             return true;
         }
-        let top = (z1_top.wrapping_sub(z0_top) >> 15) & 0xffff;
+        let top = (z1_top.wrapping_sub(z0_top) >> 13) & 0x3_ffff;
         (self.t(self.t(12) + (top >> 5)) >> (top & 31)) & 1 == 1
     }
 
-    /// Stage 2 filter: mirrors `search.metal`'s `near_top32` bit-for-bit on raw (unreduced) top digest words.
+    fn bkt_at(&self, idx: u32) -> u32 {
+        (self.t(self.t(15) + (idx >> 1)) >> ((idx & 1) << 4)) & 0xffff
+    }
+
+    /// Stage 2 filter: mirrors `search.metal`'s `near_top32` using `bkt[513]` + packed `top32[nk]`.
     fn near_top32(&self, w: u32, z0_top: u32, z1_top: u32) -> bool {
         if z0_top == u32::MAX || z1_top == u32::MAX {
             return true;
@@ -371,12 +512,14 @@ impl Model<'_> {
         }
         let rad = bound_hi.wrapping_add(9);
         let est = z1_top.wrapping_sub(z0_top) << 1;
-        let nk = self.t(4) as usize;
-        let keys = self.t(5);
-        let (mut lo, mut hi) = (0usize, nk);
+        let nk = self.t(4);
+        let top32_off = self.t(14);
+        let b = est >> 23;
+        let mut lo = self.bkt_at(b);
+        let mut hi = self.bkt_at(b + 1);
         while lo < hi {
-            let mid = usize::midpoint(lo, hi);
-            if self.j(keys + 32 * mid as u32 + 28) >= est {
+            let mid = u32::midpoint(lo, hi);
+            if self.t(top32_off + mid) >= est {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -384,12 +527,107 @@ impl Model<'_> {
         }
         let below = if lo == 0 { nk - 1 } else { lo - 1 };
         let above = if lo == nk { 0 } else { lo };
-        let db = est.wrapping_sub(self.j(keys + 32 * below as u32 + 28));
+        let db = est.wrapping_sub(self.t(top32_off + below));
         if db <= rad || db >= 0u32.wrapping_sub(rad) {
             return true;
         }
-        let da = self.j(keys + 32 * above as u32 + 28).wrapping_sub(est);
+        let da = self.t(top32_off + above).wrapping_sub(est);
         da <= rad || da >= 0u32.wrapping_sub(rad)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors search.metal's star_gate_check signature"
+    )]
+    fn star_gate_check(
+        &self,
+        w: u32,
+        z_hub: &U256,
+        z_gate_w: &[u32; 8],
+        b0_ok: &mut bool,
+        b1_ok: &mut bool,
+        seen_b0: &mut [u32; 8],
+        seen_b1: &mut [u32; 8],
+        last_b0: &mut u32,
+        last_b1: &mut u32,
+    ) -> bool {
+        let z_gate = Self::limbs(z_gate_w);
+        let diff = z_hub.sub_mod(&z_gate);
+        let d = diff.add_mod(&diff);
+        let x = d.neg_mod();
+        let nk = self.t(4) as usize;
+        let (keys, kid_off, win) = (self.t(5), self.t(6), self.t(8) + 64 * w);
+        let (mut lo, mut hi) = (0usize, nk);
+        while lo < hi {
+            let mid = usize::midpoint(lo, hi);
+            if self.scalar(keys + 32 * mid as u32) >= x {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let n1 = if lo == 0 { nk - 1 } else { lo - 1 };
+        let n0 = if n1 == 0 { nk - 1 } else { n1 - 1 };
+        let n2 = if lo == nk { 0 } else { lo };
+        let n3 = if n2 + 1 == nk { 0 } else { n2 + 1 };
+        let (bound, floor) = (self.scalar(win), self.scalar(win + 32));
+        let mut hit_b0 = false;
+        let mut hit_b1 = false;
+        let mut kid_b0 = 0u32;
+        let mut kid_b1 = 0u32;
+        for idx in [n1, n2, n0, n3] {
+            if (!*b0_ok || hit_b0) && (!*b1_ok || hit_b1) {
+                break;
+            }
+            let t = self.scalar(keys + 32 * idx as u32).sub_mod(&x);
+            let neg = t.neg_mod();
+            let u = if t <= neg { t } else { neg };
+            if u <= bound && u > floor {
+                let kd = self.j(kid_off + 4 * idx as u32);
+                let tag = kd >> 30;
+                let mask = if tag == 0 { 3 } else { tag };
+                let entry = (kd & 0x3fff_ffff) >> 1;
+                if *b0_ok
+                    && !hit_b0
+                    && (mask & 1) != 0
+                    && (entry >= 256 || ((seen_b0[(entry >> 5) as usize] >> (entry & 31)) & 1) == 0)
+                {
+                    hit_b0 = true;
+                    kid_b0 = kd;
+                }
+                if *b1_ok
+                    && !hit_b1
+                    && (mask & 2) != 0
+                    && (entry >= 256 || ((seen_b1[(entry >> 5) as usize] >> (entry & 31)) & 1) == 0)
+                {
+                    hit_b1 = true;
+                    kid_b1 = kd;
+                }
+            }
+        }
+        if *b0_ok {
+            if hit_b0 {
+                let e0 = (kid_b0 & 0x3fff_ffff) >> 1;
+                if e0 < 256 {
+                    seen_b0[(e0 >> 5) as usize] |= 1u32 << (e0 & 31);
+                }
+                *last_b0 = kid_b0;
+            } else {
+                *b0_ok = false;
+            }
+        }
+        if *b1_ok {
+            if hit_b1 {
+                let e1 = (kid_b1 & 0x3fff_ffff) >> 1;
+                if e1 < 256 {
+                    seen_b1[(e1 >> 5) as usize] |= 1u32 << (e1 & 31);
+                }
+                *last_b1 = kid_b1;
+            } else {
+                *b1_ok = false;
+            }
+        }
+        *b0_ok || *b1_ok
     }
 
     fn check(
@@ -401,7 +639,7 @@ impl Model<'_> {
         z1: &U256,
         use_near: bool,
     ) -> Option<u32> {
-        if use_near && (!self.near_top16(z0_top, z1_top) || !self.near_top32(w, z0_top, z1_top)) {
+        if use_near && (!self.near_top18(z0_top, z1_top) || !self.near_top32(w, z0_top, z1_top)) {
             return None;
         }
         let diff = z0.sub_mod(z1);
@@ -436,7 +674,7 @@ impl Model<'_> {
         let kid = match self.t(3) {
             1 => self.pins_positions(&self.template_digest(0, &self.nonce(k)))?,
             4 => self.pins_positions(&self.template_digest(0, &self.aes_nonce(k)))?,
-            5 => self.pins_positions(&self.epoch_value(k))?,
+            5 => self.epoch_positions(k)?,
             2 => {
                 let n = self.nonce(k);
                 let z1_w = self.template_digest(0, &n);
@@ -715,11 +953,19 @@ fn the_filter_turns_away_only_misses() {
             .chunks(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        // Last in the table, at the offset in word 12, as the CPU's filter has it, and not one that passes everything.
-        let at = words[12] as usize;
-        assert_eq!(words.len(), at + NEAR_WORDS);
-        let want: Vec<u32> = Filter::new(&j.keys, &j.windows).words().collect();
-        assert_eq!(words[at..], want[..]);
+        // Tail layout: packed top32[nk] at word 14, packed bkt[513] at word 15, 18-bit near at word 12.
+        let top32_at = words[14] as usize;
+        let bkt_at = words[15] as usize;
+        let near_at = words[12] as usize;
+        assert_eq!(top32_at + j.keys.len(), bkt_at);
+        assert_eq!(bkt_at + BKT_WORDS, near_at);
+        assert_eq!(words.len(), near_at + NEAR_WORDS);
+        let want_top32: Vec<u32> = j.keys.iter().map(|k| (k.0[3] >> 32) as u32).collect();
+        assert_eq!(words[top32_at..bkt_at], want_top32[..]);
+        let want_bkt = pack_bkt(&j.keys);
+        assert_eq!(words[bkt_at..near_at], want_bkt[..]);
+        let want = near_top18_words(&j.keys, &j.windows);
+        assert_eq!(words[near_at..], want[..]);
         assert!(want.iter().any(|w| *w != u32::MAX));
         let ks: Vec<u64> = (0..6000).collect();
         let model = model_hits(&j, ks.iter().copied());
@@ -731,7 +977,7 @@ fn the_filter_turns_away_only_misses() {
         );
     }
     // Mixed-window pins_nonce (d[o0] strictly narrower than other windows, like real pins-80 d = [56, 59, ...]):
-    // the table's filter must be scoped to windows[o0..=o0], strictly sparser than max(windows), and agree with CPU.
+    // the table's 18-bit filter must be scoped to windows[o0..=o0], strictly sparser than max(windows), and agree with CPU.
     let mut pins = job::pins_nonce_job(
         &pins_lock(false),
         &template(Family::Pins),
@@ -763,10 +1009,8 @@ fn the_filter_turns_away_only_misses() {
         .collect();
     let at = words[12] as usize;
     assert_eq!(words.len(), at + NEAR_WORDS);
-    let scoped: Vec<u32> = Filter::new(&pins.keys, &pins.windows[o0..=o0])
-        .words()
-        .collect();
-    let unscoped: Vec<u32> = Filter::new(&pins.keys, &pins.windows).words().collect();
+    let scoped = near_top18_words(&pins.keys, &pins.windows[o0..=o0]);
+    let unscoped = near_top18_words(&pins.keys, &pins.windows);
     assert_eq!(words[at..], scoped[..]);
     let scoped_bits: u32 = scoped.iter().map(|w| w.count_ones()).sum();
     let unscoped_bits: u32 = unscoped.iter().map(|w| w.count_ones()).sum();
@@ -1052,8 +1296,8 @@ fn near_top32_boundary_and_wraparound_vectors() {
         job: &bytes,
         tab: words,
     };
-    assert!(m.near_top16(u32::MAX, 0x1234_5678));
-    assert!(m.near_top16(0x1234_5678, u32::MAX));
+    assert!(m.near_top18(u32::MAX, 0x1234_5678));
+    assert!(m.near_top18(0x1234_5678, u32::MAX));
     assert!(m.near_top32(0, u32::MAX, 0x1234_5678));
     assert!(m.near_top32(0, 0x1234_5678, u32::MAX));
 }
@@ -1331,7 +1575,8 @@ fn another_table_version_is_refused() {
     // (for the 3-argument progress callback). Reject pre-stride v3 kernels AND untagged v3 hosts (abi_version == 0).
     const { assert!(TABLE_VERSION >= 4) };
     const { assert!(HOST_ABI_VERSION >= 4) };
-    assert!(METAL_SOURCE.contains("#define TABLE_VERSION 5u"));
+    assert!(METAL_SOURCE.contains("#define TABLE_VERSION 7u"));
+    assert!(include_str!("../../vulkan/search.comp").contains("const uint TABLE_VERSION = 7u;"));
     for bad in [0, 3, TABLE_VERSION - 1, TABLE_VERSION + 1] {
         let c = LqsbGpuBackend {
             ctx: std::ptr::null_mut(),
@@ -1556,7 +1801,7 @@ fn the_check_needs_the_cpus_candidates_in_every_mode() {
         assert!((8..=248).contains(&hits), "mode {}: {hits}", job.mode());
         modes.push(job.mode());
     }
-    assert_eq!(modes, [1, 5, 2, 3]);
+    assert_eq!(modes, [1, 5, 5, 5, 2, 3]);
     let mut b = LqsbGpuBackend {
         ctx: std::ptr::null_mut(),
         table_version: TABLE_VERSION,
@@ -1700,6 +1945,376 @@ fn model_agrees_on_mpins_in_each_dev_mode() {
                 agree(&wide(&j), &ks);
                 agree(&j, &(0..2000).collect::<Vec<_>>());
             }
+        }
+    }
+}
+
+/// Mode 5 `Model::epoch_template_digest` (mirroring `search.metal` and `search.comp`) agrees bit-for-bit with
+/// `Template::digest` across all 64 preimage lengths modulo 64, hits the 1-inner-block floor for `8..=55`, and
+/// avoids block-1 spills for `0..=4` and `56..=63`.
+#[test]
+fn model_epoch_template_digest_matches_template_across_all_64_alignments() {
+    let mut value = [0u8; 32];
+    for (i, b) in value.iter_mut().enumerate() {
+        *b = u8::try_from(i & 0xff).unwrap().wrapping_mul(37) ^ 0xa5;
+    }
+    value[24..28].fill(0);
+    let lts = [0x0000_0000u32, 0x1234_5678, 0x2abc_def0, 0xffff_ffff];
+    for rem in 0..64usize {
+        let len = 128 + rem;
+        let mut pre: Vec<u8> = (0..len)
+            .map(|i| u8::try_from(i & 0xff).unwrap().wrapping_mul(19) ^ 0x3c)
+            .collect();
+        pre[len - 32..].copy_from_slice(&value);
+        let tpl = Template::new(&pre, len - 32).unwrap();
+        let j = job::star_pair_epoch_job(&pre, &pre, 57, &[U256::ONE], 0).unwrap();
+        let bytes = j.to_bytes();
+        let tab = table(&j).unwrap();
+        let words: Vec<u32> = tab
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let m = Model {
+            job: &bytes,
+            tab: words,
+        };
+        let d = DESC_AT as u32 + DESC_LEN as u32;
+        let nb = m.t(d + 1);
+        let spill = m.t(d + 4);
+        if (8..=55).contains(&rem) {
+            assert_eq!((nb, spill), (1, 0), "rem {rem} must fit in 1 inner block");
+        } else if rem <= 4 || rem >= 56 {
+            assert_eq!((nb, spill), (2, 0), "rem {rem} must keep block 1 as kw");
+        } else {
+            assert_eq!((nb, spill), (2, 1), "rem {rem} straddles block boundary");
+        }
+        for lt in lts {
+            let mut v = value;
+            v[24..28].copy_from_slice(&lt.to_le_bytes());
+            let want = tpl.digest(&v);
+            let got_words = m.epoch_template_digest(1, lt.swap_bytes());
+            let mut got = [0u8; 32];
+            for (dst, w) in got.as_chunks_mut::<4>().0.iter_mut().zip(got_words) {
+                dst.copy_from_slice(&w.to_be_bytes());
+            }
+            assert_eq!(got, want, "rem {rem} lt {lt:#x}");
+        }
+    }
+}
+
+/// TV7 star-topology `tags-80-v2` jobs (Mode 5 epoch, Mode 1 fresh, Mode 4 aligned) at both real and test
+/// lengths: verify full 8-gate star header (`topology = 1`, `order = [5, 6, 0, 1, 2, 3, 4, 7]`, 9 templates,
+/// 310 bank-tagged keys), round-trip serialization, and exact bit-for-bit parity across `Model`, `Job::try_index`,
+/// and `fast::Plan`.
+#[test]
+fn model_agrees_on_tags_v2_star_jobs() {
+    use crate::spend::SpendMode;
+    use crate::tags_v2::TagsV2Lock;
+
+    for real in [false, true] {
+        let layout = if real {
+            crate::kind::TagsV2Layout::opt_v2()
+        } else {
+            test_lengths::tags_v2()
+        };
+        let lock = TagsV2Lock::from_key(&VaultKey([0x33; 32]), layout).unwrap();
+        let seed = SearchSeed::saved([0x44; 32]);
+
+        let epoch_tpl = mode_template(SpendMode::TwoLevel);
+        let j_epoch = job::tags_v2_epoch_job(&lock, &epoch_tpl, &seed, 0).unwrap();
+        assert_eq!(j_epoch.topology(), job::Topology::Star);
+        assert_eq!(j_epoch.windows.len(), 8);
+        assert_eq!(j_epoch.keys.len(), 310);
+        let Body::PinsEpoch(ref ep) = j_epoch.body else {
+            unreachable!()
+        };
+        assert_eq!(ep.digests.len(), 9);
+        if real {
+            assert_eq!(ep.order, vec![5, 6, 0, 1, 2, 3, 4, 7]);
+        }
+        assert_eq!(Job::from_bytes(&j_epoch.to_bytes()).unwrap(), j_epoch);
+
+        let tab = table(&j_epoch).unwrap();
+        let words: Vec<u32> = tab
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(words[2], TABLE_VERSION);
+        assert_eq!(words[13], 1);
+        assert_eq!(words[14] as usize + 310, words[15] as usize);
+        assert_eq!(words[15] as usize + BKT_WORDS, words[12] as usize);
+        assert_eq!(words[12] as usize + NEAR_WORDS, words.len());
+
+        let fresh_tpl = template(Family::Pins);
+        let j_fresh = job::tags_v2_nonce_job(&lock, &fresh_tpl, &seed).unwrap();
+        assert_eq!(j_fresh.topology(), job::Topology::Star);
+        assert_eq!(Job::from_bytes(&j_fresh.to_bytes()).unwrap(), j_fresh);
+
+        let aligned_tpl = mode_template(SpendMode::FreshAligned);
+        let j_aligned = job::tags_v2_nonce_job(&lock, &aligned_tpl, &seed).unwrap();
+        assert_eq!(j_aligned.topology(), job::Topology::Star);
+        assert_eq!(Job::from_bytes(&j_aligned.to_bytes()).unwrap(), j_aligned);
+
+        let ks_epoch: Vec<u64> = (0..64).chain([(1 << 32) - 2, (1 << 32) - 1]).collect();
+        agree(&wide(&j_epoch), &ks_epoch);
+        agree(&j_epoch, &(0..512).collect::<Vec<_>>());
+        // Verify fast::Plan agrees with Job::try_index on widened star epoch and nonce jobs.
+        for j in [&j_epoch, &j_fresh, &j_aligned] {
+            let wj = wide(j);
+            let plan = crate::fast::Plan::new(&wj);
+            let mut fast_out = Vec::new();
+            plan.run(&wj, 0, 64, &mut fast_out);
+            let def: Vec<Hit> = (0..64).filter_map(|k| wj.try_index(k)).collect();
+            assert_eq!(fast_out, def, "fast::Plan vs try_index mode {}", j.mode());
+            agree(&wj, &(0..64).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// Dual-bank overlapping-window soundness test for TV7 star-topology cold check:
+/// constructs a real `tags-80-v2` vault and deliberately places a colliding `bank0_priv` and `bank1_priv`
+/// scalar inside the SAME `d = 59` (and `d = 58`) window at a candidate try — including cases where the
+/// OTHER bank's scalar is strictly closer to `x` than the valid bank's scalar (which a naive 2-neighbor
+/// check would reject!) — and verifies 0 false negatives across TV7 `Model`, `Job::try_index`, `fast::Plan`,
+/// and CPU `TagsV2Lock::match_tx`.
+#[test]
+fn dual_bank_overlapping_window_star_cold_check_zero_false_negatives() {
+    use crate::predicate::{bounds, distance};
+    use crate::spend::SpendMode;
+    use crate::tags_v2::{TagsV2Lock, H_GATES, N_SHARED};
+
+    let layout = test_lengths::tags_v2();
+    let lock = TagsV2Lock::from_key(&VaultKey([0x77; 32]), layout).unwrap();
+    let tpl = mode_template(SpendMode::TwoLevel);
+    let seed = SearchSeed::saved([0x42; 32]);
+    let job0 = job::tags_v2_epoch_job(&lock, &tpl, &seed, 0).unwrap();
+
+    // 1. Direct deterministic overlap test on the TV7 Model, Job::try_index, and fast::Plan:
+    //    For try k = 0 of a real tags-80-v2 epoch job, compute its 9 digests D_0..D_8, then dial
+    //    synthetic bank-tagged keys so that:
+    //    - gate 5 (d = 57) hits a bank1_priv key (or shared key),
+    //    - gate 6 (d = 58) and gate 0 (d = 59) EACH have BOTH a bank0_priv key AND a bank1_priv key
+    //      inside the window, with bank0_priv placed CLOSER to `x` (and another colliding decoy on the
+    //      same side so bank1_priv sits at `lo - 2` or `lo + 1`),
+    //    - all 8 gates have distinct valid entries in bank 1 (and in a second run, in bank 0!).
+    let Body::PinsEpoch(ref ep) = job0.body else {
+        unreachable!()
+    };
+    let val0 = ep.value_at(0);
+    let digs: Vec<[u8; 32]> = ep.digests.iter().map(|t| t.digest(&val0)).collect();
+    let z_hub = &digs[H_GATES];
+    let xs: Vec<U256> = (0..H_GATES)
+        .map(|g| distance(z_hub, &digs[g]).neg_mod())
+        .collect();
+
+    let (a57, l57) = bounds(57).unwrap();
+    let (a58, l58) = bounds(58).unwrap();
+    let (a59, l59) = bounds(59).unwrap();
+    let off_small = a59.add_mod(&U256::from_u64(100));
+    let off_mid = a59.add_mod(&U256::from_u64(10_000));
+    let off_58_near = a58.add_mod(&U256::from_u64(50));
+    let off_58_far = a58.add_mod(&U256::from_u64(5_000));
+    assert!(off_mid <= l59 && off_58_far <= l58 && a57 <= l57);
+
+    for target_bank in [0u32, 1u32] {
+        let target_tag = if target_bank == 0 {
+            job::KID_BANK0
+        } else {
+            job::KID_BANK1
+        };
+        let other_tag = if target_bank == 0 {
+            job::KID_BANK1
+        } else {
+            job::KID_BANK0
+        };
+        let mut rows: Vec<(U256, u32)> = Vec::new();
+        for (g, &x) in xs.iter().enumerate() {
+            let entry = (N_SHARED + g) as u32;
+            match g {
+                // Gate 0 (d=59): place OTHER bank closer on the BELOW side (lo - 1) and TARGET bank
+                // farther on the SAME BELOW side (lo - 2)! A 2-neighbor check {lo-1, lo} misses lo-2!
+                0 => {
+                    rows.push((x.sub_mod(&off_small), other_tag | (2 * entry)));
+                    rows.push((x.sub_mod(&off_mid), target_tag | (2 * entry + 1)));
+                }
+                // Gate 6 (d=58): place OTHER bank closer on the ABOVE side (lo) and TARGET bank
+                // farther on the SAME ABOVE side (lo + 1)! A 2-neighbor check {lo-1, lo} misses lo+1!
+                6 => {
+                    rows.push((x.add_mod(&off_58_near), other_tag | (2 * entry)));
+                    rows.push((x.add_mod(&off_58_far), target_tag | (2 * entry + 1)));
+                }
+                // Gate 5 (d=57): shared key (both banks survive gate 5 so overlap is tested at gates 6 and 0!)
+                5 => {
+                    rows.push((
+                        x.add_mod(&a57.add_mod(&U256::from_u64(7))),
+                        job::KID_SHARED | (2 * g as u32),
+                    ));
+                }
+                // Gate 1: force OTHER bank to fail via duplicate entry while TARGET bank uses fresh entry
+                1 => {
+                    rows.push((
+                        x.add_mod(&off_small),
+                        other_tag | (2 * N_SHARED as u32), // duplicates gate 0's entry in OTHER bank!
+                    ));
+                    rows.push((x.sub_mod(&off_mid), target_tag | (2 * entry)));
+                }
+                _ => {
+                    rows.push((x.add_mod(&off_small), job::KID_SHARED | (2 * g as u32)));
+                }
+            }
+        }
+        rows.sort_unstable();
+        let (keys, kid): (Vec<U256>, Vec<u32>) = rows.into_iter().unzip();
+        let mut j = job0.clone();
+        j.keys = keys;
+        j.kid = kid;
+        j.windows = vec![
+            Window::of(59).unwrap(),
+            Window::of(59).unwrap(),
+            Window::of(59).unwrap(),
+            Window::of(59).unwrap(),
+            Window::of(59).unwrap(),
+            Window::of(57).unwrap(),
+            Window::of(58).unwrap(),
+            Window::of(59).unwrap(),
+        ];
+        if let Body::PinsEpoch(ref mut e) = j.body {
+            e.order = vec![5, 6, 0, 1, 2, 3, 4, 7];
+        }
+
+        let def = j.try_index(0);
+        assert!(
+            def.is_some(),
+            "target bank {target_bank} must survive overlapping d=58/d=59 windows"
+        );
+        let model = model_hits(&j, [0].into_iter())[0];
+        assert_eq!(
+            model, def,
+            "TV7 Model must match try_index for bank {target_bank}"
+        );
+        let plan = crate::fast::Plan::new(&j);
+        let mut fast_out = Vec::new();
+        plan.run(&j, 0, 1, &mut fast_out);
+        assert_eq!(
+            fast_out.first().copied(),
+            def,
+            "fast::Plan must match try_index for bank {target_bank}"
+        );
+    }
+
+    // 2. End-to-end verification on real TagsV2Lock::match_tx (both banks): every solution found by
+    //    search::tags_v2 MUST be returned by TV7 Model with 0 false negatives, and agree bit-for-bit
+    //    with lock.match_tx!
+    let ctrl = Control::new();
+    let Outcome::Found(found) = search::tags_v2(&lock, &tpl, &seed, None, &ctrl, &opts()).unwrap()
+    else {
+        panic!("expected search::tags_v2 to find a spend at test lengths");
+    };
+    let width = tpl.width();
+    let (epoch, local_k) = width.split(found.k);
+    let win_job = job::tags_v2_epoch_job(&lock, &tpl, &seed, epoch).unwrap();
+    let model_hit = model_hits(&win_job, [u64::from(local_k)].into_iter())[0];
+    let def_hit = win_job.try_index(u64::from(local_k));
+    assert!(
+        model_hit.is_some(),
+        "TV7 Model must find the winning tags-80-v2 spend"
+    );
+    assert_eq!(model_hit, def_hit);
+    let matched = lock
+        .match_tx(&found.tx, 0, tpl.amount, None)
+        .unwrap()
+        .expect("lock.match_tx must confirm the winning spend");
+    assert_eq!(matched, found.sol);
+}
+
+/// TV7 star-topology `tags-87` jobs (Mode 5 epoch, Mode 1 fresh, Mode 4 aligned) at both real and test
+/// lengths: verify full 9-gate star header (`topology = 1`, `order = [6, 0, 1, 2, 3, 4, 5, 7, 8]`,
+/// 10 templates `D_0..D_9`, 168 signed keys), round-trip serialization, exact bit-for-bit parity across
+/// TV7 `Model`, `Job::try_index`, and `fast::Plan`, and end-to-end `search::tags_87` / `Tags87Lock::match_tx`.
+#[test]
+fn model_agrees_on_tags_87_star_jobs() {
+    use crate::spend::SpendMode;
+    use crate::tags_87::Tags87Lock;
+
+    for real in [false, true] {
+        let layout = if real {
+            crate::kind::Tags87Layout::prod()
+        } else {
+            test_lengths::tags_87()
+        };
+        let lock = Tags87Lock::from_key(&VaultKey([0x55; 32]), layout).unwrap();
+        let seed = SearchSeed::saved([0x66; 32]);
+
+        let epoch_tpl = mode_template(SpendMode::TwoLevel);
+        let j_epoch = job::tags_87_epoch_job(&lock, &epoch_tpl, &seed, 0).unwrap();
+        assert_eq!(j_epoch.topology(), job::Topology::Star);
+        assert_eq!(j_epoch.windows.len(), 9);
+        assert_eq!(j_epoch.keys.len(), 168);
+        let Body::PinsEpoch(ref ep) = j_epoch.body else {
+            unreachable!()
+        };
+        assert_eq!(ep.digests.len(), 10);
+        if real {
+            assert_eq!(ep.order, vec![6, 0, 1, 2, 3, 4, 5, 7, 8]);
+        }
+        assert_eq!(Job::from_bytes(&j_epoch.to_bytes()).unwrap(), j_epoch);
+
+        let tab = table(&j_epoch).unwrap();
+        let words: Vec<u32> = tab
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(words[2], TABLE_VERSION);
+        assert_eq!(words[13], 1);
+        assert_eq!(words[14] as usize + 168, words[15] as usize);
+        assert_eq!(words[15] as usize + BKT_WORDS, words[12] as usize);
+        assert_eq!(words[12] as usize + NEAR_WORDS, words.len());
+
+        let fresh_tpl = template(Family::Pins);
+        let j_fresh = job::tags_87_nonce_job(&lock, &fresh_tpl, &seed).unwrap();
+        assert_eq!(j_fresh.topology(), job::Topology::Star);
+        assert_eq!(Job::from_bytes(&j_fresh.to_bytes()).unwrap(), j_fresh);
+
+        let aligned_tpl = mode_template(SpendMode::FreshAligned);
+        let j_aligned = job::tags_87_nonce_job(&lock, &aligned_tpl, &seed).unwrap();
+        assert_eq!(j_aligned.topology(), job::Topology::Star);
+        assert_eq!(Job::from_bytes(&j_aligned.to_bytes()).unwrap(), j_aligned);
+
+        let ks_epoch: Vec<u64> = (0..64).chain([(1 << 32) - 2, (1 << 32) - 1]).collect();
+        agree(&wide(&j_epoch), &ks_epoch);
+        agree(&j_epoch, &(0..512).collect::<Vec<_>>());
+        for j in [&j_epoch, &j_fresh, &j_aligned] {
+            let wj = wide(j);
+            let plan = crate::fast::Plan::new(&wj);
+            let mut fast_out = Vec::new();
+            plan.run(&wj, 0, 64, &mut fast_out);
+            let def: Vec<Hit> = (0..64).filter_map(|k| wj.try_index(k)).collect();
+            assert_eq!(fast_out, def, "fast::Plan vs try_index mode {}", j.mode());
+            agree(&wj, &(0..64).collect::<Vec<_>>());
+        }
+
+        if !real {
+            let ctrl = Control::new();
+            let Outcome::Found(found) =
+                search::tags_87(&lock, &epoch_tpl, &seed, None, &ctrl, &opts()).unwrap()
+            else {
+                panic!("expected search::tags_87 to find a spend at test lengths");
+            };
+            let width = epoch_tpl.width();
+            let (epoch, local_k) = width.split(found.k);
+            let win_job = job::tags_87_epoch_job(&lock, &epoch_tpl, &seed, epoch).unwrap();
+            let model_hit = model_hits(&win_job, [u64::from(local_k)].into_iter())[0];
+            let def_hit = win_job.try_index(u64::from(local_k));
+            assert!(
+                model_hit.is_some(),
+                "TV7 Model must find the winning tags-87 spend"
+            );
+            assert_eq!(model_hit, def_hit);
+            let matched = lock
+                .match_tx(&found.tx, 0, epoch_tpl.amount)
+                .unwrap()
+                .expect("lock.match_tx must confirm the winning spend");
+            assert_eq!(matched, found.sol);
         }
     }
 }

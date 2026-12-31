@@ -690,6 +690,16 @@ pub struct Sha256 {
     total: u64,
 }
 
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.state.zeroize();
+        self.buf.zeroize();
+        self.buf_len.zeroize();
+        self.total.zeroize();
+    }
+}
+
 impl Default for Sha256 {
     fn default() -> Self {
         Self::new()

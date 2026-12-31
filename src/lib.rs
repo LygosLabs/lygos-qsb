@@ -67,6 +67,8 @@ mod error;
 mod fast;
 #[cfg(all(feature = "search", target_arch = "aarch64", target_endian = "little"))]
 mod fast_arm;
+#[cfg(all(feature = "search", target_arch = "x86_64"))]
+mod fast_x86;
 #[cfg(test)]
 mod freed;
 pub mod gate;
@@ -89,6 +91,8 @@ pub mod search;
 pub mod sha256;
 pub mod spend;
 pub mod tags;
+pub mod tags_87;
+pub mod tags_v2;
 pub mod tx;
 pub mod u256;
 

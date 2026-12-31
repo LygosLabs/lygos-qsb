@@ -86,14 +86,17 @@ pub fn der_len(v: &U256) -> usize {
 }
 
 fn secret(k: &U256) -> Result<SecretKey, QsbError> {
-    SecretKey::from_slice(&k.to_be_bytes())
-        .map_err(|_| QsbError::Range("a scalar of zero or past n".into()))
+    let bytes = Zeroizing::new(k.to_be_bytes());
+    SecretKey::from_slice(&*bytes).map_err(|_| QsbError::Range("a scalar of zero or past n".into()))
 }
 
 /// `k G`, compressed, for `0 < k < n`.
 pub fn mul_g(k: &U256) -> Result<[u8; 33], QsbError> {
     let secp = Secp256k1::signing_only();
-    Ok(PublicKey::from_secret_key(&secp, &secret(k)?).serialize())
+    let mut sk = secret(k)?;
+    let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
+    sk.non_secure_erase();
+    Ok(pk)
 }
 
 /// The key under which the nine-byte dummy signature `(x, y)` verifies at digest `z`: `x^-1 (y R - z G)` with R the
@@ -126,7 +129,9 @@ pub fn dummy_key(x: u8, y: u8, z: &[u8; 32]) -> Result<[u8; 33], QsbError> {
 /// ECDSA with RFC 6979's nonce and a low `s` (libsecp256k1's), in DER with SIGHASH_ALL.
 pub fn sign(key: &U256, z: &[u8; 32]) -> Result<Vec<u8>, QsbError> {
     let secp = Secp256k1::signing_only();
-    let sig = secp.sign_ecdsa(&Message::from_digest(*z), &secret(key)?);
+    let mut sk = secret(key)?;
+    let sig = secp.sign_ecdsa(&Message::from_digest(*z), &sk);
+    sk.non_secure_erase();
     let mut out = sig.serialize_der().to_vec();
     out.push(0x01);
     Ok(out)

@@ -31,6 +31,8 @@ use crate::pins::PinsLock;
 use crate::predicate::{self, bounds, id_parts};
 use crate::reference::{LegacyFound, PinsFound};
 use crate::spend::{EpochWidth, SearchSeed, SpendMode, SpendTemplate};
+use crate::tags_87::{Tags87Found, Tags87Lock};
+use crate::tags_v2::{TagsV2Found, TagsV2Lock};
 use crate::QsbError;
 
 /// Shared with the caller while a search runs: cancel it, and read the tries done.
@@ -180,7 +182,7 @@ pub struct Checkpoint {
     /// `fresh`.
     pub mode: SpendMode,
     /// A `two-level` search's epoch width, None in a mode without epochs. A `two-level` checkpoint stored without
-    /// one (every one before [`EpochWidth::Bits28`]) is [`EpochWidth::Bits32`], and resumes at that width.
+    /// one (every one before narrower widths) is [`EpochWidth::Bits32`], and resumes at that width.
     pub width: Option<EpochWidth>,
     /// The next nonce index to scan from. In a `two-level` search it is the epoch state too: epoch
     /// `next_k >> bits`, try `next_k mod 2^bits` of it ([`Checkpoint::epoch`]); the epoch's salt and mask come from
@@ -689,6 +691,331 @@ pub fn pins_on(
             let tx = tpl.tx_at(seed, index);
             if let Some(sol) = lock.try_tx(&tx, tpl.amount)? {
                 return Ok(Outcome::Found(PinsFound { k: index, tx, sol }));
+            }
+        }
+        match after {
+            Ok(next) => k = next,
+            Err(at) => return Ok(Outcome::Cancelled(ckp(at))),
+        }
+    }
+}
+
+/// Search for a Standard Lock v2 (`tags-80-v2`) spend on the CPU.
+pub fn tags_v2(
+    lock: &TagsV2Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    resume: Option<&Checkpoint>,
+    control: &Control,
+    opts: &Options,
+) -> Result<Outcome<TagsV2Found>, QsbError> {
+    opts.check()?;
+    tags_v2_on(
+        &Cpu(*opts),
+        lock,
+        tpl,
+        seed,
+        resume,
+        control,
+        opts.max_nonces,
+    )
+}
+
+struct TagsV2Jobs<'a> {
+    lock: &'a TagsV2Lock,
+    tpl: &'a SpendTemplate,
+    seed: &'a SearchSeed,
+    cur: Option<(Job, u64)>,
+}
+
+impl TagsV2Jobs<'_> {
+    fn id(&mut self) -> Result<[u8; 32], QsbError> {
+        let job = match self.tpl.mode() {
+            SpendMode::TwoLevel => job::tags_v2_epoch_job(self.lock, self.tpl, self.seed, 0)?,
+            SpendMode::Fresh | SpendMode::FreshAligned => {
+                job::tags_v2_nonce_job(self.lock, self.tpl, self.seed)?
+            }
+        };
+        let id = job.id();
+        self.cur = Some((job, 0));
+        Ok(id)
+    }
+
+    fn at(&mut self, k: u64) -> Result<(&Job, u64, u64), QsbError> {
+        let width = self.tpl.width();
+        let start = match self.tpl.mode() {
+            SpendMode::TwoLevel => width.start_of(k),
+            SpendMode::Fresh | SpendMode::FreshAligned => 0,
+        };
+        if self.cur.as_ref().is_none_or(|(_, s)| *s != start) {
+            let epoch = width.split(start).0;
+            let job = match self.tpl.mode() {
+                SpendMode::TwoLevel => {
+                    job::tags_v2_epoch_job(self.lock, self.tpl, self.seed, epoch)?
+                }
+                SpendMode::Fresh | SpendMode::FreshAligned => {
+                    job::tags_v2_nonce_job(self.lock, self.tpl, self.seed)?
+                }
+            };
+            self.cur = Some((job, start));
+        }
+        let (job, start) = self
+            .cur
+            .as_ref()
+            .ok_or_else(|| QsbError::Search("no job".into()))?;
+        let space = match self.tpl.mode() {
+            SpendMode::TwoLevel => job.space().min(width.tries()),
+            SpendMode::Fresh | SpendMode::FreshAligned => job.space(),
+        };
+        Ok((job, *start, start.saturating_add(space)))
+    }
+
+    fn width(&self) -> Option<EpochWidth> {
+        (self.tpl.mode() == SpendMode::TwoLevel).then(|| self.tpl.width())
+    }
+}
+
+/// Search for a Standard Lock v2 (`tags-80-v2`) spend on any [`Engine`] (CPU, Metal/Vulkan GPU, or Combined),
+/// supporting `Fresh`, `FreshAligned`, and `TwoLevel` modes with checkpointing and cancellation.
+pub fn tags_v2_on(
+    engine: &dyn Engine,
+    lock: &TagsV2Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    resume: Option<&Checkpoint>,
+    control: &Control,
+    max_nonces: u64,
+) -> Result<Outcome<TagsV2Found>, QsbError> {
+    let (nonce_batch, _) = check_engine(engine, max_nonces)?;
+    tpl.expect_family(crate::kind::Family::Pins)?;
+    if tpl.mode() == SpendMode::TwoLevel
+        && tpl.width() != EpochWidth::Bits24
+        && lock.public().layout.level != "test"
+    {
+        return Err(QsbError::Shape(format!(
+            "tags-80-v2 TwoLevel search requires EpochWidth::Bits24 (got {:?}); \
+             use SpendTemplate::for_kind(LockKind::Tags80V2, ...) or .with_width(EpochWidth::Bits24)",
+            tpl.width()
+        )));
+    }
+
+    let mut jobs = TagsV2Jobs {
+        lock,
+        tpl,
+        seed,
+        cur: None,
+    };
+    let id = jobs.id()?;
+    let width = jobs.width();
+    let mut k = 0u64;
+    let mut done0 = 0u64;
+    if let Some(c) = resume {
+        if c.job != id || c.stage.is_some() || c.mode != tpl.mode() || c.width != width {
+            return Err(QsbError::Checkpoint(
+                "the checkpoint is another search's".into(),
+            ));
+        }
+        k = c.next_k;
+        done0 = c.done;
+    }
+    let base = control.done();
+    loop {
+        let ckp = |k: u64| Checkpoint {
+            job: id,
+            mode: tpl.mode(),
+            width,
+            next_k: k,
+            stage: None,
+            done: done0 + control.done() - base,
+        };
+        if control.is_cancelled() {
+            return Ok(Outcome::Cancelled(ckp(k)));
+        }
+        if k >= max_nonces {
+            return Ok(Outcome::Exhausted(ckp(k)));
+        }
+        let (job, start, job_end) = jobs.at(k)?;
+        let end = k.saturating_add(nonce_batch).min(max_nonces).min(job_end);
+        let scanned = engine.scan(job, k - start, end - start, control)?;
+        let after = scanned
+            .resume(k - start, end - start)
+            .map(|n| n + start)
+            .map_err(|n| n + start);
+        let reached = after.unwrap_or_else(|r| r);
+        let mut indices: Vec<u64> = scanned
+            .hits
+            .iter()
+            .map(|hit| hit.index.saturating_add(start))
+            .filter(|index| (k..reached).contains(index))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        for index in indices {
+            let tx = tpl.tx_at(seed, index);
+            if let Some(sol) = lock.match_tx(&tx, 0, tpl.amount, None)? {
+                return Ok(Outcome::Found(TagsV2Found { k: index, tx, sol }));
+            }
+        }
+        match after {
+            Ok(next) => k = next,
+            Err(at) => return Ok(Outcome::Cancelled(ckp(at))),
+        }
+    }
+}
+
+/// Search for a Standard+ Lock (`tags-87`) spend on the CPU.
+pub fn tags_87(
+    lock: &Tags87Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    resume: Option<&Checkpoint>,
+    control: &Control,
+    opts: &Options,
+) -> Result<Outcome<Tags87Found>, QsbError> {
+    opts.check()?;
+    tags_87_on(
+        &Cpu(*opts),
+        lock,
+        tpl,
+        seed,
+        resume,
+        control,
+        opts.max_nonces,
+    )
+}
+
+struct Tags87Jobs<'a> {
+    lock: &'a Tags87Lock,
+    tpl: &'a SpendTemplate,
+    seed: &'a SearchSeed,
+    cur: Option<(Job, u64)>,
+}
+
+impl Tags87Jobs<'_> {
+    fn id(&mut self) -> Result<[u8; 32], QsbError> {
+        let job = match self.tpl.mode() {
+            SpendMode::TwoLevel => job::tags_87_epoch_job(self.lock, self.tpl, self.seed, 0)?,
+            SpendMode::Fresh | SpendMode::FreshAligned => {
+                job::tags_87_nonce_job(self.lock, self.tpl, self.seed)?
+            }
+        };
+        let id = job.id();
+        self.cur = Some((job, 0));
+        Ok(id)
+    }
+
+    fn at(&mut self, k: u64) -> Result<(&Job, u64, u64), QsbError> {
+        let width = self.tpl.width();
+        let start = match self.tpl.mode() {
+            SpendMode::TwoLevel => width.start_of(k),
+            SpendMode::Fresh | SpendMode::FreshAligned => 0,
+        };
+        if self.cur.as_ref().is_none_or(|(_, s)| *s != start) {
+            let epoch = width.split(start).0;
+            let job = match self.tpl.mode() {
+                SpendMode::TwoLevel => {
+                    job::tags_87_epoch_job(self.lock, self.tpl, self.seed, epoch)?
+                }
+                SpendMode::Fresh | SpendMode::FreshAligned => {
+                    job::tags_87_nonce_job(self.lock, self.tpl, self.seed)?
+                }
+            };
+            self.cur = Some((job, start));
+        }
+        let (job, start) = self
+            .cur
+            .as_ref()
+            .ok_or_else(|| QsbError::Search("no job".into()))?;
+        let space = match self.tpl.mode() {
+            SpendMode::TwoLevel => job.space().min(width.tries()),
+            SpendMode::Fresh | SpendMode::FreshAligned => job.space(),
+        };
+        Ok((job, *start, start.saturating_add(space)))
+    }
+
+    fn width(&self) -> Option<EpochWidth> {
+        (self.tpl.mode() == SpendMode::TwoLevel).then(|| self.tpl.width())
+    }
+}
+
+/// Search for a Standard+ Lock (`tags-87`) spend on any [`Engine`] (CPU, Metal/Vulkan GPU, or Combined),
+/// supporting `Fresh`, `FreshAligned`, and `TwoLevel` modes with checkpointing and cancellation.
+pub fn tags_87_on(
+    engine: &dyn Engine,
+    lock: &Tags87Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    resume: Option<&Checkpoint>,
+    control: &Control,
+    max_nonces: u64,
+) -> Result<Outcome<Tags87Found>, QsbError> {
+    let (nonce_batch, _) = check_engine(engine, max_nonces)?;
+    tpl.expect_family(crate::kind::Family::Pins)?;
+    if tpl.mode() == SpendMode::TwoLevel
+        && !matches!(tpl.width(), EpochWidth::Bits28 | EpochWidth::Bits24)
+        && lock.public().layout.level != "test"
+    {
+        return Err(QsbError::Shape(format!(
+            "tags-87 TwoLevel search requires EpochWidth::Bits28 (or Bits24); got {:?}",
+            tpl.width()
+        )));
+    }
+
+    let mut jobs = Tags87Jobs {
+        lock,
+        tpl,
+        seed,
+        cur: None,
+    };
+    let id = jobs.id()?;
+    let width = jobs.width();
+    let mut k = 0u64;
+    let mut done0 = 0u64;
+    if let Some(c) = resume {
+        if c.job != id || c.stage.is_some() || c.mode != tpl.mode() || c.width != width {
+            return Err(QsbError::Checkpoint(
+                "the checkpoint is another search's".into(),
+            ));
+        }
+        k = c.next_k;
+        done0 = c.done;
+    }
+    let base = control.done();
+    loop {
+        let ckp = |k: u64| Checkpoint {
+            job: id,
+            mode: tpl.mode(),
+            width,
+            next_k: k,
+            stage: None,
+            done: done0 + control.done() - base,
+        };
+        if control.is_cancelled() {
+            return Ok(Outcome::Cancelled(ckp(k)));
+        }
+        if k >= max_nonces {
+            return Ok(Outcome::Exhausted(ckp(k)));
+        }
+        let (job, start, job_end) = jobs.at(k)?;
+        let end = k.saturating_add(nonce_batch).min(max_nonces).min(job_end);
+        let scanned = engine.scan(job, k - start, end - start, control)?;
+        let after = scanned
+            .resume(k - start, end - start)
+            .map(|n| n + start)
+            .map_err(|n| n + start);
+        let reached = after.unwrap_or_else(|r| r);
+        let mut indices: Vec<u64> = scanned
+            .hits
+            .iter()
+            .map(|hit| hit.index.saturating_add(start))
+            .filter(|index| (k..reached).contains(index))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        for index in indices {
+            let tx = tpl.tx_at(seed, index);
+            if let Some(sol) = lock.match_tx(&tx, 0, tpl.amount)? {
+                return Ok(Outcome::Found(Tags87Found { k: index, tx, sol }));
             }
         }
         match after {

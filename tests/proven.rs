@@ -37,7 +37,7 @@ fn vectors(name: &str) -> Value {
 fn layout_of(kind: LockKind) -> PinsLayout {
     match kind.layout() {
         Layout::Pins(l) => l,
-        Layout::Legacy(_) => panic!("a pins kind"),
+        Layout::Legacy(_) | Layout::TagsV2(_) | Layout::Tags87(_) => panic!("a pins kind"),
     }
 }
 
@@ -92,26 +92,72 @@ fn the_body_is_leans_certificate() {
     assert_eq!(&s[113 * 21..113 * 21 + 278], &proven::TAGS80_BODY[..]);
 }
 
-/// The body against the Lean file itself (`tag113BodyD80Expected` in `PQSB/Script/Tag113Certificates.lean`), for a
-/// checkout named by `PQSB_LEAN_DIR`: `PQSB_LEAN_DIR=../pqsb-lean cargo test --test proven -- --ignored`.
+fn extract_lean_byte_array(dir: &str, rel_path: &str, def_name: &str) -> Vec<u8> {
+    let src = std::fs::read_to_string(format!("{dir}/{rel_path}")).unwrap();
+    let needle = format!("def {def_name} : ByteArray := ByteArray.mk #[");
+    let start = src
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing `{needle}` in {rel_path}"));
+    let body = &src[start..];
+    let body = &body[body.find('[').unwrap() + 1..body.find(']').unwrap()];
+    body.split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| u8::from_str_radix(t.trim_start_matches("0x"), 16).unwrap())
+        .collect()
+}
+
+/// All three shipped SegWit lock bodies against the Lean certificate files directly, for a checkout
+/// named by `PQSB_LEAN_DIR`: `PQSB_LEAN_DIR=../pqsb-lean cargo test --test proven -- --ignored`.
 #[test]
 #[ignore = "needs PQSB_LEAN_DIR, a checkout of pqsb-lean"]
 fn the_body_matches_the_lean_file() {
     let dir = std::env::var("PQSB_LEAN_DIR").expect("PQSB_LEAN_DIR");
-    let src =
-        std::fs::read_to_string(format!("{dir}/PQSB/Script/Tag113Certificates.lean")).unwrap();
-    let start = src
-        .find("def tag113BodyD80Expected : ByteArray := ByteArray.mk #[")
-        .unwrap();
-    let body = &src[start..];
-    let body = &body[body.find('[').unwrap() + 1..body.find(']').unwrap()];
-    let bytes: Vec<u8> = body
-        .split(',')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| u8::from_str_radix(t.trim_start_matches("0x"), 16).unwrap())
-        .collect();
-    assert_eq!(bytes, proven::TAGS80_BODY);
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/Tag113Certificates.lean",
+            "tag113BodyD80Expected",
+        ),
+        proven::TAGS80_BODY,
+        "TAGS80_BODY mismatch vs Tag113Certificates.lean",
+    );
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/TagV2Certificates.lean",
+            "tagV2BodyD80Expected",
+        ),
+        proven::TAGS80V2_BODY,
+        "TAGS80V2_BODY mismatch vs TagV2Certificates.lean",
+    );
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/TagV2Certificates.lean",
+            "tagV2BodyDTestExpected",
+        ),
+        proven::TAGS80V2_TEST_BODY,
+        "TAGS80V2_TEST_BODY mismatch vs TagV2Certificates.lean",
+    );
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/Tag87Certificates.lean",
+            "tag87BodyD87Expected",
+        ),
+        proven::TAGS87_BODY,
+        "TAGS87_BODY mismatch vs Tag87Certificates.lean",
+    );
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/Tag87Certificates.lean",
+            "tag87BodyDTestExpected",
+        ),
+        proven::TAGS87_TEST_BODY,
+        "TAGS87_TEST_BODY mismatch vs Tag87Certificates.lean",
+    );
 }
 
 /// Every derived vector, of both kinds Lean writes a script for: the proven output is the one Espresso derived.
@@ -139,8 +185,13 @@ fn every_derived_vault_rebuilds() {
         }
     }
     assert_eq!(seen, 8);
-    // The production derivation of both kinds, on every network, several indices.
-    for kind in [LockKind::Tags80, LockKind::Pins80] {
+    // The production derivation of every proven kind, on every network, several indices.
+    for kind in [
+        LockKind::Tags80,
+        LockKind::Tags80V2,
+        LockKind::Tags87,
+        LockKind::Pins80,
+    ] {
         for network in [Network::Mainnet, Network::Testnet4, Network::Regtest] {
             for index in [0, 1, 77] {
                 let lock = VaultLock::derive(&[9; 32], network, kind, index).unwrap();

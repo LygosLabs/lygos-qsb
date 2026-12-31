@@ -1,6 +1,5 @@
-/* search.metal: the Quantum Vault search loop on an Apple GPU, for the jobs of lygos-qsb (crates/lygos-qsb/src/job.rs,
- * docs/business-logic/quantum-vault-search.md) and the table Rust derives from them (src/gpu.rs,
- * docs/business-logic/quantum-vault-gpu.md).
+/* search.metal: the Quantum Vault search loop on an Apple GPU, for the jobs of lygos-qsb (src/job.rs)
+ * and the table Rust derives from them (src/gpu.rs).
  *
  *   lqsb_pins            mode 1, pins nonce: `stride` consecutive nonces a thread
  *   lqsb_legacy_nonce    mode 2, legacy nonce: `stride` consecutive nonces a thread
@@ -23,8 +22,11 @@ typedef ulong u64;
 
 /* Compatibility version covering both the table layout and the kernel dispatch/buffer ABI
  * (dual device/constant bindings, function constants 0..14, and Args.stride nonces per thread).
- * 5: the dev spend modes' kernels (modes 4 and 5). */
-#define TABLE_VERSION 5u
+ * 5: the dev spend modes' kernels (modes 4 and 5).
+ * 6: mode 5 descriptors tightened to the 4-byte nLockTime slot at pre.len() - 8 (advanced midstate in ctab).
+ * 7: 18-bit Stage-1 bitmask (32 KB), packed top32 + 512-bucket u16 index (ctab[14..15]), and star-topology
+ *    (ctab[13] = 1) 4-neighbor dual-bank cold verification across all h gates. */
+#define TABLE_VERSION 7u
 #define DESC_AT 48u
 #define DESC_LEN 16u
 #define PUSH 10
@@ -339,47 +341,52 @@ static int in_window(device const u32 *job, u32 win_at, thread const u64 *t) {
     return le256(u, bound) && !le256(u, floor_);
 }
 
-/* Stage 1 filter: 16-bit bitmask (8 KB, L1 hot). Rejects ~99.28% of threads in one load. */
-static inline bool near_top16(device const u32 *tab, u32 near_off, u32 z0_top, u32 z1_top) {
+/* Stage 1 filter: 18-bit bitmask (32 KB, L1 hot). Cuts Apple SIMD-32 warp divergence ~3.4x vs 16-bit. */
+static inline bool near_top18(device const u32 *tab, u32 near_off, u32 z0_top, u32 z1_top) {
     if (z0_top == 0xffffffffu || z1_top == 0xffffffffu) return true;
-    const u32 top = ((z1_top - z0_top) >> 15) & 0xffffu;
+    const u32 top = ((z1_top - z0_top) >> 13) & 0x3ffffu;
     return (tab[near_off + (top >> 5)] >> (top & 31u)) & 1u;
 }
 
-/* Stage 2 filter: 32-bit top-word binary search over the sorted keys' high u32 words (only 632 B for pins-80!).
- * Reached by ~0.72% of threads (~20.6% of SIMD-groups); rejects 99.99% of those WITHOUT recomputing digests or
- * doing 256-bit math, so cold verification runs on only ~0.002% of SIMD-groups (1 in 45,000).
- *
+static inline u32 bkt_at(device const u32 *tab, u32 bkt_off, u32 idx) {
+    return (tab[bkt_off + (idx >> 1)] >> ((idx & 1u) << 4)) & 0xffffu;
+}
+
+/* Stage 2 filter: 512-bucket index (bkt[513] packed u16) + contiguous packed top32[nk] in L1-hot table memory.
  * Soundness: for z0, z1 < n, top32(2*(z1 - z0) mod n) lies in [est - 4, est + 2] mod 2^32 where
  * est = (z1_top - z0_top) << 1. A key within `bound` around the circle mod n has top32 within
  * bound_hi + 2 of x_hi, hence within rad = bound_hi + 9 (conservative margin) of est mod 2^32. */
 __attribute__((noinline))
-static bool near_top32(device const u32 *job, constant u32 *ctab, u32 w, u32 z0_top, u32 z1_top) {
+static bool near_top32(device const u32 *job, device const u32 *tab, constant u32 *ctab,
+                       u32 w, u32 z0_top, u32 z1_top) {
     if (z0_top == 0xffffffffu || z1_top == 0xffffffffu) return true;
     const u32 win_w = (ctab[8] + 64u * w) >> 2;
     const u32 bound_hi = job[win_w + 7u];
     if (bound_hi >= 0x3fffffffu) return true;
     const u32 rad = bound_hi + 9u;
     const u32 est = (z1_top - z0_top) << 1;
-    const int nk = (int)ctab[4];
-    const u32 keys_w = ctab[5] >> 2;
-    int lo = 0, hi = nk;
+    const u32 nk = ctab[4];
+    const u32 top32_off = ctab[14];
+    const u32 bkt_off = ctab[15];
+    const u32 b = est >> 23;
+    u32 lo = bkt_at(tab, bkt_off, b);
+    u32 hi = bkt_at(tab, bkt_off, b + 1u);
     while (lo < hi) {
-        int mid = (lo + hi) >> 1;
-        if (job[keys_w + 8u * (u32)mid + 7u] >= est) hi = mid; else lo = mid + 1;
+        u32 mid = (lo + hi) >> 1;
+        if (tab[top32_off + mid] >= est) hi = mid; else lo = mid + 1u;
     }
-    const u32 below = (u32)(lo == 0 ? nk - 1 : lo - 1);
-    const u32 above = (u32)(lo == nk ? 0 : lo);
-    const u32 db = est - job[keys_w + 8u * below + 7u];
+    const u32 below = (lo == 0u) ? (nk - 1u) : (lo - 1u);
+    const u32 above = (lo == nk) ? 0u : lo;
+    const u32 db = est - tab[top32_off + below];
     if (db <= rad || db >= (0u - rad)) return true;
-    const u32 da = job[keys_w + 8u * above + 7u] - est;
+    const u32 da = tab[top32_off + above] - est;
     return (da <= rad || da >= (0u - rad));
 }
 
-/* Cold path: full 256-bit modular arithmetic and binary search. */
+/* Cold path: full 256-bit modular arithmetic and binary search (chain / legacy 2-neighbor lookup). */
 __attribute__((noinline))
-static int check_full(device const u32 *job, device const u32 *tab, u32 w,
-                      thread const u64 *z0, thread const u64 *z1) {
+static bool check_full(device const u32 *job, device const u32 *tab, u32 w,
+                       thread const u64 *z0, thread const u64 *z1, thread u32 &kid_out) {
     const u64 Z[4] = {0, 0, 0, 0};
     u64 diff[4], d[4], x[4];
     submod_n(diff, z0, z1);
@@ -387,31 +394,109 @@ static int check_full(device const u32 *job, device const u32 *tab, u32 w,
     submod_n(neg, Z, diff);
     submod_n(d, diff, neg);
     submod_n(x, Z, d);
-    const int nk = (int)tab[4];
+    const u32 nk = tab[4];
     const u32 keys = tab[5], kid = tab[6], win_at = tab[8] + 64u * w;
-    int lo = 0, hi = nk;
+    u32 lo = 0u, hi = nk;
     while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (key_ge(job, keys + 32u * (u32)mid, x)) hi = mid; else lo = mid + 1;
+        u32 mid = (lo + hi) >> 1;
+        if (key_ge(job, keys + 32u * mid, x)) hi = mid; else lo = mid + 1u;
     }
-    int below = lo == 0 ? nk - 1 : lo - 1, above = lo == nk ? 0 : lo;
+    const u32 below = (lo == 0u) ? (nk - 1u) : (lo - 1u);
+    const u32 above = (lo == nk) ? 0u : lo;
     u64 k[4], t[4];
-    scalar_at(job, keys + 32u * (u32)below, k);
+    scalar_at(job, keys + 32u * below, k);
     submod_n(t, k, x);
-    if (in_window(job, win_at, t)) return (int)job[(kid >> 2) + (u32)below];
-    scalar_at(job, keys + 32u * (u32)above, k);
+    if (in_window(job, win_at, t)) { kid_out = job[(kid >> 2) + below]; return true; }
+    scalar_at(job, keys + 32u * above, k);
     submod_n(t, k, x);
-    if (in_window(job, win_at, t)) return (int)job[(kid >> 2) + (u32)above];
-    return -1;
+    if (in_window(job, win_at, t)) { kid_out = job[(kid >> 2) + above]; return true; }
+    return false;
 }
 
 __attribute__((noinline))
-static int check_words_cold(device const u32 *job, device const u32 *tab, u32 w,
-                            thread const u32 *z0_w, thread const u32 *z1_w) {
+static bool check_words_cold(device const u32 *job, device const u32 *tab, u32 w,
+                             thread const u32 *z0_w, thread const u32 *z1_w, thread u32 &kid_out) {
     u64 z0[4], z1[4];
     limbs(z0_w, z0);
     limbs(z1_w, z1);
-    return check_full(job, tab, w, z0, z1);
+    return check_full(job, tab, w, z0, z1, kid_out);
+}
+
+/* Star-topology cold gate check: 4-neighbor circular search `{n1, n2, n0, n3}` with per-bank survival and
+ * distinct-entry bitmasks (handles overlapping dual-bank windows at d = 58, 59 with zero false negatives). */
+__attribute__((noinline))
+static bool star_gate_check(device const u32 *job, device const u32 *tab, u32 w,
+                            thread const u64 *z_hub, thread const u32 *z_gate_w,
+                            thread bool &b0_ok, thread bool &b1_ok,
+                            thread u32 *seen_b0, thread u32 *seen_b1,
+                            thread u32 &last_b0, thread u32 &last_b1) {
+    u64 z_gate[4];
+    limbs(z_gate_w, z_gate);
+    const u64 Z[4] = {0, 0, 0, 0};
+    u64 diff[4], neg[4], d[4], x[4];
+    submod_n(diff, z_hub, z_gate);
+    submod_n(neg, Z, diff);
+    submod_n(d, diff, neg);
+    submod_n(x, Z, d);
+    const u32 nk = tab[4];
+    const u32 keys = tab[5], kid_w = tab[6] >> 2, win_at = tab[8] + 64u * w;
+    u32 lo = 0u, hi = nk;
+    while (lo < hi) {
+        u32 mid = (lo + hi) >> 1;
+        if (key_ge(job, keys + 32u * mid, x)) hi = mid; else lo = mid + 1u;
+    }
+    const u32 n1 = (lo == 0u) ? (nk - 1u) : (lo - 1u);
+    const u32 n0 = (n1 == 0u) ? (nk - 1u) : (n1 - 1u);
+    const u32 n2 = (lo == nk) ? 0u : lo;
+    const u32 n3 = (n2 + 1u == nk) ? 0u : (n2 + 1u);
+    const u32 nbrs[4] = {n1, n2, n0, n3};
+
+    bool hit_b0 = false, hit_b1 = false;
+    u32 kid_b0 = 0u, kid_b1 = 0u;
+    u64 k[4], t[4];
+    for (int j = 0; j < 4; j++) {
+        if ((!b0_ok || hit_b0) && (!b1_ok || hit_b1)) break;
+        const u32 idx = nbrs[j];
+        scalar_at(job, keys + 32u * idx, k);
+        submod_n(t, k, x);
+        if (in_window(job, win_at, t)) {
+            const u32 kd = job[kid_w + idx];
+            const u32 tag = kd >> 30;
+            const u32 mask = (tag == 0u) ? 3u : tag;
+            const u32 entry = (kd & 0x3fffffffu) >> 1;
+            if (b0_ok && !hit_b0 && (mask & 1u) != 0u) {
+                if (entry >= 256u || ((seen_b0[entry >> 5] >> (entry & 31u)) & 1u) == 0u) {
+                    hit_b0 = true;
+                    kid_b0 = kd;
+                }
+            }
+            if (b1_ok && !hit_b1 && (mask & 2u) != 0u) {
+                if (entry >= 256u || ((seen_b1[entry >> 5] >> (entry & 31u)) & 1u) == 0u) {
+                    hit_b1 = true;
+                    kid_b1 = kd;
+                }
+            }
+        }
+    }
+    if (b0_ok) {
+        if (hit_b0) {
+            const u32 e0 = (kid_b0 & 0x3fffffffu) >> 1;
+            if (e0 < 256u) seen_b0[e0 >> 5] |= 1u << (e0 & 31u);
+            last_b0 = kid_b0;
+        } else {
+            b0_ok = false;
+        }
+    }
+    if (b1_ok) {
+        if (hit_b1) {
+            const u32 e1 = (kid_b1 & 0x3fffffffu) >> 1;
+            if (e1 < 256u) seen_b1[e1 >> 5] |= 1u << (e1 & 31u);
+            last_b1 = kid_b1;
+        } else {
+            b1_ok = false;
+        }
+    }
+    return b0_ok || b1_ok;
 }
 
 /* One hit record: index, kid, mode, and the job's tag (its bytes 16 .. 24, words 4 and 5). */
@@ -550,24 +635,46 @@ static inline void nonce_of(constant u32 *cjob, constant u32 *ctab, u64 k, threa
     out[4] = IV[4] + e; out[5] = IV[5] + f; out[6] = IV[6] + g; out[7] = IV[7] + h;
 }
 
-/* Cold path for pins: reached only when o0 passes BOTH 16-bit and 32-bit filters (~1 in 1.4M tries). */
+/* Cold path for pins: reached only when o0 passes BOTH 18-bit and 32-bit filters.
+ * Supports topology 0 (chain: D_i vs D_{i+1}) and topology 1 (star: D_i vs hub D_h, computed once). */
 __attribute__((noinline))
-static int pins_verify_cold(device const u32 *job, device const u32 *tab,
-                            constant u32 *cjob, constant u32 *ctab,
-                            u32 o0, u32 h, u32 order, thread const u32 *outs) {
+static bool pins_verify_cold(device const u32 *job, device const u32 *tab,
+                             constant u32 *cjob, constant u32 *ctab,
+                             u32 o0, u32 h, u32 order, u32 topo, thread const u32 *outs,
+                             thread u32 &kid_out) {
+    if (topo == 1u) {
+        u32 z_hub_w[8], z_gate_w[8];
+        template_digest_generic(cjob, ctab, 1u + h, outs, z_hub_w);
+        u64 z_hub[4];
+        limbs(z_hub_w, z_hub);
+        bool b0_ok = true, b1_ok = true;
+        u32 seen_b0[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        u32 seen_b1[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        u32 last_b0 = 0u, last_b1 = 0u;
+        for (u32 p = 0u; p < h; p++) {
+            const u32 i = (p == 0u) ? o0 : cjob[order + p];
+            template_digest_generic(cjob, ctab, 1u + i, outs, z_gate_w);
+            if (!star_gate_check(job, tab, i, z_hub, z_gate_w, b0_ok, b1_ok,
+                                 seen_b0, seen_b1, last_b0, last_b1)) {
+                return false;
+            }
+        }
+        kid_out = b0_ok ? last_b0 : last_b1;
+        return true;
+    }
     u32 z1_w[8], z0_w[8];
     template_digest_generic(cjob, ctab, 1u + o0, outs, z1_w);
     template_digest_generic(cjob, ctab, 2u + o0, outs, z0_w);
-    int kid = check_words_cold(job, tab, o0, z0_w, z1_w);
-    if (kid < 0) return -1;
+    u32 kid = 0u;
+    if (!check_words_cold(job, tab, o0, z0_w, z1_w, kid)) return false;
     for (u32 p = 1u; p < h; p++) {
         const u32 i = cjob[order + p];
         template_digest_generic(cjob, ctab, 1u + i, outs, z1_w);
         template_digest_generic(cjob, ctab, 2u + i, outs, z0_w);
-        kid = check_words_cold(job, tab, i, z0_w, z1_w);
-        if (kid < 0) return -1;
+        if (!check_words_cold(job, tab, i, z0_w, z1_w, kid)) return false;
     }
-    return kid;
+    kid_out = kid;
+    return true;
 }
 
 /* ============================================================ mode 1: pins nonce */
@@ -583,6 +690,8 @@ kernel void lqsb_pins(device const u32 *job [[buffer(0)]], device const u32 *tab
     const u32 todo = (u32)min((u64)stride, (u64)a.count - off0);
     const u32 h = ctab[17], order = ctab[18] >> 2;
     const u32 o0 = FC_SPEC ? FC_O0 : cjob[order];
+    const u32 topo = ctab[13];
+    const u32 z0_desc = (topo == 1u) ? (1u + h) : (2u + o0);
     const u32 near_off = ctab[12];
     for (u32 it = 0u; it < todo; it++) {
         const u64 k = a.base + off0 + it;
@@ -592,17 +701,19 @@ kernel void lqsb_pins(device const u32 *job [[buffer(0)]], device const u32 *tab
         if (FC_SPEC) {
             template_digest_spec(cjob, ctab, 0u, FC_Q0, FC_R0, FC_SPILL0, FC_NB0, nonce, outs);
             z1_top = template_digest_top_spec(cjob, ctab, 1u + o0, FC_Q1, FC_R1, FC_SPILL1, FC_NB1, outs);
-            z0_top = template_digest_top_spec(cjob, ctab, 2u + o0, FC_Q2, FC_R2, FC_SPILL2, FC_NB2, outs);
+            z0_top = template_digest_top_spec(cjob, ctab, z0_desc, FC_Q2, FC_R2, FC_SPILL2, FC_NB2, outs);
         } else {
             u32 z1_w[8], z0_w[8];
             template_digest_generic(cjob, ctab, 0u, nonce, outs);
             template_digest_generic(cjob, ctab, 1u + o0, outs, z1_w);
-            template_digest_generic(cjob, ctab, 2u + o0, outs, z0_w);
+            template_digest_generic(cjob, ctab, z0_desc, outs, z0_w);
             z1_top = z1_w[0]; z0_top = z0_w[0];
         }
-        if (near_top16(tab, near_off, z0_top, z1_top) && near_top32(job, ctab, o0, z0_top, z1_top)) {
-            int kid = pins_verify_cold(job, tab, cjob, ctab, o0, h, order, outs);
-            if (kid >= 0) report(job, cnt, hits, a.cap, k, (u32)kid, 1u);
+        if (near_top18(tab, near_off, z0_top, z1_top) && near_top32(job, tab, ctab, o0, z0_top, z1_top)) {
+            u32 kid = 0u;
+            if (pins_verify_cold(job, tab, cjob, ctab, o0, h, order, topo, outs, kid)) {
+                report(job, cnt, hits, a.cap, k, kid, 1u);
+            }
         }
     }
 }
@@ -610,12 +721,13 @@ kernel void lqsb_pins(device const u32 *job [[buffer(0)]], device const u32 *tab
 /* ============================================================ mode 2: legacy nonce */
 
 __attribute__((noinline))
-static int legacy_verify_cold(device const u32 *job, device const u32 *tab,
-                              constant u32 *cjob, constant u32 *ctab, thread const u32 *nonce) {
+static bool legacy_verify_cold(device const u32 *job, device const u32 *tab,
+                               constant u32 *cjob, constant u32 *ctab, thread const u32 *nonce,
+                               thread u32 &kid_out) {
     u32 z1_w[8], z0_w[8];
     template_digest_generic(cjob, ctab, 0u, nonce, z1_w);
     template_digest_generic(cjob, ctab, 1u, nonce, z0_w);
-    return check_words_cold(job, tab, 0u, z0_w, z1_w);
+    return check_words_cold(job, tab, 0u, z0_w, z1_w, kid_out);
 }
 
 kernel void lqsb_legacy_nonce(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
@@ -642,9 +754,11 @@ kernel void lqsb_legacy_nonce(device const u32 *job [[buffer(0)]], device const 
             template_digest_generic(cjob, ctab, 1u, nonce, z0_w);
             z1_top = z1_w[0]; z0_top = z0_w[0];
         }
-        if (near_top16(tab, near_off, z0_top, z1_top) && near_top32(job, ctab, 0u, z0_top, z1_top)) {
-            int kid = legacy_verify_cold(job, tab, cjob, ctab, nonce);
-            if (kid >= 0) report(job, cnt, hits, a.cap, k, (u32)kid, 2u);
+        if (near_top18(tab, near_off, z0_top, z1_top) && near_top32(job, tab, ctab, 0u, z0_top, z1_top)) {
+            u32 kid = 0u;
+            if (legacy_verify_cold(job, tab, cjob, ctab, nonce, kid)) {
+                report(job, cnt, hits, a.cap, k, kid, 2u);
+            }
         }
     }
 }
@@ -727,24 +841,26 @@ static inline void aes_nonce_of(threadgroup const u32 *te, constant u32 *ctab, u
     }
 }
 
-/* A pins try from the 32 bytes its digests' slot holds (`outs`, big-endian words): positions o0 first through the
- * two filters, then the cold check of every position, reported as `mode`. Modes 4 and 5. */
+/* A pins try from the 32 bytes its digests' slot holds (`outs`, big-endian words): position o0 first through the
+ * two filters, then the cold check of every position, reported as `mode`. Mode 4. */
 static inline void pins_try(device const u32 *job, device const u32 *tab, constant u32 *cjob, constant u32 *ctab,
-                            u32 o0, u32 h, u32 order, u32 near_off, thread const u32 *outs, u64 k, u32 mode,
-                            device atomic_uint *cnt, device u32 *hits, u32 cap) {
+                            u32 o0, u32 h, u32 order, u32 topo, u32 z0_desc, u32 near_off, thread const u32 *outs,
+                            u64 k, u32 mode, device atomic_uint *cnt, device u32 *hits, u32 cap) {
     u32 z1_top, z0_top;
     if (FC_SPEC) {
         z1_top = template_digest_top_spec(cjob, ctab, 1u + o0, FC_Q1, FC_R1, FC_SPILL1, FC_NB1, outs);
-        z0_top = template_digest_top_spec(cjob, ctab, 2u + o0, FC_Q2, FC_R2, FC_SPILL2, FC_NB2, outs);
+        z0_top = template_digest_top_spec(cjob, ctab, z0_desc, FC_Q2, FC_R2, FC_SPILL2, FC_NB2, outs);
     } else {
         u32 z1_w[8], z0_w[8];
         template_digest_generic(cjob, ctab, 1u + o0, outs, z1_w);
-        template_digest_generic(cjob, ctab, 2u + o0, outs, z0_w);
+        template_digest_generic(cjob, ctab, z0_desc, outs, z0_w);
         z1_top = z1_w[0]; z0_top = z0_w[0];
     }
-    if (near_top16(tab, near_off, z0_top, z1_top) && near_top32(job, ctab, o0, z0_top, z1_top)) {
-        int kid = pins_verify_cold(job, tab, cjob, ctab, o0, h, order, outs);
-        if (kid >= 0) report(job, cnt, hits, cap, k, (u32)kid, mode);
+    if (near_top18(tab, near_off, z0_top, z1_top) && near_top32(job, tab, ctab, o0, z0_top, z1_top)) {
+        u32 kid = 0u;
+        if (pins_verify_cold(job, tab, cjob, ctab, o0, h, order, topo, outs, kid)) {
+            report(job, cnt, hits, cap, k, kid, mode);
+        }
     }
 }
 
@@ -766,6 +882,8 @@ kernel void lqsb_pins_aligned(device const u32 *job [[buffer(0)]], device const 
     const u32 todo = (u32)min((u64)stride, (u64)a.count - off0);
     const u32 h = ctab[17], order = ctab[18] >> 2;
     const u32 o0 = FC_SPEC ? FC_O0 : cjob[order];
+    const u32 topo = ctab[13];
+    const u32 z0_desc = (topo == 1u) ? (1u + h) : (2u + o0);
     const u32 near_off = ctab[12];
     for (u32 it = 0u; it < todo; it++) {
         const u64 k = a.base + off0 + it;
@@ -776,12 +894,120 @@ kernel void lqsb_pins_aligned(device const u32 *job [[buffer(0)]], device const 
         } else {
             template_digest_generic(cjob, ctab, 0u, nonce, outs);
         }
-        pins_try(job, tab, cjob, ctab, o0, h, order, near_off, outs, k, 4u, cnt, hits, a.cap);
+        pins_try(job, tab, cjob, ctab, o0, h, order, topo, z0_desc, near_off, outs, k, 4u, cnt, hits, a.cap);
     }
 }
 
-/* Mode 5, two-level: one epoch of 2^32 tries. The digests' slot is the last 32 bytes of each preimage, the job's
- * value with nLockTime (bytes 24 .. 28, little-endian) set to j ^ mask for try j; descriptor 0 is not read. */
+/* Mode 5, two-level: inner hash of descriptor `t` with only the 4-byte `nLockTime` (`lt_be`, big-endian) at
+ * `pre.len() - 8`. Descriptor `d[0]` holds the word offset of the advanced midstate inside `ctab`. */
+static inline void epoch_inner_const(constant u32 *ctab, u32 t,
+                                     u32 q, u32 r, u32 spill, u32 nb,
+                                     u32 lt_be, thread u32 *st) {
+    constant u32 *d = ctab + DESC_AT + DESC_LEN * t;
+    const u32 mid_w = d[0], words = d[5], kws = d[6];
+    u32 sv0, sv1;
+    if (r == 0u) {
+        sv0 = lt_be;
+        sv1 = 0u;
+    } else {
+        const u32 sh = 8u * r;
+        sv0 = lt_be >> sh;
+        sv1 = lt_be << (32u - sh);
+    }
+    u32 w0  = ctab[words +  0], w1  = ctab[words +  1], w2  = ctab[words +  2], w3  = ctab[words +  3];
+    u32 w4  = ctab[words +  4], w5  = ctab[words +  5], w6  = ctab[words +  6], w7  = ctab[words +  7];
+    u32 w8  = ctab[words +  8], w9  = ctab[words +  9], w10 = ctab[words + 10], w11 = ctab[words + 11];
+    u32 w12 = ctab[words + 12], w13 = ctab[words + 13], w14 = ctab[words + 14], w15 = ctab[words + 15];
+    switch (q) {
+        case  0: w0|=sv0; w1|=sv1; break;
+        case  1: w1|=sv0; w2|=sv1; break;
+        case  2: w2|=sv0; w3|=sv1; break;
+        case  3: w3|=sv0; w4|=sv1; break;
+        case  4: w4|=sv0; w5|=sv1; break;
+        case  5: w5|=sv0; w6|=sv1; break;
+        case  6: w6|=sv0; w7|=sv1; break;
+        case  7: w7|=sv0; w8|=sv1; break;
+        case  8: w8|=sv0; w9|=sv1; break;
+        case  9: w9|=sv0; w10|=sv1; break;
+        case 10: w10|=sv0; w11|=sv1; break;
+        case 11: w11|=sv0; w12|=sv1; break;
+        case 12: w12|=sv0; w13|=sv1; break;
+        case 13: w13|=sv0; w14|=sv1; break;
+        case 14: w14|=sv0; w15|=sv1; break;
+        case 15: w15|=sv0; break;
+        default: break;
+    }
+    compress_from_scalar(st, ctab + mid_w, d + 8, q,
+                         w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15);
+    u32 b = 1u;
+    if (spill) {
+        w0  = ctab[words + 16] | sv1; w1  = ctab[words + 17]; w2  = ctab[words + 18]; w3  = ctab[words + 19];
+        w4  = ctab[words + 20]; w5  = ctab[words + 21]; w6  = ctab[words + 22]; w7  = ctab[words + 23];
+        w8  = ctab[words + 24]; w9  = ctab[words + 25]; w10 = ctab[words + 26]; w11 = ctab[words + 27];
+        w12 = ctab[words + 28]; w13 = ctab[words + 29]; w14 = ctab[words + 30]; w15 = ctab[words + 31];
+        compress_scalar(st, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15);
+        b = 2u;
+    }
+    for (; b < nb; b++) compress_kw_const(st, ctab + kws + 64u * (b - 1u - spill));
+}
+
+static inline u32 epoch_digest_top_spec(constant u32 *ctab, u32 t,
+                                        u32 q, u32 r, u32 spill, u32 nb, u32 lt_be) {
+    u32 st[8];
+    epoch_inner_const(ctab, t, q, r, spill, nb, lt_be, st);
+    return outer_top(st);
+}
+
+__attribute__((noinline))
+static void epoch_digest_generic(constant u32 *ctab, u32 t, u32 lt_be, thread u32 *out) {
+    constant u32 *d = ctab + DESC_AT + DESC_LEN * t;
+    u32 st[8];
+    epoch_inner_const(ctab, t, d[2], d[3], d[4], d[1], lt_be, st);
+    outer(st, out);
+}
+
+__attribute__((noinline))
+static bool pins_epoch_verify_cold(device const u32 *job, device const u32 *tab,
+                                   constant u32 *cjob, constant u32 *ctab,
+                                   u32 o0, u32 h, u32 order, u32 topo, u32 lt_be,
+                                   thread u32 &kid_out) {
+    if (topo == 1u) {
+        u32 z_hub_w[8], z_gate_w[8];
+        epoch_digest_generic(ctab, 1u + h, lt_be, z_hub_w);
+        u64 z_hub[4];
+        limbs(z_hub_w, z_hub);
+        bool b0_ok = true, b1_ok = true;
+        u32 seen_b0[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        u32 seen_b1[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        u32 last_b0 = 0u, last_b1 = 0u;
+        for (u32 p = 0u; p < h; p++) {
+            const u32 i = (p == 0u) ? o0 : cjob[order + p];
+            epoch_digest_generic(ctab, 1u + i, lt_be, z_gate_w);
+            if (!star_gate_check(job, tab, i, z_hub, z_gate_w, b0_ok, b1_ok,
+                                 seen_b0, seen_b1, last_b0, last_b1)) {
+                return false;
+            }
+        }
+        kid_out = b0_ok ? last_b0 : last_b1;
+        return true;
+    }
+    u32 z1_w[8], z0_w[8];
+    epoch_digest_generic(ctab, 1u + o0, lt_be, z1_w);
+    epoch_digest_generic(ctab, 2u + o0, lt_be, z0_w);
+    u32 kid = 0u;
+    if (!check_words_cold(job, tab, o0, z0_w, z1_w, kid)) return false;
+    for (u32 p = 1u; p < h; p++) {
+        const u32 i = cjob[order + p];
+        epoch_digest_generic(ctab, 1u + i, lt_be, z1_w);
+        epoch_digest_generic(ctab, 2u + i, lt_be, z0_w);
+        if (!check_words_cold(job, tab, i, z0_w, z1_w, kid)) return false;
+    }
+    kid_out = kid;
+    return true;
+}
+
+/* Mode 5, two-level: one epoch of 2^32 tries. Only the 4-byte nLockTime at pre.len() - 8 moves per try
+ * (j ^ mask, little-endian); descriptor 0 is not read. */
 kernel void lqsb_pins_epoch(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
                             constant Args &a [[buffer(2)]], device atomic_uint *cnt [[buffer(3)]],
                             device u32 *hits [[buffer(4)]],
@@ -793,15 +1019,30 @@ kernel void lqsb_pins_epoch(device const u32 *job [[buffer(0)]], device const u3
     const u32 todo = (u32)min((u64)stride, (u64)a.count - off0);
     const u32 h = ctab[17], order = ctab[18] >> 2;
     const u32 o0 = FC_SPEC ? FC_O0 : cjob[order];
+    const u32 topo = ctab[13];
+    const u32 z0_desc = (topo == 1u) ? (1u + h) : (2u + o0);
     const u32 near_off = ctab[12];
     const u32 val = ctab[16] >> 2;
-    u32 v[8];
-    for (u32 x = 0u; x < 8u; x++) v[x] = bswap(cjob[val + x]);
     const u32 mask = cjob[val + 8u];
     for (u32 it = 0u; it < todo; it++) {
         const u64 k = a.base + off0 + it;
-        v[6] = bswap((u32)k ^ mask);
-        pins_try(job, tab, cjob, ctab, o0, h, order, near_off, v, k, 5u, cnt, hits, a.cap);
+        const u32 lt_be = bswap((u32)k ^ mask);
+        u32 z1_top, z0_top;
+        if (FC_SPEC) {
+            z1_top = epoch_digest_top_spec(ctab, 1u + o0, FC_Q1, FC_R1, FC_SPILL1, FC_NB1, lt_be);
+            z0_top = epoch_digest_top_spec(ctab, z0_desc, FC_Q2, FC_R2, FC_SPILL2, FC_NB2, lt_be);
+        } else {
+            u32 z1_w[8], z0_w[8];
+            epoch_digest_generic(ctab, 1u + o0, lt_be, z1_w);
+            epoch_digest_generic(ctab, z0_desc, lt_be, z0_w);
+            z1_top = z1_w[0]; z0_top = z0_w[0];
+        }
+        if (near_top18(tab, near_off, z0_top, z1_top) && near_top32(job, tab, ctab, o0, z0_top, z1_top)) {
+            u32 kid = 0u;
+            if (pins_epoch_verify_cold(job, tab, cjob, ctab, o0, h, order, topo, lt_be, kid)) {
+                report(job, cnt, hits, a.cap, k, kid, 5u);
+            }
+        }
     }
 }
 
@@ -834,8 +1075,8 @@ static void subset_check_cold(device const u32 *job, device const u32 *tab, cons
     u64 z1[4], z0[4];
     limbs(zs, z1);
     for (int i = 0; i < 4; i++) z0[i] = (u64)ctab[32 + 2 * i] | ((u64)ctab[33 + 2 * i] << 32);
-    int kid = check_full(job, tab, 0u, z0, z1);
-    if (kid >= 0) report(job, cnt, hits, cap, rank, (u32)kid, 3u);
+    u32 kid = 0u;
+    if (check_full(job, tab, 0u, z0, z1, kid)) report(job, cnt, hits, cap, rank, kid, 3u);
 }
 
 /* The end of a try, from the hash state at q: the shared blocks (uniform constant reads!), outer_top, 2-stage filter. */
@@ -849,7 +1090,7 @@ static inline void subset_end(device const u32 *job, device const u32 *tab, cons
     for (u32 o = 0; o < n_post; o++) compress_kw_const(st, post_kw + 64u * o);
     const u32 z1_top = outer_top(st);
     const u32 z0_top = ctab[39];
-    if (near_top16(tab, ctab[12], z0_top, z1_top) && near_top32(job, ctab, 0u, z0_top, z1_top)) {
+    if (near_top18(tab, ctab[12], z0_top, z1_top) && near_top32(job, tab, ctab, 0u, z0_top, z1_top)) {
         subset_check_cold(job, tab, ctab, st, rank, cnt, hits, cap);
     }
 }

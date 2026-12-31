@@ -26,15 +26,15 @@ use std::sync::RwLock;
 use bitcoin::{Amount, OutPoint, ScriptBuf, TxOut};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::fast::Filter;
 use crate::job::{
-    self, binom, Body, Hit, Job, LegacySubset, NoncePrf, Template, HIT_LEN, LAYOUT_VERSION, PUSH,
+    self, binom, Body, Hit, Job, LegacySubset, NoncePrf, Template, Window, HIT_LEN, LAYOUT_VERSION,
+    PUSH,
 };
 use crate::kind::{Family, LockKind, VaultLock};
 use crate::search::{Control, Cpu, Engine, Options, Scanned};
 use crate::sha256::{IV, K256};
 use crate::spend::{SearchSeed, SpendMode, SpendTemplate};
-use crate::u256::U256;
+use crate::u256::{N, U256};
 use crate::{Network, QsbError};
 
 /// The Metal kernel's source, for the app to compile.
@@ -45,9 +45,13 @@ pub const TABLE_MAGIC: [u8; 8] = *b"LQSBGPU1";
 
 /// Compatibility version covering both the GPU table layout and the kernel dispatch/buffer ABI (including
 /// nonces-per-thread stride and `progress(control, tries, hits)`). Version 5 added the dev spend modes' kernels
-/// (`lqsb_pins_aligned`, mode 4; `lqsb_pins_epoch`, mode 5). The kernel reports the version it implements
-/// (`lqsb_table_version`); a backend or metallib whose version differs is refused at probe and registration.
-pub const TABLE_VERSION: u32 = 5;
+/// (`lqsb_pins_aligned`, mode 4; `lqsb_pins_epoch`, mode 5); version 6 tightened mode 5's descriptors to the 4-byte
+/// `nLockTime` slot at `pre.len() - 8` with the advanced midstate stored in `ctab`; version 7 upgrades the Stage-1
+/// bitmask to 18 bits (`32 KB`), packs Stage-2 `top32[nk]` + a 512-bucket `u16` index `bkt[513]` (`table[14..=15]`),
+/// and adds star-topology (`table[13] = 1`) 4-neighbor dual-bank cold verification across all `h` gates. The kernel
+/// reports the version it implements (`lqsb_table_version`); a backend or metallib whose version differs is refused at
+/// probe and registration.
+pub const TABLE_VERSION: u32 = 7;
 
 /// Words of the fixed header and body before the template descriptors.
 const DESC_AT: usize = 48;
@@ -57,8 +61,13 @@ const DESC_LEN: usize = 16;
 pub const MAX_DIGESTS: usize = 16;
 /// Ranks one GPU thread tries in a row in a subset job (Espresso's `--run`, best on an M3 at 64).
 pub const SUBSET_RUN: u32 = 64;
-/// The filter's bitmask at the end of the table: one bit for each value of the top 16 bits of `x`.
-const NEAR_WORDS: usize = 2048;
+/// Stage-1 filter resolution in bits (`2^18 = 262,144` bits = `32 KB`).
+const NEAR_BITS: u32 = 18;
+/// Stage-1 filter bitmask length in `u32` words (`8,192` words = `32 KB`), one bit per top-18-bit value of `x`.
+const NEAR_WORDS: usize = (1usize << NEAR_BITS) / 32;
+/// Stage-2 bucket index size (`512` buckets -> `513` `u16` offsets packed into `257` `u32` words).
+const BKT_COUNT: usize = 512;
+const BKT_WORDS: usize = (BKT_COUNT + 1).div_ceil(2);
 /// The numbers of deletions the subset kernels are built for.
 pub const SUBSET_PICKS: [u32; 3] = [3, 4, 5];
 
@@ -272,6 +281,59 @@ impl Builder {
         Ok(())
     }
 
+    /// Mode 5 (`two-level` epoch) template `t` into descriptor `i`, tightened to the 4-byte `nLockTime` slot at
+    /// `pre.len() - 8`. Folds `value[0..24]` and `value[28..32]` in once, advances `mid` past any leading constant
+    /// 64-byte block, and stores the advanced `mid` in `ctab` (word offset in `d[0]`).
+    fn template_epoch(&mut self, i: usize, t: &Template, value: &[u8; 32]) -> Result<(), QsbError> {
+        let s = t.slot as usize;
+        if s >= 64 || !t.skip.is_multiple_of(64) || s.saturating_add(32) > t.tail.len() {
+            return Err(QsbError::Job(
+                "an epoch template's slot outside its first block".into(),
+            ));
+        }
+        let mut tail = Zeroizing::new(t.tail.clone());
+        tail[s..s + 24].copy_from_slice(&value[..24]);
+        tail[s + 24..s + 28].fill(0);
+        tail[s + 28..s + 32].copy_from_slice(&value[28..32]);
+        let pad = Zeroizing::new(padded(&tail, t.total as usize));
+        let lt_off = s + 24;
+        let skip_blocks = (lt_off / 64).min(pad.len() / 64);
+        let mut mid = t.mid;
+        for blk in pad.as_chunks::<64>().0.iter().take(skip_blocks) {
+            crate::sha256::compress(&mut mid, blk);
+        }
+        let words = be_words(&pad[64 * skip_blocks..]);
+        let nb = words.len() / 16;
+        let lt_slot = lt_off % 64;
+        let spill = usize::from(lt_slot + 4 > 64);
+        let (q, r) = (lt_slot / 4, lt_slot % 4);
+        let mut b0 = [0u32; 16];
+        b0.copy_from_slice(&words[..16]);
+        let pre = rounds(&mid, &b0, q);
+        let mid_at = self.push(&mid)?;
+        mid.zeroize();
+        let words_at = self.push(&words)?;
+        let mut kws = Vec::new();
+        for b in (1 + spill)..nb {
+            let mut m = [0u32; 16];
+            m.copy_from_slice(&words[16 * b..16 * b + 16]);
+            kws.extend_from_slice(&block_kw(&m));
+        }
+        let kw_at = self.push(&kws)?;
+        let d = DESC_AT + DESC_LEN * i;
+        self.set(d, mid_at);
+        self.set(d + 1, word(nb)?);
+        self.set(d + 2, word(q)?);
+        self.set(d + 3, word(r)?);
+        self.set(d + 4, word(spill)?);
+        self.set(d + 5, words_at);
+        self.set(d + 6, kw_at);
+        for (k, v) in pre.iter().enumerate() {
+            self.set(d + 8 + k, *v);
+        }
+        Ok(())
+    }
+
     /// The working variables after the 8 rounds of the nonce's block that only the seed reaches.
     fn nonce_pre(&mut self, seed: &[u8; 32]) {
         let mut m = [0u32; 16];
@@ -306,6 +368,114 @@ impl Drop for Builder {
     }
 }
 
+/// 18-bit Stage-1 filter bitmask (`8,192` little-endian `u32` words = `32 KB`): bit `v` (`0..2^18`) is set when
+/// a try whose `x = 2(z1 - z0) mod n` has estimated top 18 bits `v` may lie within the widest window of any key
+/// (with cyclic `±1` dilation covering the `[-4, +2]` estimation error on top-32 bits). Secret-derived: wiped on drop.
+fn near_top18_words(keys: &[U256], windows: &[Window]) -> Zeroizing<Vec<u32>> {
+    const U64S: usize = (1usize << NEAR_BITS) / 64;
+    const MAX_V: u64 = (1u64 << NEAR_BITS) - 1;
+    let bound = windows.iter().map(|w| w.bound).max().unwrap_or(U256::ZERO);
+    if bound.0[3] >> 62 != 0 || keys.iter().any(|k| *k >= N) {
+        return Zeroizing::new(vec![u32::MAX; NEAR_WORDS]);
+    }
+    let mut bits = Zeroizing::new(vec![0u64; U64S]);
+    let mut mark = |a: u64, b: u64| {
+        for v in a..=b {
+            bits[(v >> 6) as usize] |= 1u64 << (v & 63);
+        }
+    };
+    let shift = 64 - NEAR_BITS;
+    for k in keys {
+        let (lo, hi) = (k.sub_mod(&bound), k.add_mod(&bound));
+        let (a, b) = (lo.0[3] >> shift, hi.0[3] >> shift);
+        if lo <= hi {
+            mark(a, b);
+        } else {
+            mark(a, MAX_V);
+            mark(0, b);
+        }
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(NEAR_WORDS));
+    let idx_mask = U64S - 1;
+    for i in 0..U64S {
+        let b = bits[i];
+        let lo = bits[(i + idx_mask) & idx_mask];
+        let hi = bits[(i + 1) & idx_mask];
+        let w = b | (b << 1) | (lo >> 63) | (b >> 1) | (hi << 63);
+        let bytes = w.to_le_bytes();
+        out.push(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+        out.push(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]));
+    }
+    out
+}
+
+/// 512-bucket index `bkt[0..=512]` (`u16` offsets packed into `257` `u32` words) over sorted `keys`:
+/// `bkt[b]` is the first index `i` with `(top32(keys[i]) >> 23) >= b`, and `bkt[512] = keys.len()`.
+fn pack_bkt(keys: &[U256]) -> Zeroizing<[u32; BKT_WORDS]> {
+    let nk = keys.len();
+    let mut bkt = Zeroizing::new([0u16; BKT_COUNT + 1]);
+    let mut cur = 0usize;
+    for (b, slot) in bkt.iter_mut().enumerate().take(BKT_COUNT) {
+        while cur < nk && usize::try_from(keys[cur].0[3] >> 55).unwrap_or(BKT_COUNT) < b {
+            cur += 1;
+        }
+        *slot = u16::try_from(cur).unwrap_or(u16::MAX);
+    }
+    bkt[BKT_COUNT] = u16::try_from(nk).unwrap_or(u16::MAX);
+    let mut packed = Zeroizing::new([0u32; BKT_WORDS]);
+    for (i, dst) in packed.iter_mut().enumerate() {
+        let lo = u32::from(bkt[2 * i]);
+        let hi = if 2 * i < BKT_COUNT {
+            u32::from(bkt[2 * i + 1])
+        } else {
+            0
+        };
+        *dst = lo | (hi << 16);
+    }
+    packed
+}
+
+/// Finalize the GPU table by streaming the secret-derived lookup tail (`top32[nk]`, `bkt[513]`, 18-bit `near`)
+/// straight into one pre-sized `Zeroizing` buffer so no reallocation can leave an unwiped copy behind.
+fn finalize_table(job: &Job, b: &mut Builder) -> Result<Zeroizing<Vec<u8>>, QsbError> {
+    let nk = job.keys.len();
+    let top32_off = b.w.len();
+    let bkt_off = top32_off + nk;
+    let near_off = bkt_off + BKT_WORDS;
+    b.set(12, word(near_off)?);
+    b.set(14, word(top32_off)?);
+    b.set(15, word(bkt_off)?);
+    let order = match &job.body {
+        Body::PinsNonce(p) => Some(&p.order),
+        Body::PinsEpoch(e) => Some(&e.order),
+        _ => None,
+    };
+    let filter_windows = match order {
+        Some(order) => {
+            let o0 = order.first().copied().unwrap_or(0) as usize;
+            job.windows.get(o0..=o0).unwrap_or(&job.windows)
+        }
+        None => &job.windows,
+    };
+    let bkt = pack_bkt(&job.keys);
+    let near = near_top18_words(&job.keys, filter_windows);
+    let mut out = Zeroizing::new(Vec::with_capacity(4 * (near_off + NEAR_WORDS)));
+    let top32_iter = job
+        .keys
+        .iter()
+        .map(|k| u32::try_from(k.0[3] >> 32).unwrap_or(0));
+    for v in
+        b.w.iter()
+            .copied()
+            .chain(top32_iter)
+            .chain(bkt.iter().copied())
+            .chain(near.iter().copied())
+    {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(out)
+}
+
 /// The GPU table of a job (layout version [`TABLE_VERSION`], in docs/business-logic/quantum-vault-gpu.md), as
 /// little-endian bytes. Refused for a job the kernels are not built for (more than [`MAX_DIGESTS`] digests, a
 /// subset of a size outside [`SUBSET_PICKS`], a script code whose deletions do not end before its shared tail); the
@@ -328,8 +498,14 @@ pub fn table(job: &Job) -> Result<Zeroizing<Vec<u8>>, QsbError> {
     b.set(7, word(job.windows.len())?);
     b.set(8, word(o.win)?);
     b.set(10, 1);
+    b.set(13, job.topology().as_u32());
     if job.keys.is_empty() || job.keys.len() != job.kid.len() || job.windows.is_empty() {
         return Err(QsbError::Job("a job without keys or windows".into()));
+    }
+    if job.keys.len() > usize::from(u16::MAX) {
+        return Err(QsbError::Job(
+            "more keys than the GPU bucket index holds".into(),
+        ));
     }
     match &job.body {
         Body::PinsNonce(p) => {
@@ -353,8 +529,8 @@ pub fn table(job: &Job) -> Result<Zeroizing<Vec<u8>>, QsbError> {
             }
         }
         Body::PinsEpoch(e) => {
-            // The digests sit at descriptors 1 .. h + 1, as in mode 1, so position `i` reads `1 + i` and `2 + i`;
-            // descriptor 0 (mode 1's outputs) is a copy of the first digest's, which the kernel never reads.
+            // The digests sit at descriptors 1 .. h + 1, as in mode 1, so chain position `i` reads `1 + i` and
+            // `2 + i` and star position `i` reads `1 + i` and hub `1 + h`; descriptor 0 is an unread copy of D_0.
             let h = e.order.len();
             if e.digests.len() != h + 1 || e.digests.len() > MAX_DIGESTS {
                 return Err(QsbError::Job("more digests than the kernel holds".into()));
@@ -364,9 +540,9 @@ pub fn table(job: &Job) -> Result<Zeroizing<Vec<u8>>, QsbError> {
             b.set(17, word(h)?);
             b.set(18, word(o.order)?);
             b.w.resize(DESC_AT + DESC_LEN * (h + 2), 0);
-            b.template(0, &e.digests[0], o.templates[0])?;
+            b.template_epoch(0, &e.digests[0], &e.value)?;
             for (j, t) in e.digests.iter().enumerate() {
-                b.template(1 + j, t, o.templates[j])?;
+                b.template_epoch(1 + j, t, &e.value)?;
             }
         }
         Body::LegacyNonce(l) => {
@@ -379,30 +555,7 @@ pub fn table(job: &Job) -> Result<Zeroizing<Vec<u8>>, QsbError> {
         }
         Body::LegacySubset(s) => subset(&mut b, &o, s)?,
     }
-    // The filter in front of the lookup (fast.rs, Espresso's `wide_near`), last and straight into the sized output,
-    // so no growth leaves a copy of the words above or of the filter behind.
-    // For pins, the filter gates only the first (strictest) position `order[0]`: taking max over all windows would use
-    // d=59 (L ≈ 2^247) instead of d=56 (L ≈ 2^223), turning a 0.7% pass rate into ~46% (~100% of GPU SIMD-groups).
-    let near = b.w.len();
-    b.set(12, word(near)?);
-    let order = match &job.body {
-        Body::PinsNonce(p) => Some(&p.order),
-        Body::PinsEpoch(e) => Some(&e.order),
-        _ => None,
-    };
-    let filter_windows = match order {
-        Some(order) => {
-            let o0 = order.first().copied().unwrap_or(0) as usize;
-            job.windows.get(o0..=o0).unwrap_or(&job.windows)
-        }
-        None => &job.windows,
-    };
-    let filter = Filter::new(&job.keys, filter_windows);
-    let mut out = Zeroizing::new(Vec::with_capacity(4 * (near + NEAR_WORDS)));
-    for v in b.w.iter().copied().chain(filter.words()) {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    Ok(out)
+    finalize_table(job, &mut b)
 }
 
 /// The subset part of the table (mode 3): Espresso's `SubJob` tables (`solver/search.cu`, upstream 944bc93) for our
@@ -764,8 +917,17 @@ fn answers(backend: ffi::Backend) -> Result<bool, QsbError> {
 /// The jobs of [`answers`], under a key that is no wallet's.
 fn check_jobs() -> Result<Vec<Job>, QsbError> {
     let vault = |kind| VaultLock::derive(&[0x51; 32], Network::Regtest, kind, 0);
-    let (VaultLock::Pins(pins), VaultLock::Legacy(legacy)) =
-        (vault(LockKind::Tags80)?, vault(LockKind::Legacy124)?)
+    let (
+        VaultLock::Pins(pins),
+        VaultLock::TagsV2(tags_v2),
+        VaultLock::Tags87(plus),
+        VaultLock::Legacy(legacy),
+    ) = (
+        vault(LockKind::Tags80)?,
+        vault(LockKind::Tags80V2)?,
+        vault(LockKind::Tags87)?,
+        vault(LockKind::Legacy124)?,
+    )
     else {
         return Err(QsbError::Job("a check vault of another family".into()));
     };
@@ -783,6 +945,8 @@ fn check_jobs() -> Result<Vec<Job>, QsbError> {
     let mut jobs = vec![
         job::pins_nonce_job(&pins, &fresh, &seed)?,
         job::pins_epoch_job(&pins, &epoch, &seed, 0)?,
+        job::tags_v2_epoch_job(&tags_v2, &epoch, &seed, 0)?,
+        job::tags_87_epoch_job(&plus, &epoch, &seed, 0)?,
         job::legacy_nonce_job(&legacy, &old, &seed)?,
         job::legacy_subset_job(&legacy, &old.tx(&[0x51; 32]), 1, &[])?.0,
     ];

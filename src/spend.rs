@@ -10,9 +10,9 @@
 //!
 //! Two more ways to search a SegWit spend are for development only ([`SpendMode`],
 //! docs/business-logic/quantum-vaults.md, Experimental spend modes): `fresh-aligned` pads the `OP_RETURN` so the nonce starts
-//! a SHA-256 block and draws it from AES ([`crate::aes`]), and `two-level` fixes a salt per epoch of `2^28` tries
-//! (`2^32` for a search started before [`EpochWidth::Bits28`]) and moves the locktime instead. Production spends are
-//! `fresh`.
+//! a SHA-256 block and draws it from AES ([`crate::aes`]), and `two-level` fixes a salt per epoch (`2^24` tries for
+//! `tags-80-v2`, `2^28` for other kinds, `2^32` for searches started before narrower widths) and moves the locktime
+//! instead. Production spends are `fresh`.
 
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
@@ -20,7 +20,7 @@ use bitcoin::{Amount, OutPoint, Script, ScriptBuf, Sequence, Transaction, TxIn, 
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::kind::Family;
+use crate::kind::{Family, LockKind};
 use crate::sha256::sha256;
 use crate::QsbError;
 
@@ -157,36 +157,54 @@ pub const EPOCH_TRIES: u64 = 1 << 32;
 
 /// A `two-level` search's epoch width: how many tries share one salt and mask. Try `k` of the search is rank
 /// `k mod 2^bits` of epoch `k >> bits`, and its locktime is `rank ^ mask` with the epoch's full 32-bit mask. The width
-/// is fixed when a search starts and stored with it: every new search takes [`EpochWidth::Bits28`]; a search started
-/// at `2^32` keeps that width until it ends, and anything stored without a width reads as [`EpochWidth::Bits32`].
+/// is fixed when a search starts and stored with it: [`EpochWidth::for_kind`] picks [`EpochWidth::Bits24`] for
+/// `tags-80-v2` and [`EpochWidth::Bits28`] for other kinds; a search started at a wider width keeps that width until
+/// it ends, and anything stored without a width reads as [`EpochWidth::Bits32`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
 )]
 #[serde(try_from = "u8", into = "u8")]
 pub enum EpochWidth {
-    /// `2^32` tries an epoch: every `two-level` search started before the narrower width.
+    /// `2^32` tries an epoch: every `two-level` search started before the narrower widths.
     Bits32,
-    /// `2^28` tries an epoch: every new search. The proof's extra loss is smaller at this width
-    /// (docs/business-logic/quantum-vaults.md, Experimental spend modes).
+    /// `2^28` tries an epoch: every new `pins-80`, `tags-80`, and `tags-87` search. The proof's extra loss is smaller
+    /// at this width (docs/business-logic/quantum-vaults.md, Experimental spend modes).
     #[default]
     Bits28,
+    /// `2^24` tries an epoch: every new `tags-80-v2` search. Cuts `TwoLevel` epoch loss from `3.238` bits (`2^28`)
+    /// down to `0.405` bits proven (`79.60` b) / `0.281` bits effective (`79.72` b).
+    Bits24,
 }
 
 impl EpochWidth {
     /// The width a search stored without one ran at.
     pub const LEGACY: Self = Self::Bits32;
 
-    /// The width's bits: 32 or 28.
+    /// The epoch width a new `two-level` search for `kind` uses: [`Self::Bits24`] for `tags-80-v2` and
+    /// [`Self::Bits28`] for all other kinds.
+    pub const fn for_kind(kind: LockKind) -> Self {
+        match kind {
+            LockKind::Tags80V2 => Self::Bits24,
+            LockKind::Legacy124
+            | LockKind::Pins80
+            | LockKind::Mpins80Dev
+            | LockKind::Tags80
+            | LockKind::Tags87 => Self::Bits28,
+        }
+    }
+
+    /// The width's bits: 32, 28, or 24.
     pub fn bits(self) -> u8 {
         match self {
             Self::Bits32 => 32,
             Self::Bits28 => 28,
+            Self::Bits24 => 24,
         }
     }
 
     /// A width from its bits.
     pub fn from_bits(bits: u8) -> Option<Self> {
-        [Self::Bits32, Self::Bits28]
+        [Self::Bits32, Self::Bits28, Self::Bits24]
             .into_iter()
             .find(|w| w.bits() == bits)
     }
@@ -318,10 +336,29 @@ pub fn nonce_script(nonce: &[u8; NONCE_LEN]) -> ScriptBuf {
 
 /// The nonce of round `k` of a job with this seed: `SHA-256(seed || LE64(k))`, one SHA-256 block.
 pub fn nonce_at(seed: &[u8; 32], k: u64) -> [u8; NONCE_LEN] {
-    let mut m = [0u8; 40];
-    m[..32].copy_from_slice(seed);
-    m[32..].copy_from_slice(&k.to_le_bytes());
-    sha256(&m)
+    let mut m = zeroize::Zeroizing::new([0u8; 40]);
+    if let Some(dst) = m.get_mut(..32) {
+        dst.copy_from_slice(seed);
+    }
+    if let Some(dst) = m.get_mut(32..) {
+        dst.copy_from_slice(&k.to_le_bytes());
+    }
+    sha256(m.as_slice())
+}
+
+/// Returns `true` when `tx`'s final output is a 0-satoshi 34-byte `OP_RETURN <32 B>` salt slot.
+///
+/// Mode-5 grinders MUST verify this before mutating `tx.output.last_mut()` so a non-`OP_RETURN`
+/// payment output can never be overwritten and burned.
+#[cfg(all(feature = "search", not(target_arch = "wasm32")))]
+pub(crate) fn has_trailing_op_return_salt(tx: &Transaction) -> bool {
+    tx.output.last().is_some_and(|o| {
+        let b = o.script_pubkey.as_bytes();
+        o.value == Amount::ZERO
+            && b.len() == 34
+            && b.first() == Some(&0x6a)
+            && b.get(1) == Some(&32)
+    })
 }
 
 /// Bitcoin's money range (Core's `MAX_MONEY`), sats.
@@ -495,6 +532,9 @@ impl SpendTemplate {
         outputs: Vec<TxOut>,
         vault: Option<usize>,
     ) -> Result<Self, QsbError> {
+        if amount > MAX_MONEY {
+            return Err(QsbError::Shape("funding amount exceeds MAX_MONEY".into()));
+        }
         if outputs.is_empty() {
             return Err(QsbError::Shape("a spend pays at least one output".into()));
         }
@@ -523,6 +563,17 @@ impl SpendTemplate {
             width: EpochWidth::default(),
             vault,
         })
+    }
+
+    /// Build a template for `kind`, automatically setting its [`Family`] and recommended
+    /// [`EpochWidth::for_kind`] (`Bits24` for `tags-80-v2`, `Bits28` for other kinds).
+    pub fn for_kind(
+        kind: LockKind,
+        funding: &Funding,
+        outputs: Vec<TxOut>,
+    ) -> Result<Self, QsbError> {
+        Ok(Self::for_funding(kind.family(), funding, outputs)?
+            .with_width(EpochWidth::for_kind(kind)))
     }
 
     /// The output that pays a legacy spend's new vault, if the template names one.

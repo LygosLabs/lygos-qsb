@@ -11,8 +11,9 @@
 //!    deleted from the script code of repetition i's first digest; with the fixed second digest it must find one.
 //! 4. pins aligned (dev): mode 1 with the AES nonce of [`crate::aes`] and the nonce output padded so the nonce starts
 //!    a block of the outputs. The same body as mode 1.
-//! 5. pins epoch (dev, `two-level`): one epoch, up to `2^32` tries (a search scans its first `2^28`, or `2^32` for a
-//!    search started at that width). hashOutputs is fixed (the epoch's salt); try j puts
+//! 5. pins epoch (dev, `two-level`): one epoch, up to `2^32` tries (a search scans its first `2^24` for `tags-80-v2`,
+//!    `2^28` for other kinds, or `2^32` for a search started before narrower widths). hashOutputs is fixed (the
+//!    epoch's salt); try j puts
 //!    the locktime `j ^ mask` into the last 32 bytes of each digest's preimage (hashOutputs' last 24, the locktime,
 //!    the hash type), the digests' slot. No nonce or hashOutputs is hashed per try.
 //!
@@ -30,10 +31,12 @@ use bitcoin::Transaction;
 use crate::kind::Family;
 use crate::legacy::{LegacyChoice, LegacyLock};
 use crate::pins::PinsLock;
-use crate::predicate::{bounds, distance, lookup};
+use crate::predicate::{bounds, distance, lookup, signed_table};
 use crate::script::push;
 use crate::sha256::{self, Sha256};
 use crate::spend::{epoch_mask, epoch_salt, SearchSeed, SpendMode, SpendTemplate};
+use crate::tags_87::Tags87Lock;
+use crate::tags_v2::TagsV2Lock;
 use crate::tx::{
     bip143_preimage, legacy_digest, legacy_preimage, outputs_bytes, varint, SIGHASH_ALL,
 };
@@ -62,6 +65,48 @@ pub const MODE_LEGACY_SUBSET: u32 = 3;
 pub const MODE_PINS_ALIGNED: u32 = 4;
 /// Mode 5: pins epoch (the `two-level` spend mode).
 pub const MODE_PINS_EPOCH: u32 = 5;
+
+/// Top-2-bit bank mask in `kid` for dual-bank star jobs (`0b00` untagged -> both banks,
+/// `0b01` bank 0 private, `0b10` bank 1 private, `0b11` shared).
+pub const KID_BANK_SHIFT: u32 = 30;
+/// Low 30 bits of `kid`: `(entry << 1) | sign_bit`.
+pub const KID_ENTRY_MASK: u32 = 0x3fff_ffff;
+/// Bank-0 private tag in `kid`.
+pub const KID_BANK0: u32 = 1 << KID_BANK_SHIFT;
+/// Bank-1 private tag in `kid`.
+pub const KID_BANK1: u32 = 2 << KID_BANK_SHIFT;
+/// Shared (both banks) tag in `kid`.
+pub const KID_SHARED: u32 = 3 << KID_BANK_SHIFT;
+
+/// How a pins job pairs its `h + 1` digests `D_0 .. D_h` across its `h` checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Topology {
+    /// Chain (`0`): position `i` checks `(D_{i+1}, D_i)` (`pins-80`, `mpins-80-dev`, `tags-80`).
+    #[default]
+    Chain,
+    /// Star (`1`): position `i` checks `(D_h, D_i)` against the shared hub `D_h` (`tags-80-v2` and future star
+    /// locks), with 4-neighbor dual-bank distinct-entry tracking on bank-tagged `kid`s.
+    Star,
+}
+
+impl Topology {
+    /// Numeric value stored in job header word 7 (bytes 28..32) and GPU table word 13.
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Chain => 0,
+            Self::Star => 1,
+        }
+    }
+
+    /// Decode from job header word 7.
+    pub fn from_u32(v: u32) -> Result<Self, QsbError> {
+        match v {
+            0 => Ok(Self::Chain),
+            1 => Ok(Self::Star),
+            _ => Err(QsbError::Job(format!("unknown job topology {v}"))),
+        }
+    }
+}
 
 /// A dummy signature's push length (`0x09` and nine bytes).
 pub const PUSH: usize = 10;
@@ -174,6 +219,9 @@ pub struct PinsNonce {
     /// The nonce: mode 1's SHA-256, mode 4's AES. Not in the bytes; the mode number says it.
     #[zeroize(skip)]
     pub prf: NoncePrf,
+    /// Digest pairing topology: chain (`D_i` vs `D_{i+1}`) or star (`D_i` vs hub `D_h`).
+    #[zeroize(skip)]
+    pub topology: Topology,
     /// The job seed (secret).
     pub seed: [u8; 32],
     /// `outputs` with the nonce in its slot; `SHA-256d` of it is hashOutputs.
@@ -187,6 +235,9 @@ pub struct PinsNonce {
 /// Mode 5's body: one `two-level` epoch.
 #[derive(Clone, PartialEq, Eq, Zeroize)]
 pub struct PinsEpoch {
+    /// Digest pairing topology: chain (`D_i` vs `D_{i+1}`) or star (`D_i` vs hub `D_h`).
+    #[zeroize(skip)]
+    pub topology: Topology,
     /// What every digest's slot holds with the locktime's four bytes (24 .. 28) zero: hashOutputs' last 24 bytes, the
     /// locktime, the hash type.
     pub value: [u8; 32],
@@ -426,6 +477,15 @@ impl Job {
         }
     }
 
+    /// Digest pairing topology (`Chain` for pins/mpins/tags/legacy, `Star` for `tags-80-v2` and star locks).
+    pub fn topology(&self) -> Topology {
+        match &self.body {
+            Body::PinsNonce(p) => p.topology,
+            Body::PinsEpoch(e) => e.topology,
+            Body::LegacyNonce(_) | Body::LegacySubset(_) => Topology::Chain,
+        }
+    }
+
     /// The number of tries the job has: nonce modes `2^64` (capped at `u64::MAX`), an epoch job `2^32` (a search
     /// uses the first `2^bits` of it, [`crate::spend::EpochWidth`]), subset mode
     /// `C(n_ent, picks)`.
@@ -468,12 +528,12 @@ impl Job {
             Body::PinsNonce(b) => {
                 let nonce = b.prf.nonce(&b.seed, index);
                 let outs = b.outputs.digest(&nonce);
-                let kid = self.positions(&b.digests, &b.order, &outs)?;
+                let kid = self.positions(&b.digests, &b.order, b.topology, &outs)?;
                 Some(Hit { index, kid })
             }
             Body::PinsEpoch(b) => {
                 let value = b.value_at(u32::try_from(index).ok()?);
-                let kid = self.positions(&b.digests, &b.order, &value)?;
+                let kid = self.positions(&b.digests, &b.order, b.topology, &value)?;
                 Some(Hit { index, kid })
             }
             Body::LegacyNonce(b) => {
@@ -493,25 +553,48 @@ impl Job {
 
     /// Every position, strictest first, with `value` in each digest's slot: the last position's kid, or `None` at the
     /// first that fails.
-    fn positions(&self, digests: &[Template], order: &[u32], value: &[u8; 32]) -> Option<u32> {
-        let mut dig: Vec<Option<[u8; 32]>> = vec![None; digests.len()];
-        let mut get = |j: usize| -> Option<[u8; 32]> {
-            if let Some(Some(d)) = dig.get(j) {
-                return Some(*d);
+    fn positions(
+        &self,
+        digests: &[Template],
+        order: &[u32],
+        topology: Topology,
+        value: &[u8; 32],
+    ) -> Option<u32> {
+        match topology {
+            Topology::Chain => {
+                let mut dig: Vec<Option<[u8; 32]>> = vec![None; digests.len()];
+                let mut get = |j: usize| -> Option<[u8; 32]> {
+                    if let Some(Some(d)) = dig.get(j) {
+                        return Some(*d);
+                    }
+                    let d = digests.get(j)?.digest(value);
+                    if let Some(slot) = dig.get_mut(j) {
+                        *slot = Some(d);
+                    }
+                    Some(d)
+                };
+                let mut kid = 0;
+                for &i in order {
+                    let i = i as usize;
+                    let (z1, z0) = (get(i)?, get(i + 1)?);
+                    kid = self.check(self.windows.get(i)?, &z0, &z1)?;
+                }
+                Some(kid)
             }
-            let d = digests.get(j)?.digest(value);
-            if let Some(slot) = dig.get_mut(j) {
-                *slot = Some(d);
+            Topology::Star => {
+                let h = order.len();
+                let z_hub = digests.get(h)?.digest(value);
+                let mut st = StarState::new();
+                for &i in order {
+                    let i = i as usize;
+                    let z_gate = digests.get(i)?.digest(value);
+                    if !st.step(self, self.windows.get(i)?, &z_hub, &z_gate) {
+                        return None;
+                    }
+                }
+                st.finish()
             }
-            Some(d)
-        };
-        let mut kid = 0;
-        for &i in order {
-            let i = i as usize;
-            let (z1, z0) = (get(i)?, get(i + 1)?);
-            kid = self.check(self.windows.get(i)?, &z0, &z1)?;
         }
-        Some(kid)
     }
 
     /// The job as bytes (the layout of docs/business-logic/quantum-vault-search.md). They hold the job's secrets (the
@@ -554,9 +637,10 @@ impl Job {
         w.u32(self.mode());
         w.u32(LAYOUT_VERSION);
         w.raw(&[0; 8]);
-        // Counts are followed by a zero u32 so the scalars after them start on an 8-byte boundary (Metal's u64).
+        // Counts are followed by a u32 so the scalars after them start on an 8-byte boundary (Metal's u64):
+        // after `n_win` sits `topology` (0 = chain, 1 = star); after `n_keys` sits 0.
         w.len(self.windows.len());
-        w.u32(0);
+        w.u32(self.topology().as_u32());
         for win in &self.windows {
             w.scalar(&win.bound);
             w.scalar(&win.floor);
@@ -632,7 +716,7 @@ impl Job {
         }
         let tag = r.u64()?;
         let n_win = r.count(1 << 10)?;
-        r.pad()?;
+        let topology = Topology::from_u32(r.u32()?)?;
         let mut windows = Vec::with_capacity(n_win);
         for _ in 0..n_win {
             windows.push(Window {
@@ -642,18 +726,19 @@ impl Job {
         }
         let n_keys = r.count(1 << 12)?;
         r.pad()?;
-        let keys = (0..n_keys)
-            .map(|_| r.scalar())
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut keys = Zeroizing::new(Vec::with_capacity(n_keys));
+        for _ in 0..n_keys {
+            keys.push(r.scalar()?);
+        }
         let kid = (0..n_keys)
             .map(|_| r.u32())
             .collect::<Result<Vec<_>, _>>()?;
-        let body = match mode {
-            MODE_PINS_NONCE => r.pins_nonce(windows.len(), NoncePrf::Sha256)?,
-            MODE_PINS_ALIGNED => r.pins_nonce(windows.len(), NoncePrf::AesXor)?,
-            MODE_PINS_EPOCH => r.pins_epoch(windows.len())?,
+        let mut body = Zeroizing::new(Some(match mode {
+            MODE_PINS_NONCE => r.pins_nonce(windows.len(), NoncePrf::Sha256, topology)?,
+            MODE_PINS_ALIGNED => r.pins_nonce(windows.len(), NoncePrf::AesXor, topology)?,
+            MODE_PINS_EPOCH => r.pins_epoch(windows.len(), topology)?,
             MODE_LEGACY_NONCE => {
-                if windows.len() != 1 {
+                if windows.len() != 1 || topology != Topology::Chain {
                     return Err(QsbError::Job("a legacy job has one window".into()));
                 }
                 Body::LegacyNonce(LegacyNonce {
@@ -663,13 +748,13 @@ impl Job {
                 })
             }
             MODE_LEGACY_SUBSET => {
-                if windows.len() != 1 {
+                if windows.len() != 1 || topology != Topology::Chain {
                     return Err(QsbError::Job("a legacy job has one window".into()));
                 }
                 r.legacy_subset()?
             }
             _ => return Err(QsbError::Job(format!("mode {mode}"))),
-        };
+        }));
         if r.at != b.len() {
             return Err(QsbError::Job("bytes after the job".into()));
         }
@@ -683,9 +768,12 @@ impl Job {
         if tag_of(&sha256::sha256(&zeroed)) != tag {
             return Err(QsbError::Job("the tag is not the job's".into()));
         }
+        let body = body
+            .take()
+            .ok_or_else(|| QsbError::Job("missing job body".into()))?;
         Ok(Self {
             windows,
-            keys,
+            keys: std::mem::take(&mut *keys),
             kid,
             body,
         })
@@ -839,12 +927,18 @@ impl Reader<'_> {
         Ok(out)
     }
     /// Mode 1's or mode 4's body, for a job with `n_win` windows.
-    fn pins_nonce(&mut self, n_win: usize, prf: NoncePrf) -> Result<Body, QsbError> {
+    fn pins_nonce(
+        &mut self,
+        n_win: usize,
+        prf: NoncePrf,
+        topology: Topology,
+    ) -> Result<Body, QsbError> {
         let seed = self.arr32()?;
         let outputs = self.template()?;
         let (digests, order) = self.positions(n_win)?;
         Ok(Body::PinsNonce(PinsNonce {
             prf,
+            topology,
             seed,
             outputs,
             digests,
@@ -853,7 +947,7 @@ impl Reader<'_> {
     }
 
     /// Mode 5's body, for a job with `n_win` windows.
-    fn pins_epoch(&mut self, n_win: usize) -> Result<Body, QsbError> {
+    fn pins_epoch(&mut self, n_win: usize, topology: Topology) -> Result<Body, QsbError> {
         let value = self.arr32()?;
         let mask = self.u32()?;
         let (digests, order) = self.positions(n_win)?;
@@ -863,6 +957,7 @@ impl Reader<'_> {
             ));
         }
         Ok(Body::PinsEpoch(PinsEpoch {
+            topology,
             value,
             mask,
             digests,
@@ -1053,6 +1148,7 @@ pub fn pins_nonce_job(
         kid,
         body: Body::PinsNonce(PinsNonce {
             prf,
+            topology: Topology::Chain,
             seed: *seed.expose(),
             outputs,
             digests,
@@ -1063,7 +1159,7 @@ pub fn pins_nonce_job(
 
 /// Mode 5 for a pins lock and a `two-level` spend template: epoch `epoch` of the search with this seed. Try j of it is
 /// the search's try `epoch * 2^bits + j` for the template's [`crate::spend::EpochWidth`] ([`SpendTemplate::tx_at`]).
-/// The job itself holds every 32-bit j and is the same at either width; the search scans only its first `2^bits`.
+/// The job itself holds every 32-bit j and is the same at every width; the search scans only its first `2^bits`.
 pub fn pins_epoch_job(
     lock: &PinsLock,
     tpl: &SpendTemplate,
@@ -1093,10 +1189,431 @@ pub fn pins_epoch_job(
         keys,
         kid,
         body: Body::PinsEpoch(PinsEpoch {
+            topology: Topology::Chain,
             value,
             mask: epoch_mask(seed.expose(), epoch),
             digests,
             order,
+        }),
+    })
+}
+
+/// Per-candidate dual-bank state for star-topology cold verification across all `h` gates.
+/// Mirrors `search.metal` and `search.comp` bit-for-bit so CPU, GPU, and `Job::try_index` agree on every hit.
+#[derive(Clone, Debug)]
+pub(crate) struct StarState {
+    b0_ok: bool,
+    b1_ok: bool,
+    seen_b0: [u32; 8],
+    seen_b1: [u32; 8],
+    last_b0: u32,
+    last_b1: u32,
+}
+
+impl StarState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            b0_ok: true,
+            b1_ok: true,
+            seen_b0: [0; 8],
+            seen_b1: [0; 8],
+            last_b0: 0,
+            last_b1: 0,
+        }
+    }
+
+    /// Check one star gate `(z_hub, z_gate)` against `window` using 4-neighbor circular search on `job.keys`,
+    /// updating per-bank survival and distinct-entry bitmasks. Returns `false` once neither bank can survive.
+    pub(crate) fn step(
+        &mut self,
+        job: &Job,
+        window: &Window,
+        z_hub: &[u8; 32],
+        z_gate: &[u8; 32],
+    ) -> bool {
+        let d = distance(z_hub, z_gate);
+        let x = d.neg_mod();
+        let nk = job.keys.len();
+        if nk == 0 {
+            self.b0_ok = false;
+            self.b1_ok = false;
+            return false;
+        }
+        let lo = job.keys.partition_point(|k| *k < x);
+        let n1 = if lo == 0 { nk - 1 } else { lo - 1 };
+        let n0 = if n1 == 0 { nk - 1 } else { n1 - 1 };
+        let n2 = if lo == nk { 0 } else { lo };
+        let n3 = if n2 + 1 == nk { 0 } else { n2 + 1 };
+        let a = window.a();
+
+        let mut hit_b0 = false;
+        let mut hit_b1 = false;
+        let mut kid_b0 = 0u32;
+        let mut kid_b1 = 0u32;
+
+        for idx in [n1, n2, n0, n3] {
+            if (!self.b0_ok || hit_b0) && (!self.b1_ok || hit_b1) {
+                break;
+            }
+            let Some(k) = job.keys.get(idx) else {
+                continue;
+            };
+            let u = crate::predicate::fold(&k.sub_mod(&x));
+            if a <= u && u <= window.bound {
+                let Some(&kid) = job.kid.get(idx) else {
+                    continue;
+                };
+                let tag = kid >> KID_BANK_SHIFT;
+                let mask = if tag == 0 { 3 } else { tag };
+                let entry = (kid & KID_ENTRY_MASK) >> 1;
+                if self.b0_ok && !hit_b0 && (mask & 1) != 0 {
+                    let unseen = self
+                        .seen_b0
+                        .get((entry >> 5) as usize)
+                        .is_none_or(|w| ((w >> (entry & 31)) & 1) == 0);
+                    if unseen {
+                        hit_b0 = true;
+                        kid_b0 = kid;
+                    }
+                }
+                if self.b1_ok && !hit_b1 && (mask & 2) != 0 {
+                    let unseen = self
+                        .seen_b1
+                        .get((entry >> 5) as usize)
+                        .is_none_or(|w| ((w >> (entry & 31)) & 1) == 0);
+                    if unseen {
+                        hit_b1 = true;
+                        kid_b1 = kid;
+                    }
+                }
+            }
+        }
+
+        if self.b0_ok {
+            if hit_b0 {
+                let e0 = (kid_b0 & KID_ENTRY_MASK) >> 1;
+                if let Some(w) = self.seen_b0.get_mut((e0 >> 5) as usize) {
+                    *w |= 1u32 << (e0 & 31);
+                }
+                self.last_b0 = kid_b0;
+            } else {
+                self.b0_ok = false;
+            }
+        }
+        if self.b1_ok {
+            if hit_b1 {
+                let e1 = (kid_b1 & KID_ENTRY_MASK) >> 1;
+                if let Some(w) = self.seen_b1.get_mut((e1 >> 5) as usize) {
+                    *w |= 1u32 << (e1 & 31);
+                }
+                self.last_b1 = kid_b1;
+            } else {
+                self.b1_ok = false;
+            }
+        }
+        self.b0_ok || self.b1_ok
+    }
+
+    pub(crate) const fn finish(&self) -> Option<u32> {
+        if self.b0_ok {
+            Some(self.last_b0)
+        } else if self.b1_ok {
+            Some(self.last_b1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Build the sorted bank-tagged `(keys, kid)` union for a `TagsV2Lock`:
+/// `shared` entries (`0..n_shared`) carry [`KID_SHARED`], `bank0_priv` (`n_shared..N_POOL`) carry [`KID_BANK0`],
+/// and `bank1_priv` (`n_shared..N_POOL`) carry [`KID_BANK1`]. Sorted in place in a wiping buffer.
+fn tags_v2_parts(lock: &TagsV2Lock) -> Result<PinsParts, QsbError> {
+    let p = lock.public();
+    let n_shared = p.layout.shared_count();
+    let k_priv = p.layout.k_private;
+    let windows = p
+        .layout
+        .d
+        .iter()
+        .map(|d| Window::of(*d))
+        .collect::<Result<Vec<_>, _>>()?;
+    let b0 = lock.bank_scalars(true);
+    let b1 = lock.bank_scalars(false);
+    let mut rows: Zeroizing<Vec<(U256, u32)>> =
+        Zeroizing::new(Vec::with_capacity(2 * (n_shared + 2 * k_priv)));
+    for (j, s) in b0.iter().enumerate() {
+        let j_u32 = u32::try_from(j).unwrap_or(u32::MAX);
+        let tag = if j < n_shared { KID_SHARED } else { KID_BANK0 };
+        rows.push((*s, tag | (2 * j_u32)));
+        rows.push((s.neg_mod(), tag | (2 * j_u32 + 1)));
+    }
+    for (j, s) in b1.iter().enumerate().skip(n_shared) {
+        let j_u32 = u32::try_from(j).unwrap_or(u32::MAX);
+        rows.push((*s, KID_BANK1 | (2 * j_u32)));
+        rows.push((s.neg_mod(), KID_BANK1 | (2 * j_u32 + 1)));
+    }
+    rows.sort_unstable();
+    let (keys, kid) = split_table(&rows);
+    let mut order: Vec<u32> = (0..crate::tags_v2::H_GATES)
+        .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+        .collect();
+    order.sort_by_key(|&i| p.layout.d.get(i as usize).copied().unwrap_or(u8::MAX));
+    Ok((windows, keys, kid, order))
+}
+
+fn tags_v2_digest_templates(
+    lock: &TagsV2Lock,
+    tx: &Transaction,
+    amount: u64,
+    back: usize,
+) -> Result<Vec<Template>, QsbError> {
+    let p = lock.public();
+    let sh = u32::from(p.layout.sighash_type);
+    let mut digests = Vec::with_capacity(p.code_offsets.len());
+    for &off in &p.code_offsets {
+        let code = p.script.get(off..).unwrap_or_default();
+        let pre = bip143_preimage(tx, 0, code, amount, sh)?;
+        digests.push(Template::new(&pre, pre.len() - back)?);
+    }
+    Ok(digests)
+}
+
+/// Mode 5 for a `TagsV2Lock` and a `two-level` spend template: full 8-gate star-topology job
+/// (`D_0..D_8`, 8 windows, `order` tightest-first, bank-tagged `kid`s, `topology = Star`).
+pub fn tags_v2_epoch_job(
+    lock: &TagsV2Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    epoch: u64,
+) -> Result<Job, QsbError> {
+    tpl.expect_family(Family::Pins)?;
+    if tpl.mode() != SpendMode::TwoLevel {
+        return Err(QsbError::Job(
+            "an epoch job is for a two-level spend".into(),
+        ));
+    }
+    let tx = tpl.tx_with(&epoch_salt(seed.expose(), epoch), 0);
+    let p = lock.public();
+    let sh = u32::from(p.layout.sighash_type);
+    let first_off = p.code_offsets.first().copied().unwrap_or(0);
+    let pre = bip143_preimage(
+        &tx,
+        0,
+        p.script.get(first_off..).unwrap_or_default(),
+        tpl.amount,
+        sh,
+    )?;
+    let mut value = [0u8; 32];
+    value.copy_from_slice(pre.get(pre.len() - 32..).unwrap_or(&[0; 32]));
+    let digests = tags_v2_digest_templates(lock, &tx, tpl.amount, 32)?;
+    let (windows, keys, kid, order) = tags_v2_parts(lock)?;
+    Ok(Job {
+        windows,
+        keys,
+        kid,
+        body: Body::PinsEpoch(PinsEpoch {
+            topology: Topology::Star,
+            value,
+            mask: epoch_mask(seed.expose(), epoch),
+            digests,
+            order,
+        }),
+    })
+}
+
+/// Mode 1 (or Mode 4) for a `TagsV2Lock` and a `fresh` / `fresh-aligned` spend template: full 8-gate
+/// star-topology job (`D_0..D_8`, 8 windows, `order` tightest-first, bank-tagged `kid`s, `topology = Star`).
+pub fn tags_v2_nonce_job(
+    lock: &TagsV2Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+) -> Result<Job, QsbError> {
+    tpl.expect_family(Family::Pins)?;
+    let prf = match tpl.mode() {
+        SpendMode::Fresh => NoncePrf::Sha256,
+        SpendMode::FreshAligned => NoncePrf::AesXor,
+        SpendMode::TwoLevel => {
+            return Err(QsbError::Job("a two-level spend runs epoch jobs".into()))
+        }
+    };
+    let tx = tpl.tx(&[0u8; 32]);
+    let outs = outputs_bytes(&tx.output);
+    let outputs = Template::new(&outs, outs.len() - 32)?;
+    let digests = tags_v2_digest_templates(lock, &tx, tpl.amount, 40)?;
+    let (windows, keys, kid, order) = tags_v2_parts(lock)?;
+    Ok(Job {
+        windows,
+        keys,
+        kid,
+        body: Body::PinsNonce(PinsNonce {
+            prf,
+            topology: Topology::Star,
+            seed: *seed.expose(),
+            outputs,
+            digests,
+            order,
+        }),
+    })
+}
+
+/// Build the sorted signed `(keys, kid)` table for a single-bank `Tags87Lock` (`168` signed keys,
+/// untagged `kid` so TV7 star-topology treats all entries as belonging to the single bank).
+/// Sorted in place in a wiping buffer.
+fn tags_87_parts(lock: &Tags87Lock) -> Result<PinsParts, QsbError> {
+    let p = lock.public();
+    let windows = p
+        .layout
+        .d
+        .iter()
+        .map(|d| Window::of(*d))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = Zeroizing::new(signed_table(lock.scalars()));
+    let (keys, kid) = split_table(&rows);
+    let mut order: Vec<u32> = (0..crate::tags_87::H_GATES)
+        .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+        .collect();
+    order.sort_by_key(|&i| p.layout.d.get(i as usize).copied().unwrap_or(u8::MAX));
+    Ok((windows, keys, kid, order))
+}
+
+fn tags_87_digest_templates(
+    lock: &Tags87Lock,
+    tx: &Transaction,
+    amount: u64,
+    back: usize,
+) -> Result<Vec<Template>, QsbError> {
+    let p = lock.public();
+    let sh = u32::from(p.layout.sighash_type);
+    let mut digests = Vec::with_capacity(p.code_offsets.len());
+    for &off in &p.code_offsets {
+        let code = p.script.get(off..).unwrap_or_default();
+        let pre = bip143_preimage(tx, 0, code, amount, sh)?;
+        digests.push(Template::new(&pre, pre.len() - back)?);
+    }
+    Ok(digests)
+}
+
+/// Mode 5 for a `Tags87Lock` and a `two-level` spend template: full 9-gate star-topology job
+/// (`D_0..D_9`, 9 windows, `order` tightest-first `[6, 0, 1, 2, 3, 4, 5, 7, 8]`, `168` signed keys, `topology = Star`).
+pub fn tags_87_epoch_job(
+    lock: &Tags87Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    epoch: u64,
+) -> Result<Job, QsbError> {
+    tpl.expect_family(Family::Pins)?;
+    if tpl.mode() != SpendMode::TwoLevel {
+        return Err(QsbError::Job(
+            "an epoch job is for a two-level spend".into(),
+        ));
+    }
+    let tx = tpl.tx_with(&epoch_salt(seed.expose(), epoch), 0);
+    let p = lock.public();
+    let sh = u32::from(p.layout.sighash_type);
+    let first_off = p.code_offsets.first().copied().unwrap_or(0);
+    let pre = bip143_preimage(
+        &tx,
+        0,
+        p.script.get(first_off..).unwrap_or_default(),
+        tpl.amount,
+        sh,
+    )?;
+    let mut value = [0u8; 32];
+    value.copy_from_slice(pre.get(pre.len() - 32..).unwrap_or(&[0; 32]));
+    let digests = tags_87_digest_templates(lock, &tx, tpl.amount, 32)?;
+    let (windows, keys, kid, order) = tags_87_parts(lock)?;
+    Ok(Job {
+        windows,
+        keys,
+        kid,
+        body: Body::PinsEpoch(PinsEpoch {
+            topology: Topology::Star,
+            value,
+            mask: epoch_mask(seed.expose(), epoch),
+            digests,
+            order,
+        }),
+    })
+}
+
+/// Mode 1 (or Mode 4) for a `Tags87Lock` and a `fresh` / `fresh-aligned` spend template: full 9-gate
+/// star-topology job (`D_0..D_9`, 9 windows, `order` tightest-first, `168` signed keys, `topology = Star`).
+pub fn tags_87_nonce_job(
+    lock: &Tags87Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+) -> Result<Job, QsbError> {
+    tpl.expect_family(Family::Pins)?;
+    let prf = match tpl.mode() {
+        SpendMode::Fresh => NoncePrf::Sha256,
+        SpendMode::FreshAligned => NoncePrf::AesXor,
+        SpendMode::TwoLevel => {
+            return Err(QsbError::Job("a two-level spend runs epoch jobs".into()))
+        }
+    };
+    let tx = tpl.tx(&[0u8; 32]);
+    let outs = outputs_bytes(&tx.output);
+    let outputs = Template::new(&outs, outs.len() - 32)?;
+    let digests = tags_87_digest_templates(lock, &tx, tpl.amount, 40)?;
+    let (windows, keys, kid, order) = tags_87_parts(lock)?;
+    Ok(Job {
+        windows,
+        keys,
+        kid,
+        body: Body::PinsNonce(PinsNonce {
+            prf,
+            topology: Topology::Star,
+            seed: *seed.expose(),
+            outputs,
+            digests,
+            order,
+        }),
+    })
+}
+
+/// Build a Mode-5 (`PinsEpoch`, `h = 1`) hot-pair job for a star-topology construction (`tags-80-v2`)
+/// comparing `distance(D_hub, D_tight)` against `scalars` within window `d_tight`.
+/// Runs natively across all 4 backends (CPU x86 SHA-NI, ARM64 SHA-2, iOS Metal GPU, Android Vulkan GPU).
+pub fn star_pair_epoch_job(
+    pre_tight: &[u8],
+    pre_hub: &[u8],
+    d_tight: u8,
+    scalars: &[U256],
+    mask: u32,
+) -> Result<Job, QsbError> {
+    let Some(tail32) = pre_tight
+        .len()
+        .checked_sub(32)
+        .and_then(|s| pre_tight.get(s..))
+    else {
+        return Err(QsbError::Job(
+            "star pair preimage shorter than 32 bytes".into(),
+        ));
+    };
+    if pre_hub.len() < 32 {
+        return Err(QsbError::Job(
+            "star pair preimage shorter than 32 bytes".into(),
+        ));
+    }
+    let mut value = [0u8; 32];
+    value.copy_from_slice(tail32);
+    let digests = vec![
+        Template::new(pre_tight, pre_tight.len() - 32)?,
+        Template::new(pre_hub, pre_hub.len() - 32)?,
+    ];
+    let tbl = Zeroizing::new(signed_table(scalars));
+    let (keys, kid) = split_table(&tbl);
+    Ok(Job {
+        windows: vec![Window::of(d_tight)?],
+        keys,
+        kid,
+        body: Body::PinsEpoch(PinsEpoch {
+            topology: Topology::Star,
+            value,
+            mask,
+            digests,
+            order: vec![0],
         }),
     })
 }

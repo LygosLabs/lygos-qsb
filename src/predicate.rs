@@ -85,16 +85,16 @@ pub fn items(z0: &[u8; 32], z1: &[u8; 32], s: &U256, e: i8) -> Result<Option<Ite
     if !is_sign(e) {
         return Err(QsbError::Solution(format!("{e} is not a sign")));
     }
-    let es = if e == 1 { *s } else { s.neg_mod() };
-    let t = distance(z0, z1).add_mod(&es);
-    let c = es.mul_mod(&k_half());
+    let es = Zeroizing::new(if e == 1 { *s } else { s.neg_mod() });
+    let t = Zeroizing::new(distance(z0, z1).add_mod(&es));
+    let c = Zeroizing::new(es.mul_mod(&k_half()));
     let rinv = r_inv();
     let (z0n, z1n) = (
         U256::from_be_bytes(z0).reduce(),
         U256::from_be_bytes(z1).reduce(),
     );
-    let a = c.sub_mod(&z1n).mul_mod(&rinv);
-    let b = c.neg_mod().sub_mod(&z0n).mul_mod(&rinv);
+    let a = Zeroizing::new(c.sub_mod(&z1n).mul_mod(&rinv));
+    let b = Zeroizing::new(c.neg_mod().sub_mod(&z0n).mul_mod(&rinv));
     if a.is_zero() || b.is_zero() {
         return Ok(None);
     }

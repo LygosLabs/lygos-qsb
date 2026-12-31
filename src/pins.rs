@@ -458,14 +458,17 @@ impl PinsPublic {
         }
         items.push(self.script.len());
         let witness = 2 + size(items.len()) + items.iter().map(|n| size(*n) + n).sum::<usize>();
+        let extra_out = usize::from(nonce_script_len > 0);
         let outs: usize = output_scripts
             .iter()
             .map(|s| 8 + size(s.len()) + s.len())
             .sum::<usize>()
-            + 8
-            + size(nonce_script_len)
-            + nonce_script_len;
-        let base = 4 + 1 + 41 + size(output_scripts.len() + 1) + outs + 4;
+            + if nonce_script_len > 0 {
+                8 + size(nonce_script_len) + nonce_script_len
+            } else {
+                0
+            };
+        let base = 4 + 1 + 41 + size(output_scripts.len() + extra_out) + outs + 4;
         ((4 * base + witness) as u64).div_ceil(4)
     }
 }

@@ -223,7 +223,7 @@ pub fn aligned_nonce(seed: &[u8; 32], k: u64) -> [u8; NONCE_LEN] {
 }
 
 /// Four nonces at once on x86-64 AES-NI (`aes`, `sse2`), the same bytes as [`NonceKeys::nonce`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "search", test)))]
 #[allow(
     unsafe_code,
     reason = "x86-64 AES-NI intrinsics, called only after `aes` was detected"
@@ -306,7 +306,11 @@ pub(crate) mod ni {
 }
 
 /// Two nonces at once on ARMv8's AES instructions (`aes`), the same bytes as [`NonceKeys::nonce`].
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    any(feature = "search", test)
+))]
 #[allow(
     unsafe_code,
     reason = "ARMv8 AES intrinsics, called only after `aes` was detected"

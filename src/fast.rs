@@ -12,15 +12,15 @@
 )]
 
 use crate::job::{
-    unrank, Body, Hit, Job, LegacyNonce, LegacySubset, NoncePrf, PinsEpoch, PinsNonce, Template,
-    Window, PUSH,
+    unrank, Body, Hit, Job, LegacyNonce, LegacySubset, NoncePrf, PinsEpoch, PinsNonce, StarState,
+    Template, Topology, Window, PUSH,
 };
 use crate::sha256::{
     self, compress, compress_kw, compress_kw_x4, compress_x4, kw_of, sha256_of_32, sha256_of_32_x4,
     state_bytes, Kw, Sha256, IV,
 };
 use crate::u256::{N, U256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Lanes hashed together.
 const LANES: usize = 4;
@@ -86,17 +86,6 @@ impl Filter {
         (self.near[(top >> 6) as usize] >> (top & 63)) & 1 == 1
             || z1_top == u32::MAX
             || z0_top == u32::MAX
-    }
-
-    /// The table as the GPU reads it: 2048 little-endian u32 words, bit `v` of the set at word `v / 32`, bit `v % 32`.
-    pub(crate) fn words(&self) -> impl Iterator<Item = u32> + '_ {
-        self.near.iter().flat_map(|w| {
-            let b = w.to_le_bytes();
-            [
-                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-            ]
-        })
     }
 }
 
@@ -174,6 +163,181 @@ impl Fast {
 }
 
 impl Drop for Fast {
+    fn drop(&mut self) {
+        self.mid.zeroize();
+        self.head.zeroize();
+        self.kw.zeroize();
+    }
+}
+
+/// Mode 5 (`two-level` epoch) template with its 4-byte `nLockTime` slot at `pre.len() - 8` (or any 4-byte slot
+/// such as `nSequence` at `pre.len() - 44`): the constant bytes before and after the 4-byte slot are folded in once
+/// per epoch, and `mid` is advanced across any full 64-byte block before the slot.
+pub(crate) struct EpochFast {
+    mid: [u32; 8],
+    slot: usize,
+    head: Vec<[u8; 64]>,
+    kw: Vec<Kw>,
+}
+
+impl EpochFast {
+    pub(crate) fn new(t: &Template, value: &[u8; 32]) -> Self {
+        let mut tail = Zeroizing::new(t.tail.clone());
+        let s = t.slot as usize;
+        if let Some(dst) = tail.get_mut(s..s + 32) {
+            dst[..24].copy_from_slice(&value[..24]);
+            dst[24..28].fill(0);
+            dst[28..32].copy_from_slice(&value[28..32]);
+        }
+        tail.push(0x80);
+        while tail.len() % 64 != 56 {
+            tail.push(0);
+        }
+        tail.extend_from_slice(&(u64::from(t.total) * 8).to_be_bytes());
+        let blocks: Vec<[u8; 64]> = tail.as_chunks::<64>().0.to_vec();
+        let lt_off = s + 24;
+        let skip_blocks = (lt_off / 64).min(blocks.len());
+        let mut mid = t.mid;
+        for blk in &blocks[..skip_blocks] {
+            compress(&mut mid, blk);
+        }
+        let rem = &blocks[skip_blocks..];
+        let slot = lt_off % 64;
+        let var = (slot + 4).div_ceil(64).min(rem.len());
+        let (head, rest) = rem.split_at(var);
+        Self {
+            mid,
+            slot,
+            head: head.to_vec(),
+            kw: rest.iter().map(kw_of).collect(),
+        }
+    }
+
+    /// Build directly from a full BIP-143 preimage and a 4-byte mutable slot offset
+    /// (e.g., `pre.len() - 8` for Mode-5 `nLockTime`, or `pre.len() - 44` for `0x81` `nSequence`).
+    pub(crate) fn from_preimage_4byte(pre: &[u8], slot_off: usize) -> Option<Self> {
+        if slot_off.saturating_add(4) > pre.len() {
+            return None;
+        }
+        let mut buf = Zeroizing::new(pre.to_vec());
+        buf[slot_off..slot_off + 4].fill(0);
+        let total_bits = (pre.len() as u64).checked_mul(8)?;
+        buf.push(0x80);
+        while buf.len() % 64 != 56 {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&total_bits.to_be_bytes());
+        let blocks: Vec<[u8; 64]> = buf.as_chunks::<64>().0.to_vec();
+        let skip_blocks = (slot_off / 64).min(blocks.len());
+        let mut mid = IV;
+        for blk in &blocks[..skip_blocks] {
+            compress(&mut mid, blk);
+        }
+        let rem = &blocks[skip_blocks..];
+        let slot = slot_off % 64;
+        let var = (slot + 4).div_ceil(64).min(rem.len());
+        let (head, rest) = rem.split_at(var);
+        Some(Self {
+            mid,
+            slot,
+            head: head.to_vec(),
+            kw: rest.iter().map(kw_of).collect(),
+        })
+    }
+
+    #[inline]
+    fn block(&self, bi: usize, lt: [u8; 4]) -> [u8; 64] {
+        let mut b = self.head[bi];
+        if bi == 0 && self.slot <= 60 {
+            b[self.slot..self.slot + 4].copy_from_slice(&lt);
+            return b;
+        }
+        let (lo, hi) = (bi * 64, bi * 64 + 64);
+        for (j, v) in lt.iter().enumerate() {
+            let at = self.slot + j;
+            if (lo..hi).contains(&at) {
+                b[at - lo] = *v;
+            }
+        }
+        b
+    }
+
+    pub(crate) fn digest(&self, lt: [u8; 4]) -> [u8; 32] {
+        let mut st = self.mid;
+        for bi in 0..self.head.len() {
+            compress(&mut st, &self.block(bi, lt));
+        }
+        for kw in &self.kw {
+            compress_kw(&mut st, kw);
+        }
+        sha256_of_32(&state_bytes(&st))
+    }
+
+    pub(crate) fn digest_x4(&self, lts: [[u8; 4]; LANES]) -> [[u8; 32]; LANES] {
+        let mut st = [self.mid; LANES];
+        for bi in 0..self.head.len() {
+            let b = [0, 1, 2, 3].map(|l| self.block(bi, lts[l]));
+            compress_x4(&mut st, [&b[0], &b[1], &b[2], &b[3]]);
+        }
+        for kw in &self.kw {
+            compress_kw_x4(&mut st, kw);
+        }
+        let inner = st.map(|s| state_bytes(&s));
+        sha256_of_32_x4([&inner[0], &inner[1], &inner[2], &inner[3]])
+    }
+
+    /// Portable 4-lane scan of `k in [a, b)` for a star pair `(d_tight, d_hub)` where
+    /// `val(k) = ((k as u32) ^ xor_mask) | or_mask`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors X86EpochFast::scan_pair_4byte for portable star-pair scanning"
+    )]
+    pub(crate) fn scan_pair_4byte<F>(
+        d_tight: &Self,
+        d_hub: &Self,
+        filter: &Filter,
+        xor_mask: u32,
+        or_mask: u32,
+        a: u64,
+        mut b: u64,
+        best_k: &std::sync::atomic::AtomicU64,
+        mut on_hit: F,
+    ) -> u64
+    where
+        F: FnMut(u64, [u8; 4], [u8; 32], [u8; 32]) -> bool,
+    {
+        use std::sync::atomic::Ordering;
+        let mut k = a;
+        let mut scanned = 0u64;
+        while k < b {
+            if scanned.is_multiple_of(1 << 14) {
+                let cap = best_k.load(Ordering::Relaxed);
+                if k >= cap {
+                    break;
+                }
+                b = b.min(cap);
+            }
+            let ks = [0, 1, 2, 3].map(|l| k.saturating_add(l));
+            let vals = ks.map(|j| {
+                ((u32::try_from(j).unwrap_or(u32::MAX) ^ xor_mask) | or_mask).to_le_bytes()
+            });
+            let (zt, zh) = (d_tight.digest_x4(vals), d_hub.digest_x4(vals));
+            for l in 0..LANES {
+                if ks[l] >= b {
+                    break;
+                }
+                scanned += 1;
+                if filter.pass(&zh[l], &zt[l]) && on_hit(ks[l], vals[l], zt[l], zh[l]) {
+                    return scanned;
+                }
+            }
+            k = k.saturating_add(LANES as u64);
+        }
+        scanned
+    }
+}
+
+impl Drop for EpochFast {
     fn drop(&mut self) {
         self.mid.zeroize();
         self.head.zeroize();
@@ -259,10 +423,12 @@ enum Mode {
         )>,
     },
     Epoch {
-        digests: Vec<Fast>,
+        digests: Vec<EpochFast>,
         first_filter: Filter,
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         arm: Option<(crate::fast_arm::ArmFast, crate::fast_arm::ArmFast)>,
+        #[cfg(target_arch = "x86_64")]
+        x86: Option<Box<(crate::fast_x86::X86EpochFast, crate::fast_x86::X86EpochFast)>>,
     },
     LegacyNonce {
         w: Fast,
@@ -295,10 +461,14 @@ impl Plan {
                     .then(|| {
                         p.order.first().and_then(|&first| {
                             let i0 = first as usize;
+                            let z0_idx = match p.topology {
+                                Topology::Chain => i0 + 1,
+                                Topology::Star => p.order.len(),
+                            };
                             Some((
                                 crate::fast_arm::ArmFast::new(&p.outputs)?,
                                 crate::fast_arm::ArmFast::new(p.digests.get(i0)?)?,
-                                crate::fast_arm::ArmFast::new(p.digests.get(i0 + 1)?)?,
+                                crate::fast_arm::ArmFast::new(p.digests.get(z0_idx)?)?,
                             ))
                         })
                     })
@@ -317,15 +487,42 @@ impl Plan {
                 let arm = (sha256::backend() == sha256::Backend::ArmSha2)
                     .then(|| {
                         let i0 = *e.order.first()? as usize;
-                        crate::fast_arm::ArmFast::new(e.digests.get(i0)?)
-                            .zip(crate::fast_arm::ArmFast::new(e.digests.get(i0 + 1)?))
+                        let z0_idx = match e.topology {
+                            Topology::Chain => i0 + 1,
+                            Topology::Star => e.order.len(),
+                        };
+                        crate::fast_arm::ArmFast::new_epoch(e.digests.get(i0)?, &e.value).zip(
+                            crate::fast_arm::ArmFast::new_epoch(e.digests.get(z0_idx)?, &e.value),
+                        )
+                    })
+                    .flatten();
+                #[cfg(target_arch = "x86_64")]
+                let x86 = (sha256::backend() == sha256::Backend::ShaNi)
+                    .then(|| {
+                        let i0 = *e.order.first()? as usize;
+                        let z0_idx = match e.topology {
+                            Topology::Chain => i0 + 1,
+                            Topology::Star => e.order.len(),
+                        };
+                        crate::fast_x86::X86EpochFast::new(e.digests.get(i0)?, &e.value)
+                            .zip(crate::fast_x86::X86EpochFast::new(
+                                e.digests.get(z0_idx)?,
+                                &e.value,
+                            ))
+                            .map(Box::new)
                     })
                     .flatten();
                 Mode::Epoch {
-                    digests: e.digests.iter().map(Fast::new).collect(),
+                    digests: e
+                        .digests
+                        .iter()
+                        .map(|t| EpochFast::new(t, &e.value))
+                        .collect(),
                     first_filter: first_filter(job, &e.order),
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     arm,
+                    #[cfg(target_arch = "x86_64")]
+                    x86,
                 }
             }
             Body::LegacyNonce(b) => {
@@ -415,6 +612,8 @@ impl Plan {
                     first_filter,
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     arm,
+                    #[cfg(target_arch = "x86_64")]
+                    x86,
                 },
                 Body::PinsEpoch(e),
             ) => {
@@ -433,6 +632,33 @@ impl Plan {
                                 e,
                                 ad1,
                                 ad0,
+                                digests,
+                                first_filter,
+                                first as usize,
+                                a,
+                                b,
+                                out,
+                            );
+                        }
+                        return;
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                if sha256::backend() == sha256::Backend::ShaNi {
+                    if let (Some(pair), Some(&first)) = (x86.as_deref(), e.order.first()) {
+                        let (xd1, xd0) = pair;
+                        // SAFETY: backend() confirmed ShaNi.
+                        #[allow(
+                            unsafe_code,
+                            reason = "x86-64 SHA-NI fast path; backend() confirmed ShaNi"
+                        )]
+                        unsafe {
+                            crate::fast_x86::epoch(
+                                self,
+                                job,
+                                e,
+                                xd1,
+                                xd0,
                                 digests,
                                 first_filter,
                                 first as usize,
@@ -523,9 +749,11 @@ impl Plan {
             return;
         };
         let i0 = first as usize;
-        let (Some(d1), Some(d0), Some(w0)) =
-            (digests.get(i0), digests.get(i0 + 1), job.windows.get(i0))
-        else {
+        let z0_idx = match p.topology {
+            Topology::Chain => i0 + 1,
+            Topology::Star => p.order.len(),
+        };
+        let (Some(d1), Some(d0)) = (digests.get(i0), digests.get(z0_idx)) else {
             return;
         };
         let mut k = a;
@@ -541,16 +769,10 @@ impl Plan {
                 if ks[l] >= b {
                     break;
                 }
-                let Some(kid) = first_filter
-                    .pass(&z0[l], &z1[l])
-                    .then(|| job.check(w0, &z0[l], &z1[l]))
-                    .flatten()
-                else {
+                if !first_filter.pass(&z0[l], &z1[l]) {
                     continue;
-                };
-                if let Some(kid) =
-                    self.pins_rest(job, &p.order, digests, &outs[l], (i0, z1[l], z0[l]), kid)
-                {
+                }
+                if let Some(kid) = self.pins_cold(job, p, digests, &outs[l], (i0, z1[l], z0[l])) {
                     out.push(Hit { index: ks[l], kid });
                 }
             }
@@ -558,8 +780,8 @@ impl Plan {
         }
     }
 
-    /// Mode 5: the first position four locktimes at a time, straight from the slot's value (no nonce, no
-    /// hashOutputs); the rest as mode 1.
+    /// Mode 5: the first position four locktimes at a time, writing only the 4-byte `nLockTime` at `pre.len() - 8`
+    /// (no nonce, no hashOutputs, no 32-byte slot copy); the rest as mode 1.
     #[allow(
         clippy::too_many_arguments,
         reason = "the parts of one plan, passed apart to keep the borrows simple"
@@ -568,7 +790,7 @@ impl Plan {
         &self,
         job: &Job,
         e: &PinsEpoch,
-        digests: &[Fast],
+        digests: &[EpochFast],
         first_filter: &Filter,
         a: u64,
         b: u64,
@@ -578,31 +800,27 @@ impl Plan {
             return;
         };
         let i0 = first as usize;
-        let (Some(d1), Some(d0), Some(w0)) =
-            (digests.get(i0), digests.get(i0 + 1), job.windows.get(i0))
-        else {
+        let z0_idx = match e.topology {
+            Topology::Chain => i0 + 1,
+            Topology::Star => e.order.len(),
+        };
+        let (Some(d1), Some(d0)) = (digests.get(i0), digests.get(z0_idx)) else {
             return;
         };
         let b = b.min(crate::spend::EPOCH_TRIES);
         let mut k = a;
         while k < b {
             let ks = [0, 1, 2, 3].map(|l| k.saturating_add(l));
-            let vals = ks.map(|j| e.value_at(u32::try_from(j).unwrap_or(u32::MAX)));
-            let (z1, z0) = (d1.digest_x4(&vals), d0.digest_x4(&vals));
+            let lts = ks.map(|j| (u32::try_from(j).unwrap_or(u32::MAX) ^ e.mask).to_le_bytes());
+            let (z1, z0) = (d1.digest_x4(lts), d0.digest_x4(lts));
             for l in 0..LANES {
                 if ks[l] >= b {
                     break;
                 }
-                let Some(kid) = first_filter
-                    .pass(&z0[l], &z1[l])
-                    .then(|| job.check(w0, &z0[l], &z1[l]))
-                    .flatten()
-                else {
+                if !first_filter.pass(&z0[l], &z1[l]) {
                     continue;
-                };
-                if let Some(kid) =
-                    self.pins_rest(job, &e.order, digests, &vals[l], (i0, z1[l], z0[l]), kid)
-                {
+                }
+                if let Some(kid) = self.epoch_cold(job, e, digests, lts[l], (i0, z1[l], z0[l])) {
                     out.push(Hit { index: ks[l], kid });
                 }
             }
@@ -610,33 +828,98 @@ impl Plan {
         }
     }
 
-    /// Positions after the first, for one try with `outs` in every digest's slot: the last position's kid, or `None`
-    /// at the first that fails.
-    pub(crate) fn pins_rest(
+    /// Cold verification for Mode 5 (`two-level` epoch) after the hot-gate filter passed:
+    /// handles both chain (`D_i` vs `D_{i+1}`) and star (`D_i` vs hub `D_h`, 4-neighbor dual-bank).
+    pub(crate) fn epoch_cold(
         &self,
         job: &Job,
-        order: &[u32],
+        e: &PinsEpoch,
+        digests: &[EpochFast],
+        lt: [u8; 4],
+        (i0, z1, z0): (usize, [u8; 32], [u8; 32]),
+    ) -> Option<u32> {
+        match e.topology {
+            Topology::Chain => {
+                let mut kid = job.check(job.windows.get(i0)?, &z0, &z1)?;
+                let mut dig: Vec<Option<[u8; 32]>> = vec![None; digests.len()];
+                *dig.get_mut(i0)? = Some(z1);
+                *dig.get_mut(i0 + 1)? = Some(z0);
+                let mut get = |j: usize| -> Option<[u8; 32]> {
+                    let slot = dig.get_mut(j)?;
+                    if slot.is_none() {
+                        *slot = Some(digests.get(j)?.digest(lt));
+                    }
+                    *slot
+                };
+                for &i in e.order.iter().skip(1) {
+                    let i = i as usize;
+                    let (z1, z0) = (get(i)?, get(i + 1)?);
+                    kid = self.check(job, job.windows.get(i)?, &z0, &z1)?;
+                }
+                Some(kid)
+            }
+            Topology::Star => {
+                let mut st = StarState::new();
+                if !st.step(job, job.windows.get(i0)?, &z0, &z1) {
+                    return None;
+                }
+                for &i in e.order.iter().skip(1) {
+                    let i = i as usize;
+                    let z_gate = digests.get(i)?.digest(lt);
+                    if !st.step(job, job.windows.get(i)?, &z0, &z_gate) {
+                        return None;
+                    }
+                }
+                st.finish()
+            }
+        }
+    }
+
+    /// Cold verification for Modes 1 & 4 (`PinsNonce`) after the hot-gate filter passed:
+    /// handles both chain (`D_i` vs `D_{i+1}`) and star (`D_i` vs hub `D_h`, 4-neighbor dual-bank).
+    pub(crate) fn pins_cold(
+        &self,
+        job: &Job,
+        p: &PinsNonce,
         digests: &[Fast],
         outs: &[u8; 32],
         (i0, z1, z0): (usize, [u8; 32], [u8; 32]),
-        mut kid: u32,
     ) -> Option<u32> {
-        let mut dig: Vec<Option<[u8; 32]>> = vec![None; digests.len()];
-        *dig.get_mut(i0)? = Some(z1);
-        *dig.get_mut(i0 + 1)? = Some(z0);
-        let mut get = |j: usize| -> Option<[u8; 32]> {
-            let slot = dig.get_mut(j)?;
-            if slot.is_none() {
-                *slot = Some(digests.get(j)?.digest(outs));
+        match p.topology {
+            Topology::Chain => {
+                let mut kid = job.check(job.windows.get(i0)?, &z0, &z1)?;
+                let mut dig: Vec<Option<[u8; 32]>> = vec![None; digests.len()];
+                *dig.get_mut(i0)? = Some(z1);
+                *dig.get_mut(i0 + 1)? = Some(z0);
+                let mut get = |j: usize| -> Option<[u8; 32]> {
+                    let slot = dig.get_mut(j)?;
+                    if slot.is_none() {
+                        *slot = Some(digests.get(j)?.digest(outs));
+                    }
+                    *slot
+                };
+                for &i in p.order.iter().skip(1) {
+                    let i = i as usize;
+                    let (z1, z0) = (get(i)?, get(i + 1)?);
+                    kid = self.check(job, job.windows.get(i)?, &z0, &z1)?;
+                }
+                Some(kid)
             }
-            *slot
-        };
-        for &i in order.iter().skip(1) {
-            let i = i as usize;
-            let (z1, z0) = (get(i)?, get(i + 1)?);
-            kid = self.check(job, job.windows.get(i)?, &z0, &z1)?;
+            Topology::Star => {
+                let mut st = StarState::new();
+                if !st.step(job, job.windows.get(i0)?, &z0, &z1) {
+                    return None;
+                }
+                for &i in p.order.iter().skip(1) {
+                    let i = i as usize;
+                    let z_gate = digests.get(i)?.digest(outs);
+                    if !st.step(job, job.windows.get(i)?, &z0, &z_gate) {
+                        return None;
+                    }
+                }
+                st.finish()
+            }
         }
-        Some(kid)
     }
 
     /// Mode 2, four nonces at a time.
@@ -889,9 +1172,59 @@ impl Lanes {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fast, Filter};
+    use super::{EpochFast, Fast, Filter};
     use crate::job::{Template, Window};
     use crate::u256::U256;
+
+    /// Mode 5 `EpochFast` agrees bit-for-bit with `Template::digest` across all 64 preimage lengths modulo 64,
+    /// hits the 1-inner-block floor for every `pre.len() % 64 in 8..=55`, and avoids block-1 spills for `0..=4`.
+    #[test]
+    fn epoch_fast_matches_template_across_all_64_alignments() {
+        let mut value = [0u8; 32];
+        for (i, b) in value.iter_mut().enumerate() {
+            *b = u8::try_from(i & 0xff).unwrap().wrapping_mul(37) ^ 0xa5;
+        }
+        value[24..28].fill(0);
+        for rem in 0..64usize {
+            let len = 128 + rem;
+            let mut pre: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i & 0xff).unwrap().wrapping_mul(19) ^ 0x3c)
+                .collect();
+            pre[len - 32..].copy_from_slice(&value);
+            let tpl = Template::new(&pre, len - 32).unwrap();
+            let ef = EpochFast::new(&tpl, &value);
+            let ef4 = EpochFast::from_preimage_4byte(&pre, len - 8).unwrap();
+            let total_blocks = ef.head.len() + ef.kw.len();
+            if (8..=55).contains(&rem) {
+                assert_eq!(total_blocks, 1, "rem {rem} must fit in 1 inner block");
+                assert_eq!(ef.head.len(), 1, "rem {rem}");
+            } else {
+                assert_eq!(total_blocks, 2, "rem {rem} needs 2 inner blocks");
+                if rem <= 4 || rem >= 56 {
+                    assert_eq!(ef.head.len(), 1, "rem {rem} must keep block 1 as kw");
+                    assert_eq!(ef.kw.len(), 1, "rem {rem}");
+                } else {
+                    assert_eq!(ef.head.len(), 2, "rem {rem} straddles block boundary");
+                }
+            }
+            let lts = [
+                0x0000_0000u32.to_le_bytes(),
+                0x1234_5678u32.to_le_bytes(),
+                0x2abc_def0u32.to_le_bytes(),
+                0xffff_ffffu32.to_le_bytes(),
+            ];
+            let got4 = ef.digest_x4(lts);
+            let got4_pre = ef4.digest_x4(lts);
+            for (l, lt) in lts.iter().enumerate() {
+                let mut v = value;
+                v[24..28].copy_from_slice(lt);
+                let want = tpl.digest(&v);
+                assert_eq!(ef.digest(*lt), want, "rem {rem} lane {l} digest");
+                assert_eq!(got4[l], want, "rem {rem} lane {l} digest_x4");
+                assert_eq!(got4_pre[l], want, "rem {rem} lane {l} from_preimage_4byte");
+            }
+        }
+    }
 
     /// The filter (the top bits of every signed scalar) and a template's laid-out blocks are wiped before they are
     /// freed.

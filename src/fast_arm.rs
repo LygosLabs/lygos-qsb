@@ -28,7 +28,7 @@ use std::arch::aarch64::{
     vsetq_lane_u32, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
 };
 
-use crate::fast::{Fast, Filter, Suffix};
+use crate::fast::{EpochFast, Fast, Filter, Suffix};
 use crate::job::{
     unrank, Hit, Job, LegacyNonce, LegacySubset, PinsEpoch, PinsNonce, Template, Window, PUSH,
 };
@@ -40,6 +40,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub(crate) struct ArmFast {
     mid: [u32; 8],
     slot: usize,
+    slot_len: usize,
     head_len: usize,
     head_words: [[u32; 16]; 2],
     kw: Vec<Kw>,
@@ -75,6 +76,54 @@ impl ArmFast {
         Some(Self {
             mid: t.mid,
             slot,
+            slot_len: 32,
+            head_len: var,
+            head_words,
+            kw,
+        })
+    }
+
+    /// Mode 5 (`two-level` epoch) template with its 4-byte `nLockTime` slot at `pre.len() - 8`: folds
+    /// `value[0..24]` and `value[28..32]` in once per epoch, advances `mid` past any leading constant block,
+    /// and sets `slot_len = 4` so `skip_quads` skips up to 12 hardware SHA-2 rounds.
+    pub(crate) fn new_epoch(t: &Template, value: &[u8; 32]) -> Option<Self> {
+        let s = t.slot as usize;
+        if s >= 64 || s.saturating_add(32) > t.tail.len() {
+            return None;
+        }
+        let mut tail = Zeroizing::new(t.tail.clone());
+        tail[s..s + 24].copy_from_slice(&value[..24]);
+        tail[s + 24..s + 28].fill(0);
+        tail[s + 28..s + 32].copy_from_slice(&value[28..32]);
+        tail.push(0x80);
+        while tail.len() % 64 != 56 {
+            tail.push(0);
+        }
+        tail.extend_from_slice(&(u64::from(t.total) * 8).to_be_bytes());
+        let (chunks, _) = tail.as_chunks::<64>();
+        let lt_off = s + 24;
+        let skip_blocks = (lt_off / 64).min(chunks.len());
+        let mut mid = t.mid;
+        for blk in &chunks[..skip_blocks] {
+            crate::sha256::compress(&mut mid, blk);
+        }
+        let rem = &chunks[skip_blocks..];
+        let slot = lt_off % 64;
+        let var = (slot + 4).div_ceil(64).min(rem.len());
+        if var == 0 || var > 2 {
+            return None;
+        }
+        let mut head_words = [[0u32; 16]; 2];
+        for (dst, blk) in head_words.iter_mut().zip(rem.iter().take(var)) {
+            for (w, ch) in dst.iter_mut().zip(blk.as_chunks::<4>().0) {
+                *w = u32::from_be_bytes(*ch);
+            }
+        }
+        let kw: Vec<Kw> = rem[var..].iter().map(crate::sha256::kw_of).collect();
+        Some(Self {
+            mid,
+            slot,
+            slot_len: 4,
             head_len: var,
             head_words,
             kw,
@@ -351,12 +400,12 @@ impl OuterPre {
 /// Build the 6 `vqtbl2q_u8` shuffle masks mapping `(v0, v1)` (big-endian `u32` words) directly
 /// into the 6 `uint32x4_t` vectors `[b0[0..4], b1[0..2]]` at arbitrary byte offset `slot` (`0..64`),
 /// with `0xFF` outside the slot so `vqtbl2q_u8` writes zeros there.
-fn slot_tbl_masks(slot: usize) -> [[u8; 16]; 6] {
+fn slot_tbl_masks(slot: usize, slot_len: usize) -> [[u8; 16]; 6] {
     let mut masks = [[0xFFu8; 16]; 6];
     for (k, mask) in masks.iter_mut().enumerate() {
         for (j, byte) in mask.iter_mut().enumerate() {
             let p = 16 * k + (j ^ 3);
-            if p >= slot && p < slot + 32 {
+            if p >= slot && p < slot + slot_len {
                 #[allow(clippy::cast_possible_truncation, reason = "p - slot is in 0..32")]
                 {
                     *byte = ((p - slot) ^ 3) as u8;
@@ -417,7 +466,7 @@ impl<'a> TplPre<'a> {
         if skip_quads >= 3 {
             round_quad!(pre_a, pre_e, vaddq_u32(b0[2], kq(kp, 2)));
         }
-        let masks = slot_tbl_masks(t.slot);
+        let masks = slot_tbl_masks(t.slot, t.slot_len);
         let tbl = [
             vld1q_u8(masks[0].as_ptr()),
             vld1q_u8(masks[1].as_ptr()),
@@ -837,7 +886,7 @@ pub(crate) unsafe fn pins(
 unsafe fn check_pins_cold(
     plan: &crate::fast::Plan,
     job: &Job,
-    order: &[u32],
+    p: &PinsNonce,
     digests: &[Fast],
     i0: usize,
     k: u64,
@@ -846,16 +895,10 @@ unsafe fn check_pins_cold(
     z0: (uint32x4_t, uint32x4_t),
     out: &mut Vec<Hit>,
 ) {
-    let Some(w0) = job.windows.get(i0) else {
-        return;
-    };
     let z0b = state_to_bytes(z0.0, z0.1);
     let z1b = state_to_bytes(z1.0, z1.1);
-    let Some(kid) = job.check(w0, &z0b, &z1b) else {
-        return;
-    };
     let outsb = state_to_bytes(outs.0, outs.1);
-    if let Some(kid) = plan.pins_rest(job, order, digests, &outsb, (i0, z1b, z0b), kid) {
+    if let Some(kid) = plan.pins_cold(job, p, digests, &outsb, (i0, z1b, z0b)) {
         out.push(Hit { index: k, kid });
     }
 }
@@ -905,31 +948,49 @@ unsafe fn pins_2x(
         let z1 = d1p.digest_2x(kp, &outer, outs);
         let z0 = d0p.digest_2x(kp, &outer, outs);
         if first_filter.pass_top32(vgetq_lane_u32::<0>(z0[0].0), vgetq_lane_u32::<0>(z1[0].0)) {
-            check_pins_cold(
-                plan, job, &p.order, digests, i0, k0, outs[0], z1[0], z0[0], out,
-            );
+            check_pins_cold(plan, job, p, digests, i0, k0, outs[0], z1[0], z0[0], out);
         }
         if k1 < b
             && k1 != k0
             && first_filter.pass_top32(vgetq_lane_u32::<0>(z0[1].0), vgetq_lane_u32::<0>(z1[1].0))
         {
-            check_pins_cold(
-                plan, job, &p.order, digests, i0, k1, outs[1], z1[1], z0[1], out,
-            );
+            check_pins_cold(plan, job, p, digests, i0, k1, outs[1], z1[1], z0[1], out);
         }
         k = k.saturating_add(2);
     }
 }
 
-/// Mode 5 (a `two-level` epoch) on ARMv8 SHA-2: the slot's value straight from the locktime, two tries at a time,
-/// only the first position's two digests hashed.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "neon,sha2")]
+unsafe fn check_epoch_cold(
+    plan: &crate::fast::Plan,
+    job: &Job,
+    e: &PinsEpoch,
+    digests: &[EpochFast],
+    i0: usize,
+    k: u64,
+    lt: [u8; 4],
+    z1: (uint32x4_t, uint32x4_t),
+    z0: (uint32x4_t, uint32x4_t),
+    out: &mut Vec<Hit>,
+) {
+    let z0b = state_to_bytes(z0.0, z0.1);
+    let z1b = state_to_bytes(z1.0, z1.1);
+    if let Some(kid) = plan.epoch_cold(job, e, digests, lt, (i0, z1b, z0b)) {
+        out.push(Hit { index: k, kid });
+    }
+}
+
+/// Mode 5 (a `two-level` epoch) on ARMv8 SHA-2: only the 4-byte `nLockTime` at `pre.len() - 8` moves, two tries
+/// at a time, only the first position's two digests hashed.
 pub(crate) unsafe fn epoch(
     plan: &crate::fast::Plan,
     job: &Job,
     e: &PinsEpoch,
     d1: &ArmFast,
     d0: &ArmFast,
-    digests: &[Fast],
+    digests: &[EpochFast],
     first_filter: &Filter,
     i0: usize,
     a: u64,
@@ -946,7 +1007,7 @@ unsafe fn epoch_2x(
     e: &PinsEpoch,
     d1: &ArmFast,
     d0: &ArmFast,
-    digests: &[Fast],
+    digests: &[EpochFast],
     first_filter: &Filter,
     i0: usize,
     a: u64,
@@ -958,28 +1019,26 @@ unsafe fn epoch_2x(
     let d1p = TplPre::new(d1, kp);
     let d0p = TplPre::new(d0, kp);
     let b = b.min(crate::spend::EPOCH_TRIES);
-    // The value's first vector (hashOutputs' bytes 8 .. 24) is the same every try.
-    let lo = value_q(&e.value).0;
+    let zero = vdupq_n_u32(0);
     let mut k = a;
     while k < b {
         let k0 = k;
         let k1 = k.saturating_add(1);
-        let v0 = e.value_at(u32::try_from(k0).unwrap_or(u32::MAX));
-        let v1 = e.value_at(u32::try_from(k1).unwrap_or(u32::MAX));
-        let vals = [(lo, value_q(&v0).1), (lo, value_q(&v1).1)];
+        let lt0 = (u32::try_from(k0).unwrap_or(u32::MAX) ^ e.mask).to_le_bytes();
+        let lt1 = (u32::try_from(k1).unwrap_or(u32::MAX) ^ e.mask).to_le_bytes();
+        let vals = [
+            (vsetq_lane_u32::<0>(u32::from_be_bytes(lt0), zero), zero),
+            (vsetq_lane_u32::<0>(u32::from_be_bytes(lt1), zero), zero),
+        ];
         let z1 = d1p.digest_2x(kp, &outer, vals);
         let z0 = d0p.digest_2x(kp, &outer, vals);
         if first_filter.pass_top32(vgetq_lane_u32::<0>(z0[0].0), vgetq_lane_u32::<0>(z1[0].0)) {
-            check_pins_cold(
-                plan, job, &e.order, digests, i0, k0, vals[0], z1[0], z0[0], out,
-            );
+            check_epoch_cold(plan, job, e, digests, i0, k0, lt0, z1[0], z0[0], out);
         }
         if k1 < b
             && first_filter.pass_top32(vgetq_lane_u32::<0>(z0[1].0), vgetq_lane_u32::<0>(z1[1].0))
         {
-            check_pins_cold(
-                plan, job, &e.order, digests, i0, k1, vals[1], z1[1], z0[1], out,
-            );
+            check_epoch_cold(plan, job, e, digests, i0, k1, lt1, z1[1], z0[1], out);
         }
         k = k.saturating_add(2);
     }

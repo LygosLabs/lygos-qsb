@@ -1,16 +1,14 @@
 #version 450
 /* search.comp: the Quantum Vault search loop on a Vulkan 1.1 GPU (GLSL 450, pure 32-bit uint),
- * for the jobs of lygos-qsb (crates/lygos-qsb/src/job.rs, docs/business-logic/quantum-vault-search.md)
- * and the table layout v5 Rust derives from them (crates/lygos-qsb/src/gpu.rs,
- * docs/business-logic/quantum-vault-gpu.md).
+ * for the jobs of lygos-qsb (src/job.rs) and the table layout v7 Rust derives from them (src/gpu.rs).
  *
- * Ported from crates/lygos-qsb/metal/search.metal and Espresso Systems' solver
+ * Ported from metal/search.metal and Espresso Systems' solver
  * (solver/search.metal, solver/shared.h, solver/search.cu, solver/cpu_wide.h, upstream 944bc93):
  * SHA-256 rounds, mod-n arithmetic, subset search over SubJob tables, and the wide_near filter
- * derive from Espresso's solver; the nonce, pins, and epoch modes, two-stage filter, and table v5
- * layout derive from lygos-qsb.
+ * derive from Espresso's solver; the nonce, pins, and epoch modes, two-stage filter, star-topology
+ * dual-bank cold verification, and table v7 layout derive from lygos-qsb.
  *
- * Supported modes (specialization constant 0, must match table[3], table[2] == 5):
+ * Supported modes (specialization constant 0, must match table[3], table[2] == 7):
  *   1  pins nonce    (production): SHA-256(seed || LE64(k)) -> outputs -> ordered pin positions
  *   2  legacy nonce  (production): SHA-256(seed || LE64(k)) -> W, V digests -> window 0
  *   3  legacy subset (production): direct lexicographic unrank -> script deletion digest -> window 0
@@ -24,7 +22,7 @@
  *
  * Buffers (all little-endian std430, descriptor set 0):
  *   binding 0: readonly uint job[]       (job bytes, layout version 2)
- *   binding 1: readonly uint table[]     (GPU table, layout version 5)
+ *   binding 1: readonly uint table[]     (GPU table, layout version 7)
  *   binding 2: storage  uint count; uint hits[]  (count at offset 0; hits at offset 4,
  *                                                 6 uints/hit: [indexLo, indexHi, kid, mode, tagLo, tagHi])
  *
@@ -56,7 +54,7 @@ layout(push_constant) uniform PushConstants {
 
 layout(constant_id = 0) const uint MODE = 0u;
 
-const uint TABLE_VERSION = 5u;
+const uint TABLE_VERSION = 7u;
 const uint DESC_AT       = 48u;
 const uint DESC_LEN      = 16u;
 const uint PUSH          = 10u;
@@ -387,16 +385,20 @@ bool in_window(uint winW, W8 t) {
 
 /* ============================================================ two-stage filter & cold check */
 
-/* Stage 1 filter: 16-bit bitmask at table[nearOff .. nearOff + 2047] (Espresso's wide_near). */
-bool near_top16(uint nearOff, uint z0Top, uint z1Top) {
+/* Stage 1 filter: 18-bit bitmask at table[nearOff .. nearOff + 8191] (32 KB). */
+bool near_top18(uint nearOff, uint z0Top, uint z1Top) {
     if (z0Top == 0xffffffffu || z1Top == 0xffffffffu) {
         return true;
     }
-    uint top = ((z1Top - z0Top) >> 15u) & 0xffffu;
+    uint top = ((z1Top - z0Top) >> 13u) & 0x3ffffu;
     return ((table[nearOff + (top >> 5u)] >> (top & 31u)) & 1u) != 0u;
 }
 
-/* Stage 2 filter: 32-bit top-word binary search over sorted keys' high u32 words. */
+uint bkt_at(uint bktOff, uint idx) {
+    return (table[bktOff + (idx >> 1u)] >> ((idx & 1u) << 4u)) & 0xffffu;
+}
+
+/* Stage 2 filter: 512-bucket u16 index (table[15]) + contiguous packed top32[nk] (table[14]). */
 bool near_top32(uint w, uint z0Top, uint z1Top) {
     if (z0Top == 0xffffffffu || z1Top == 0xffffffffu) {
         return true;
@@ -409,12 +411,14 @@ bool near_top32(uint w, uint z0Top, uint z1Top) {
     uint rad = boundHi + 9u;
     uint est = (z1Top - z0Top) << 1u;
     uint nk = table[4u];
-    uint keysW = table[5u] >> 2u;
-    uint lo = 0u;
-    uint hi = nk;
+    uint top32Off = table[14u];
+    uint bktOff = table[15u];
+    uint b = est >> 23u;
+    uint lo = bkt_at(bktOff, b);
+    uint hi = bkt_at(bktOff, b + 1u);
     while (lo < hi) {
         uint mid = lo + ((hi - lo) >> 1u);
-        if (job[keysW + 8u * mid + 7u] >= est) {
+        if (table[top32Off + mid] >= est) {
             hi = mid;
         } else {
             lo = mid + 1u;
@@ -422,12 +426,127 @@ bool near_top32(uint w, uint z0Top, uint z1Top) {
     }
     uint below = (lo == 0u) ? (nk - 1u) : (lo - 1u);
     uint above = (lo == nk) ? 0u : lo;
-    uint db = est - job[keysW + 8u * below + 7u];
+    uint db = est - table[top32Off + below];
     if (db <= rad || db >= (0u - rad)) {
         return true;
     }
-    uint da = job[keysW + 8u * above + 7u] - est;
+    uint da = table[top32Off + above] - est;
     return (da <= rad || da >= (0u - rad));
+}
+
+bool w8_bit_test(W8 m, uint entry) {
+    if (entry >= 256u) {
+        return false;
+    }
+    uint word = entry >> 5u;
+    uint bit = 1u << (entry & 31u);
+    uint v = 0u;
+    switch (word) {
+        case 0u: v = m.w0; break;
+        case 1u: v = m.w1; break;
+        case 2u: v = m.w2; break;
+        case 3u: v = m.w3; break;
+        case 4u: v = m.w4; break;
+        case 5u: v = m.w5; break;
+        case 6u: v = m.w6; break;
+        default: v = m.w7; break;
+    }
+    return (v & bit) != 0u;
+}
+
+void w8_bit_set(inout W8 m, uint entry) {
+    if (entry >= 256u) {
+        return;
+    }
+    uint word = entry >> 5u;
+    uint bit = 1u << (entry & 31u);
+    switch (word) {
+        case 0u: m.w0 |= bit; break;
+        case 1u: m.w1 |= bit; break;
+        case 2u: m.w2 |= bit; break;
+        case 3u: m.w3 |= bit; break;
+        case 4u: m.w4 |= bit; break;
+        case 5u: m.w5 |= bit; break;
+        case 6u: m.w6 |= bit; break;
+        default: m.w7 |= bit; break;
+    }
+}
+
+/* Star-topology cold gate check: 4-neighbor circular search `{n1, n2, n0, n3}` with per-bank survival
+ * and scalar W8 distinct-entry bitmasks (handles overlapping dual-bank windows at d = 58, 59). */
+bool star_gate_check(uint w, W8 zHub, W8 zGate,
+                     inout bool b0Ok, inout bool b1Ok,
+                     inout W8 seenB0, inout W8 seenB1,
+                     inout uint lastB0, inout uint lastB1) {
+    W8 diff = submod_n(zHub, zGate);
+    W8 neg  = submod_n(W8_ZERO, diff);
+    W8 d    = submod_n(diff, neg);
+    W8 x    = submod_n(W8_ZERO, d);
+
+    uint nk    = table[4u];
+    uint keysW = table[5u] >> 2u;
+    uint kidW  = table[6u] >> 2u;
+    uint winW  = (table[8u] >> 2u) + 16u * w;
+
+    uint lo = 0u;
+    uint hi = nk;
+    while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1u);
+        if (key_ge(keysW + 8u * mid, x)) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    uint n1 = (lo == 0u) ? (nk - 1u) : (lo - 1u);
+    uint n0 = (n1 == 0u) ? (nk - 1u) : (n1 - 1u);
+    uint n2 = (lo == nk) ? 0u : lo;
+    uint n3 = (n2 + 1u == nk) ? 0u : (n2 + 1u);
+
+    bool hitB0 = false;
+    bool hitB1 = false;
+    uint kidB0 = 0u;
+    uint kidB1 = 0u;
+
+    for (uint j = 0u; j < 4u; j++) {
+        if ((!b0Ok || hitB0) && (!b1Ok || hitB1)) {
+            break;
+        }
+        uint idx = (j == 0u) ? n1 : ((j == 1u) ? n2 : ((j == 2u) ? n0 : n3));
+        W8 k = load_job_w8(keysW + 8u * idx);
+        if (in_window(winW, submod_n(k, x))) {
+            uint kd = job[kidW + idx];
+            uint tag = kd >> 30u;
+            uint mask = (tag == 0u) ? 3u : tag;
+            uint entry = (kd & 0x3fffffffu) >> 1u;
+            if (b0Ok && !hitB0 && (mask & 1u) != 0u && !w8_bit_test(seenB0, entry)) {
+                hitB0 = true;
+                kidB0 = kd;
+            }
+            if (b1Ok && !hitB1 && (mask & 2u) != 0u && !w8_bit_test(seenB1, entry)) {
+                hitB1 = true;
+                kidB1 = kd;
+            }
+        }
+    }
+
+    if (b0Ok) {
+        if (hitB0) {
+            w8_bit_set(seenB0, (kidB0 & 0x3fffffffu) >> 1u);
+            lastB0 = kidB0;
+        } else {
+            b0Ok = false;
+        }
+    }
+    if (b1Ok) {
+        if (hitB1) {
+            w8_bit_set(seenB1, (kidB1 & 0x3fffffffu) >> 1u);
+            lastB1 = kidB1;
+        } else {
+            b1Ok = false;
+        }
+    }
+    return b0Ok || b1Ok;
 }
 
 /* Cold path: exact 256-bit mod-n arithmetic and binary search over the sorted signed scalars. */
@@ -579,6 +698,73 @@ W8 template_digest(uint t, W8 v) {
     return outer(st);
 }
 
+/* Mode 5 (two-level epoch): SHA-256d of descriptor `t` with only the 4-byte `nLockTime` (`ltBe`, big-endian)
+ * at `pre.len() - 8`. Descriptor `d[0]` holds the word offset of the advanced midstate inside `table[]`. */
+W8 epoch_template_digest(uint t, uint ltBe) {
+    uint d = DESC_AT + DESC_LEN * t;
+    uint midW  = table[d + 0u];
+    uint nb    = table[d + 1u];
+    uint q     = table[d + 2u];
+    uint r     = table[d + 3u];
+    uint spill = table[d + 4u];
+    uint words = table[d + 5u];
+    uint kws   = table[d + 6u];
+
+    uint sv0, sv1;
+    if (r == 0u) {
+        sv0 = ltBe;
+        sv1 = 0u;
+    } else {
+        uint sh = 8u * r;
+        sv0 = ltBe >> sh;
+        sv1 = ltBe << (32u - sh);
+    }
+
+    uint w0  = table[words +  0u], w1  = table[words +  1u], w2  = table[words +  2u], w3  = table[words +  3u];
+    uint w4  = table[words +  4u], w5  = table[words +  5u], w6  = table[words +  6u], w7  = table[words +  7u];
+    uint w8  = table[words +  8u], w9  = table[words +  9u], w10 = table[words + 10u], w11 = table[words + 11u];
+    uint w12 = table[words + 12u], w13 = table[words + 13u], w14 = table[words + 14u], w15 = table[words + 15u];
+
+    switch (q) {
+        case  0u: w0|=sv0;  w1|=sv1;  break;
+        case  1u: w1|=sv0;  w2|=sv1;  break;
+        case  2u: w2|=sv0;  w3|=sv1;  break;
+        case  3u: w3|=sv0;  w4|=sv1;  break;
+        case  4u: w4|=sv0;  w5|=sv1;  break;
+        case  5u: w5|=sv0;  w6|=sv1;  break;
+        case  6u: w6|=sv0;  w7|=sv1;  break;
+        case  7u: w7|=sv0;  w8|=sv1;  break;
+        case  8u: w8|=sv0;  w9|=sv1;  break;
+        case  9u: w9|=sv0;  w10|=sv1; break;
+        case 10u: w10|=sv0; w11|=sv1; break;
+        case 11u: w11|=sv0; w12|=sv1; break;
+        case 12u: w12|=sv0; w13|=sv1; break;
+        case 13u: w13|=sv0; w14|=sv1; break;
+        case 14u: w14|=sv0; w15|=sv1; break;
+        case 15u: w15|=sv0; break;
+        default: break;
+    }
+
+    W8 st = compress_from_scalar(load_table_w8(midW), load_table_w8(d + 8u), q,
+                                 w0, w1, w2, w3, w4, w5, w6, w7,
+                                 w8, w9, w10, w11, w12, w13, w14, w15);
+    uint b = 1u;
+    if (spill != 0u) {
+        uint off1 = words + 16u;
+        w0  = table[off1 +  0u] | sv1; w1  = table[off1 +  1u]; w2  = table[off1 +  2u]; w3  = table[off1 +  3u];
+        w4  = table[off1 +  4u];       w5  = table[off1 +  5u]; w6  = table[off1 +  6u]; w7  = table[off1 +  7u];
+        w8  = table[off1 +  8u];       w9  = table[off1 +  9u]; w10 = table[off1 + 10u]; w11 = table[off1 + 11u];
+        w12 = table[off1 + 12u];       w13 = table[off1 + 13u]; w14 = table[off1 + 14u]; w15 = table[off1 + 15u];
+        st = compress_scalar(st, w0, w1, w2, w3, w4, w5, w6, w7,
+                             w8, w9, w10, w11, w12, w13, w14, w15);
+        b = 2u;
+    }
+    for (; b < nb; b++) {
+        st = compress_kw(st, kws + 64u * (b - 1u - spill));
+    }
+    return outer(st);
+}
+
 /* nonce_k = SHA-256(seed || LE64(k)): one block, starting from the 8 seed rounds precomputed in table[20..27]. */
 W8 nonce_of(uvec2 k) {
     uint seedW = table[16u] >> 2u;
@@ -607,22 +793,14 @@ W8 nonce_of(uvec2 k) {
 /* ============================================================ modes 1, 2, 5: template-based search */
 
 void run_template_mode(uvec2 index, uint mode) {
-    W8 slotVal;
+    W8 slotVal = W8_ZERO;
+    uint ltBe = 0u;
     if (mode == MODE_PINS_EPOCH) {
         if (index.y != 0u) {
             return;
         }
         uint valW = table[16u] >> 2u;
-        slotVal = W8(
-            bswap32(job[valW + 0u]),
-            bswap32(job[valW + 1u]),
-            bswap32(job[valW + 2u]),
-            bswap32(job[valW + 3u]),
-            bswap32(job[valW + 4u]),
-            bswap32(job[valW + 5u]),
-            bswap32(index.x ^ job[valW + 8u]),
-            bswap32(job[valW + 7u])
-        );
+        ltBe = bswap32(index.x ^ job[valW + 8u]);
     } else {
         slotVal = nonce_of(index);
     }
@@ -634,10 +812,62 @@ void run_template_mode(uvec2 index, uint mode) {
     }
     uint orderW = isLegacy ? 0u : (table[18u] >> 2u);
     uint nearOff = table[12u];
+    uint topo = isLegacy ? 0u : table[13u];
     uint kid = 0u;
 
     /* Mode 1 hashes template 0 (outputs) first inside the same template_digest call site. */
     uint startStep = (mode == MODE_PINS_NONCE) ? 0u : 1u;
+
+    if (topo == 1u) {
+        /* Star topology: step 0 = outputs (mode 1 only), step 1 = hub D_h (computed once),
+         * steps 2 .. 1 + h = gates order[0] .. order[h - 1] paired against D_h. */
+        uint totalSteps = 2u + h;
+        W8 zHubW = W8_ZERO;
+        W8 zHub = W8_ZERO;
+        bool b0Ok = true;
+        bool b1Ok = true;
+        W8 seenB0 = W8_ZERO;
+        W8 seenB1 = W8_ZERO;
+        uint lastB0 = 0u;
+        uint lastB1 = 0u;
+
+        for (uint step = startStep; step < totalSteps; step++) {
+            uint t;
+            uint pos = 0u;
+            if (step == 0u) {
+                t = 0u;
+            } else if (step == 1u) {
+                t = 1u + h;
+            } else {
+                pos = job[orderW + (step - 2u)];
+                t = 1u + pos;
+            }
+
+            W8 digest = (mode == MODE_PINS_EPOCH)
+                ? epoch_template_digest(t, ltBe)
+                : template_digest(t, slotVal);
+
+            if (step == 0u) {
+                slotVal = digest;
+            } else if (step == 1u) {
+                zHubW = digest;
+            } else {
+                if (step == 2u) {
+                    if (!near_top18(nearOff, zHubW.w0, digest.w0) || !near_top32(pos, zHubW.w0, digest.w0)) {
+                        return;
+                    }
+                    zHub = limbs_from_digest(zHubW);
+                }
+                if (!star_gate_check(pos, zHub, limbs_from_digest(digest),
+                                     b0Ok, b1Ok, seenB0, seenB1, lastB0, lastB1)) {
+                    return;
+                }
+            }
+        }
+        report_hit(index, b0Ok ? lastB0 : lastB1, mode);
+        return;
+    }
+
     uint totalSteps = 1u + 2u * h;
     W8 z1W = W8_ZERO;
 
@@ -654,7 +884,9 @@ void run_template_mode(uvec2 index, uint mode) {
             t = isLegacy ? side : (1u + pos + side);
         }
 
-        W8 digest = template_digest(t, slotVal);
+        W8 digest = (mode == MODE_PINS_EPOCH)
+            ? epoch_template_digest(t, ltBe)
+            : template_digest(t, slotVal);
 
         if (step == 0u) {
             slotVal = digest;
@@ -663,7 +895,7 @@ void run_template_mode(uvec2 index, uint mode) {
         } else {
             W8 z0W = digest;
             if (p == 0u) {
-                if (!near_top16(nearOff, z0W.w0, z1W.w0) || !near_top32(pos, z0W.w0, z1W.w0)) {
+                if (!near_top18(nearOff, z0W.w0, z1W.w0) || !near_top32(pos, z0W.w0, z1W.w0)) {
                     return;
                 }
             }
@@ -813,7 +1045,7 @@ void run_legacy_subset(uvec2 rank) {
 
     W8 z1W = outer(st);
     uint z0Top = table[39u];
-    if (near_top16(table[12u], z0Top, z1W.w0) && near_top32(0u, z0Top, z1W.w0)) {
+    if (near_top18(table[12u], z0Top, z1W.w0) && near_top32(0u, z0Top, z1W.w0)) {
         W8 z1 = limbs_from_digest(z1W);
         W8 z0 = load_table_w8(32u);
         uint kid = 0u;

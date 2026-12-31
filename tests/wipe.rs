@@ -126,6 +126,69 @@ fn secret_temporaries_are_wiped_before_they_are_freed() {
     );
     // The watch itself sees an unwiped copy.
     assert!(freed_with_secrets(|| drop(std::hint::black_box(derive::opening(&s)))) > 0);
+
+    // Standard Lock v2 (`tags-80-v2`): deriving the vault, checking windows, copying bank/all
+    // scalars, and building signed tables must free zero unwiped scalar copies.
+    let v2_key = VaultKey([11; 32]);
+    let v2_layout = test_lengths::tags_v2();
+    let v2_probe = lygos_qsb::tags_v2::TagsV2Lock::from_key(&v2_key, v2_layout.clone()).unwrap();
+    let v2_s0 = v2_probe.bank_scalars(true)[0];
+    let v2_priv0 = v2_probe.bank_scalars(true)[lygos_qsb::tags_v2::N_SHARED];
+    let v2_priv1 = v2_probe.bank_scalars(false)[lygos_qsb::tags_v2::N_SHARED];
+    drop(v2_probe);
+    let mut v2_sk_msg = [0u8; 40];
+    v2_sk_msg[..32].copy_from_slice(&v2_key.0);
+    v2_sk_msg[32..].copy_from_slice(b"owner_sk");
+    let v2_owner = U256::from_be_bytes(&lygos_qsb::sha256::sha256(&v2_sk_msg)).reduce();
+    for scalar in [v2_s0, v2_priv0, v2_priv1, v2_owner] {
+        watch(&scalar);
+        assert_eq!(
+            freed_with_secrets(|| {
+                let lock =
+                    lygos_qsb::tags_v2::TagsV2Lock::from_key(&v2_key, v2_layout.clone()).unwrap();
+                let b0 = lock.bank_scalars(true);
+                let b1 = lock.bank_scalars(false);
+                let all = lock.all_scalars();
+                drop(Zeroizing::new(predicate::signed_table(&b0)));
+                drop(Zeroizing::new(predicate::signed_table(&b1)));
+                drop(Zeroizing::new(predicate::signed_table(&all)));
+                std::hint::black_box(lock.proven_script_pubkey().unwrap());
+                drop(all);
+                drop(b1);
+                drop(b0);
+                drop(lock);
+            }),
+            0,
+            "tags-80-v2 freed an unwiped copy of its secrets"
+        );
+    }
+
+    // Standard+ Lock (`tags-87`): deriving the vault, checking windows, and building signed tables
+    // must free zero unwiped scalar copies.
+    let t87_key = VaultKey([13; 32]);
+    let t87_layout = test_lengths::tags_87();
+    let t87_probe = lygos_qsb::tags_87::Tags87Lock::from_key(&t87_key, t87_layout.clone()).unwrap();
+    let t87_s0 = t87_probe.scalars()[0];
+    let t87_s_last = t87_probe.scalars()[lygos_qsb::tags_87::N_POOL - 1];
+    drop(t87_probe);
+    let mut t87_sk_msg = [0u8; 40];
+    t87_sk_msg[..32].copy_from_slice(&t87_key.0);
+    t87_sk_msg[32..].copy_from_slice(b"owner_sk");
+    let t87_owner = U256::from_be_bytes(&lygos_qsb::sha256::sha256(&t87_sk_msg)).reduce();
+    for scalar in [t87_s0, t87_s_last, t87_owner] {
+        watch(&scalar);
+        assert_eq!(
+            freed_with_secrets(|| {
+                let lock =
+                    lygos_qsb::tags_87::Tags87Lock::from_key(&t87_key, t87_layout.clone()).unwrap();
+                drop(Zeroizing::new(predicate::signed_table(lock.scalars())));
+                std::hint::black_box(lock.proven_script_pubkey().unwrap());
+                drop(lock);
+            }),
+            0,
+            "tags-87 freed an unwiped copy of its secrets"
+        );
+    }
 }
 
 /// Deriving, proving and dropping a heap-boxed receive lock (`VaultLock::derive_receive`) leaves no
@@ -212,6 +275,221 @@ fn job_bytes_leave_no_copy_of_the_scalars_behind() {
             }),
             0,
             "serializing the job freed a copy of its scalars"
+        );
+    }
+}
+
+/// `tags-80-v2` and `tags-87` jobs (both epoch and nonce), vault derivation (`VaultLock::derive`),
+/// and witness assembly wipe all secret scalars, `owner_sk`, tag openings, and job bytes on drop.
+#[test]
+fn tags_v2_and_tags_87_jobs_and_witness_assembly_wipe_secrets() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, TxOut, Txid};
+    use lygos_qsb::job;
+    use lygos_qsb::kind::{Family, LockKind, VaultLock};
+    use lygos_qsb::spend::{EpochWidth, SearchSeed, SpendMode, SpendTemplate};
+    use lygos_qsb::Network;
+
+    let _one = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut spk = vec![0x00, 0x14];
+    spk.extend([0x33; 20]);
+    let out = TxOut {
+        value: Amount::from_sat(90_000),
+        script_pubkey: ScriptBuf::from_bytes(spk),
+    };
+    let funding = OutPoint {
+        txid: Txid::from_byte_array([0x19; 32]),
+        vout: 0,
+    };
+    let seed = SearchSeed::saved([0x44; 32]);
+    let s21 = [0x61; 32];
+
+    // 1. tags-80-v2 production VaultLock::derive + epoch & nonce jobs
+    let VaultLock::TagsV2(v2_probe) =
+        VaultLock::derive(&s21, Network::Mainnet, LockKind::Tags80V2, 0).unwrap()
+    else {
+        unreachable!()
+    };
+    let v2_tpl_epoch = SpendTemplate::new(Family::Pins, funding, 100_000, vec![out.clone()])
+        .unwrap()
+        .with_mode(SpendMode::TwoLevel)
+        .unwrap()
+        .with_width(EpochWidth::for_kind(LockKind::Tags80V2));
+    let v2_tpl_nonce =
+        SpendTemplate::new(Family::Pins, funding, 100_000, vec![out.clone()]).unwrap();
+    let v2_ep = job::tags_v2_epoch_job(&v2_probe, &v2_tpl_epoch, &seed, 0).unwrap();
+    let v2_keys = [
+        v2_ep.keys[0],
+        v2_ep.keys[v2_ep.keys.len() - 1],
+        v2_probe.bank_scalars(true)[0],
+        v2_probe.bank_scalars(false)[lygos_qsb::tags_v2::N_SHARED],
+    ];
+    drop(v2_ep);
+    drop(v2_probe);
+    for k in v2_keys {
+        watch(&k);
+        assert_eq!(
+            freed_with_secrets(|| {
+                let VaultLock::TagsV2(lock) =
+                    VaultLock::derive(&s21, Network::Mainnet, LockKind::Tags80V2, 0).unwrap()
+                else {
+                    unreachable!()
+                };
+                std::hint::black_box(lock.proven_script_pubkey().unwrap());
+                let j_ep = job::tags_v2_epoch_job(&lock, &v2_tpl_epoch, &seed, 0).unwrap();
+                drop(std::hint::black_box(j_ep.to_bytes()));
+                std::hint::black_box(j_ep.id());
+                drop(j_ep);
+                let j_n = job::tags_v2_nonce_job(&lock, &v2_tpl_nonce, &seed).unwrap();
+                drop(std::hint::black_box(j_n.to_bytes()));
+                std::hint::black_box(j_n.id());
+                drop(j_n);
+                drop(lock);
+            }),
+            0,
+            "tags-80-v2 vault or job bytes freed an unwiped scalar"
+        );
+    }
+
+    // 2. tags-87 production VaultLock::derive + epoch & nonce jobs
+    let VaultLock::Tags87(t87_probe) =
+        VaultLock::derive(&s21, Network::Mainnet, LockKind::Tags87, 0).unwrap()
+    else {
+        unreachable!()
+    };
+    let t87_tpl_epoch = SpendTemplate::new(Family::Pins, funding, 100_000, vec![out.clone()])
+        .unwrap()
+        .with_mode(SpendMode::TwoLevel)
+        .unwrap()
+        .with_width(EpochWidth::for_kind(LockKind::Tags87));
+    let t87_tpl_nonce =
+        SpendTemplate::new(Family::Pins, funding, 100_000, vec![out.clone()]).unwrap();
+    let t87_ep = job::tags_87_epoch_job(&t87_probe, &t87_tpl_epoch, &seed, 0).unwrap();
+    let t87_keys = [
+        t87_ep.keys[0],
+        t87_ep.keys[t87_ep.keys.len() - 1],
+        t87_probe.scalars()[0],
+        t87_probe.scalars()[lygos_qsb::tags_87::N_POOL - 1],
+    ];
+    drop(t87_ep);
+    drop(t87_probe);
+    for k in t87_keys {
+        watch(&k);
+        assert_eq!(
+            freed_with_secrets(|| {
+                let VaultLock::Tags87(lock) =
+                    VaultLock::derive(&s21, Network::Mainnet, LockKind::Tags87, 0).unwrap()
+                else {
+                    unreachable!()
+                };
+                std::hint::black_box(lock.proven_script_pubkey().unwrap());
+                let j_ep = job::tags_87_epoch_job(&lock, &t87_tpl_epoch, &seed, 0).unwrap();
+                drop(std::hint::black_box(j_ep.to_bytes()));
+                std::hint::black_box(j_ep.id());
+                drop(j_ep);
+                let j_n = job::tags_87_nonce_job(&lock, &t87_tpl_nonce, &seed).unwrap();
+                drop(std::hint::black_box(j_n.to_bytes()));
+                std::hint::black_box(j_n.id());
+                drop(j_n);
+                drop(lock);
+            }),
+            0,
+            "tags-87 vault or job bytes freed an unwiped scalar"
+        );
+    }
+
+    // 3. Witness assembly (owner_sk + deferred tag openings) wipes all secret temporaries.
+    let v2_vk = VaultKey([0x71; 32]);
+    let v2_lock =
+        lygos_qsb::tags_v2::TagsV2Lock::from_key(&v2_vk, test_lengths::tags_v2()).unwrap();
+    let v2_fu = lygos_qsb::spend::Funding::unverified(
+        funding,
+        TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: ScriptBuf::from_bytes(v2_lock.public().script_pubkey()),
+        },
+    );
+    let v2_tpl = SpendTemplate::for_kind(LockKind::Tags80V2, &v2_fu, vec![out.clone()])
+        .unwrap()
+        .with_mode(SpendMode::TwoLevel)
+        .unwrap();
+    let v2_base = v2_tpl.tx_with(&[0u8; 32], 0);
+    let v2_found = lygos_qsb::tags_v2::grind(
+        &v2_lock,
+        &v2_base,
+        0,
+        v2_fu.amount(),
+        &[0x55; 32],
+        lygos_qsb::tags_v2::GrindSlot::Mode5LockTime,
+        Some(true),
+        &lygos_qsb::search::Control::new(),
+        2,
+    )
+    .unwrap();
+    let mut v2_sk_msg = [0u8; 40];
+    v2_sk_msg[..32].copy_from_slice(&v2_vk.0);
+    v2_sk_msg[32..].copy_from_slice(b"owner_sk");
+    let v2_owner = U256::from_be_bytes(&lygos_qsb::sha256::sha256(&v2_sk_msg)).reduce();
+    let v2_tag_scalar = v2_lock.bank_scalars(v2_found.sol.branch_if)[v2_found.sol.tags[0]];
+    for secret in [v2_owner, v2_tag_scalar] {
+        watch(&secret);
+        assert_eq!(
+            freed_with_secrets(|| {
+                let w = v2_lock
+                    .assemble_witness(&v2_found.tx, 0, v2_fu.amount(), &v2_found.sol)
+                    .unwrap();
+                drop(std::hint::black_box(w));
+            }),
+            0,
+            "tags-80-v2 witness assembly freed an unwiped secret or tag opening"
+        );
+    }
+
+    let t87_vk = VaultKey([0x73; 32]);
+    let t87_lock =
+        lygos_qsb::tags_87::Tags87Lock::from_key(&t87_vk, test_lengths::tags_87()).unwrap();
+    let t87_fu = lygos_qsb::spend::Funding::unverified(
+        funding,
+        TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: ScriptBuf::from_bytes(t87_lock.public().script_pubkey()),
+        },
+    );
+    let t87_tpl = SpendTemplate::for_kind(LockKind::Tags87, &t87_fu, vec![out])
+        .unwrap()
+        .with_mode(SpendMode::TwoLevel)
+        .unwrap();
+    let t87_base = t87_tpl.tx_with(&[0u8; 32], 0);
+    let t87_found = lygos_qsb::tags_87::grind(
+        &t87_lock,
+        &t87_base,
+        0,
+        t87_fu.amount(),
+        &[0x66; 32],
+        lygos_qsb::tags_v2::GrindSlot::Mode5LockTime,
+        &lygos_qsb::search::Control::new(),
+        2,
+    )
+    .unwrap();
+    let mut t87_sk_msg = [0u8; 40];
+    t87_sk_msg[..32].copy_from_slice(&t87_vk.0);
+    t87_sk_msg[32..].copy_from_slice(b"owner_sk");
+    let t87_owner = U256::from_be_bytes(&lygos_qsb::sha256::sha256(&t87_sk_msg)).reduce();
+    let t87_tag_scalar = t87_lock.scalars()[t87_found.sol.tags[0]];
+    for secret in [t87_owner, t87_tag_scalar] {
+        watch(&secret);
+        assert_eq!(
+            freed_with_secrets(|| {
+                let w = t87_lock
+                    .assemble_witness(&t87_found.tx, 0, t87_fu.amount(), &t87_found.sol)
+                    .unwrap();
+                drop(std::hint::black_box(w));
+            }),
+            0,
+            "tags-87 witness assembly freed an unwiped secret or tag opening"
         );
     }
 }

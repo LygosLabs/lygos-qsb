@@ -73,6 +73,8 @@ fn derive_case(c: &Value) -> (VaultKey, VaultLock) {
             assert_eq!(hex::encode(s.key.to_be_bytes()), c["key"].as_str().unwrap());
             VaultLock::Pins(Box::new(PinsLock::new(l, s).unwrap()))
         }
+        Layout::TagsV2(_) => panic!("v1 vectors do not include tags-v2"),
+        Layout::Tags87(_) => panic!("v1 vectors do not include tags-87"),
     };
     // A real kind's vector through the production path: (SLIP-21 key, network, kind, index) and nothing else.
     if let Ok(kind) = LockKind::from_id(id) {
@@ -110,6 +112,16 @@ fn derivation_and_locks_match_the_independent_vectors() {
                 p.public().script.clone(),
                 p.public().script_pubkey(),
                 p.public().script_hash(),
+            ),
+            VaultLock::TagsV2(v2) => (
+                v2.public().script.clone(),
+                v2.public().script_pubkey(),
+                v2.public().script_hash(),
+            ),
+            VaultLock::Tags87(v) => (
+                v.public().script.clone(),
+                v.public().script_pubkey(),
+                v.public().script_hash(),
             ),
         };
         assert_eq!(
@@ -202,6 +214,8 @@ fn spends_match_espresso_byte_for_byte() {
                 assert!(signed.vsize() as u64 <= p.public().spend_vsize(&scripts));
                 signed
             }
+            VaultLock::TagsV2(_) => panic!("v1 vectors do not include tags-v2"),
+            VaultLock::Tags87(_) => panic!("v1 vectors do not include tags-87"),
         };
         assert_eq!(hex::encode(serialize(&signed)), s["tx"].as_str().unwrap());
         assert_eq!(
@@ -463,4 +477,337 @@ fn receive_derivation_refuses_unsupported_kinds_and_out_of_range_indices() {
             QsbError::IndexRange(bad)
         );
     }
+}
+
+/// Deterministic derivation, script-body, and spend vectors for `tags-80-v2` (both bank 0 / IF
+/// and bank 1 / ELSE) and `tags-87`, plus explicit epoch-width and receive-v1 boundary checks.
+#[cfg(all(feature = "search", not(target_arch = "wasm32")))]
+#[test]
+fn tags_v2_and_tags_87_deterministic_derivation_scripts_and_spends() {
+    use bitcoin::hashes::Hash;
+    use lygos_qsb::proven;
+    use lygos_qsb::search::{self, Control, Options, Outcome};
+    use lygos_qsb::spend::{EpochWidth, SpendMode};
+    use lygos_qsb::tags_87::Tags87Lock;
+    use lygos_qsb::tags_v2::{GrindSlot, TagsV2Lock};
+
+    // 1. Epoch widths and receive-v1 boundary.
+    assert_eq!(EpochWidth::for_kind(LockKind::Tags80V2), EpochWidth::Bits24);
+    assert_eq!(EpochWidth::for_kind(LockKind::Tags87), EpochWidth::Bits28);
+    assert!(!LockKind::Tags80V2.supports_receive());
+    assert!(!LockKind::Tags87.supports_receive());
+
+    // 2. Deterministic production derivation & Lean body embedding.
+    let v = vectors();
+    let seed = hex::decode(v["derivation"][1]["seed"].as_str().unwrap()).unwrap();
+    let s21 = derive::slip21_key(&seed);
+
+    assert_eq!(
+        derive::vault_label(Network::Mainnet, LockKind::Tags80V2, 0).unwrap(),
+        "pqsb/mainnet/tags-v2/80/v1/vault/0"
+    );
+    assert_eq!(
+        derive::vault_label(Network::Mainnet, LockKind::Tags87, 0).unwrap(),
+        "pqsb/mainnet/tags-87/87/v1/vault/0"
+    );
+
+    let v2_vk = derive::vault_key(&s21, Network::Mainnet, LockKind::Tags80V2, 0).unwrap();
+    let VaultLock::TagsV2(v2_prod) =
+        VaultLock::derive(&s21, Network::Mainnet, LockKind::Tags80V2, 0).unwrap()
+    else {
+        panic!("expected TagsV2");
+    };
+    assert_eq!(v2_prod.public().script.len(), 3_592);
+    assert_eq!(
+        v2_prod.proven_script_pubkey().unwrap().as_slice(),
+        v2_prod.public().script_pubkey().as_slice()
+    );
+    let v2_body_start = 35 + 1 + 41 * 21 + 1 + 41 * 21 + 1 + 73 * 21;
+    assert_eq!(
+        &v2_prod.public().script[v2_body_start..v2_body_start + 282],
+        &proven::TAGS80V2_BODY[..]
+    );
+    // Re-derivation is byte-identical.
+    let VaultLock::TagsV2(v2_prod_again) =
+        VaultLock::derive(&s21, Network::Mainnet, LockKind::Tags80V2, 0).unwrap()
+    else {
+        panic!("expected TagsV2");
+    };
+    assert_eq!(v2_prod.public().script, v2_prod_again.public().script);
+    assert_eq!(
+        hex::encode(v2_vk.0),
+        hex::encode(
+            derive::vault_key(&s21, Network::Mainnet, LockKind::Tags80V2, 0)
+                .unwrap()
+                .0
+        )
+    );
+
+    let t87_vk = derive::vault_key(&s21, Network::Mainnet, LockKind::Tags87, 0).unwrap();
+    let VaultLock::Tags87(t87_prod) =
+        VaultLock::derive(&s21, Network::Mainnet, LockKind::Tags87, 0).unwrap()
+    else {
+        panic!("expected Tags87");
+    };
+    assert_eq!(t87_prod.public().script.len(), 2_103);
+    assert_eq!(
+        t87_prod.proven_script_pubkey().unwrap().as_slice(),
+        t87_prod.public().script_pubkey().as_slice()
+    );
+    let t87_body_start = 35 + 84 * 21;
+    assert_eq!(
+        &t87_prod.public().script[t87_body_start..t87_body_start + 286],
+        &proven::TAGS87_BODY[..]
+    );
+    let VaultLock::Tags87(t87_prod_again) =
+        VaultLock::derive(&s21, Network::Mainnet, LockKind::Tags87, 0).unwrap()
+    else {
+        panic!("expected Tags87");
+    };
+    assert_eq!(t87_prod.public().script, t87_prod_again.public().script);
+    assert_eq!(
+        hex::encode(t87_vk.0),
+        hex::encode(
+            derive::vault_key(&s21, Network::Mainnet, LockKind::Tags87, 0)
+                .unwrap()
+                .0
+        )
+    );
+
+    // 3. Deterministic spends for tags-80-v2 (both bank 0 / IF and bank 1 / ELSE) and tags-87.
+    let dest = TxOut {
+        value: Amount::from_sat(490_000),
+        script_pubkey: ScriptBuf::from_bytes([0x00, 0x14].into_iter().chain([0x42; 20]).collect()),
+    };
+    let dest_scripts: [&[u8]; 1] = [dest.script_pubkey.as_bytes()];
+
+    // tags-80-v2 bank 0 (IF) and bank 1 (ELSE)
+    let v2_lock = TagsV2Lock::from_key(&VaultKey([0xa1; 32]), test_lengths::tags_v2()).unwrap();
+    let v2_spk = v2_lock.public().script_pubkey();
+    let v2_funding = Funding::unverified(
+        OutPoint {
+            txid: Txid::from_byte_array([0x51; 32]),
+            vout: 0,
+        },
+        TxOut {
+            value: Amount::from_sat(500_000),
+            script_pubkey: ScriptBuf::from_bytes(v2_spk.clone()),
+        },
+    );
+    let v2_tpl = SpendTemplate::for_kind(LockKind::Tags80V2, &v2_funding, vec![dest.clone()])
+        .unwrap()
+        .with_mode(SpendMode::TwoLevel)
+        .unwrap();
+    assert_eq!(v2_tpl.width(), EpochWidth::Bits24);
+    let v2_base = v2_tpl.tx_with(&[0u8; 32], 0);
+    let v2_seed = [0x31u8; 32];
+    let mut v2_txids = Vec::new();
+    for branch_if in [true, false] {
+        let found = lygos_qsb::tags_v2::grind(
+            &v2_lock,
+            &v2_base,
+            0,
+            v2_funding.amount(),
+            &v2_seed,
+            GrindSlot::Mode5LockTime,
+            Some(branch_if),
+            &Control::new(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(found.sol.branch_if, branch_if);
+        assert_eq!(
+            found.tx,
+            v2_tpl.tx_at(&SearchSeed::saved(v2_seed), found.k),
+            "tags-80-v2 bank {branch_if} tx must match SpendTemplate::tx_at"
+        );
+        let signed = v2_lock
+            .assemble_as(&found.tx, &v2_funding, &found.sol, SpendMode::TwoLevel)
+            .unwrap();
+        gate::verify_tags_v2_as(v2_lock.public(), &v2_funding, &signed, SpendMode::TwoLevel)
+            .unwrap();
+        let picks: Vec<(usize, i8)> = found.sol.entries.into_iter().zip(found.sol.signs).collect();
+        assert!(gate::tags_v2_discloses_picks(
+            &v2_lock.public().layout,
+            &signed,
+            v2_funding.amount(),
+            &picks,
+            branch_if,
+        ));
+        assert!(
+            signed.vsize() as u64 <= v2_lock.public().spend_vsize(&dest_scripts),
+            "tags-80-v2 vsize bound exceeded"
+        );
+        bitcoinconsensus::verify_with_flags(
+            &v2_spk,
+            v2_funding.amount(),
+            &serialize(&signed),
+            None,
+            0,
+            bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
+        )
+        .unwrap();
+        v2_txids.push((
+            found.k,
+            found.sol.entries,
+            signed.compute_txid().to_string(),
+            signed.compute_wtxid().to_string(),
+        ));
+    }
+    assert_ne!(
+        v2_txids[0].3, v2_txids[1].3,
+        "bank 0 and bank 1 signed witnesses (wtxid) must be distinct"
+    );
+    // Both spends open at least one private entry (>= N_SHARED) whose bank-0 and bank-1
+    // commitments differ, proving the IF and ELSE branches exercise distinct private pools.
+    assert!(
+        v2_txids[0]
+            .1
+            .iter()
+            .any(|&e| e >= lygos_qsb::tags_v2::N_SHARED)
+            && v2_txids[1]
+                .1
+                .iter()
+                .any(|&e| e >= lygos_qsb::tags_v2::N_SHARED),
+        "both bank 0 and bank 1 spends must open a private entry"
+    );
+
+    // tags-87: grind + search::tags_87 exact agreement
+    let t87_lock = Tags87Lock::from_key(&VaultKey([0xa2; 32]), test_lengths::tags_87()).unwrap();
+    let t87_spk = t87_lock.public().script_pubkey();
+    let t87_funding = Funding::unverified(
+        OutPoint {
+            txid: Txid::from_byte_array([0x52; 32]),
+            vout: 1,
+        },
+        TxOut {
+            value: Amount::from_sat(500_000),
+            script_pubkey: ScriptBuf::from_bytes(t87_spk.clone()),
+        },
+    );
+    let t87_tpl = SpendTemplate::for_kind(LockKind::Tags87, &t87_funding, vec![dest.clone()])
+        .unwrap()
+        .with_mode(SpendMode::TwoLevel)
+        .unwrap();
+    assert_eq!(t87_tpl.width(), EpochWidth::Bits28);
+    let t87_seed = [0x32u8; 32];
+    let t87_base = t87_tpl.tx_with(&[0u8; 32], 0);
+    let t87_found = lygos_qsb::tags_87::grind(
+        &t87_lock,
+        &t87_base,
+        0,
+        t87_funding.amount(),
+        &t87_seed,
+        GrindSlot::Mode5LockTime,
+        &Control::new(),
+        1,
+    )
+    .unwrap();
+    let Outcome::Found(t87_searched) = search::tags_87(
+        &t87_lock,
+        &t87_tpl,
+        &SearchSeed::saved(t87_seed),
+        None,
+        &Control::new(),
+        &Options {
+            threads: 2,
+            nonce_batch: 65_536,
+            subset_batch: 65_536,
+            max_nonces: 1 << 22,
+        },
+    )
+    .unwrap() else {
+        panic!("expected search::tags_87 to find a spend");
+    };
+    assert_eq!(t87_searched.k, t87_found.k);
+    assert_eq!(t87_searched.sol, t87_found.sol);
+    assert_eq!(t87_searched.tx, t87_found.tx);
+    let t87_signed = t87_lock
+        .assemble_as(
+            &t87_found.tx,
+            &t87_funding,
+            &t87_found.sol,
+            SpendMode::TwoLevel,
+        )
+        .unwrap();
+    gate::verify_tags_87_as(
+        t87_lock.public(),
+        &t87_funding,
+        &t87_signed,
+        SpendMode::TwoLevel,
+    )
+    .unwrap();
+    let t87_picks: Vec<(usize, i8)> = t87_found
+        .sol
+        .entries
+        .into_iter()
+        .zip(t87_found.sol.signs)
+        .collect();
+    assert!(gate::tags_87_discloses_picks(
+        &t87_lock.public().layout,
+        &t87_signed,
+        t87_funding.amount(),
+        &t87_picks,
+    ));
+    assert!(
+        t87_signed.vsize() as u64 <= t87_lock.public().spend_vsize(&dest_scripts),
+        "tags-87 vsize bound exceeded"
+    );
+    bitcoinconsensus::verify_with_flags(
+        &t87_spk,
+        t87_funding.amount(),
+        &serialize(&t87_signed),
+        None,
+        0,
+        bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
+    )
+    .unwrap();
+    assert_eq!(
+        hex::encode(v2_vk.0),
+        "5011d5735d9d36995133c26d3f911d198f5e7450a14579d8eeeb7fcc8efae18d"
+    );
+    assert_eq!(
+        hex::encode(v2_prod.public().script_pubkey()),
+        "00205cedc44e9e3db1b5464081b92877196d44fbd052756cc82226df97bc5ad38d17"
+    );
+    assert_eq!(
+        v2_prod.public().script_hash(),
+        "8c064d15476a56b18436e6969d366d54049ac2cf9be08ed44996f46589542cb8"
+    );
+    assert_eq!(
+        hex::encode(t87_vk.0),
+        "4b21a94e7b39dbc2a1faa0eed1b416c860631f38a56bc3b69ac1e1f01cd9e653"
+    );
+    assert_eq!(
+        hex::encode(t87_prod.public().script_pubkey()),
+        "002011f29e7686d6d5e4d3d1278b789740a0892536628198245426f591bdd0ba6a6c"
+    );
+    assert_eq!(
+        t87_prod.public().script_hash(),
+        "98d750b63ec7c2b24e2f3683f5ab4f38a8010553914d68f20203dcb9a62df239"
+    );
+    assert_eq!(
+        v2_txids[0],
+        (
+            7,
+            [71, 103, 23, 45, 59, 16, 72, 88],
+            "252a65247e375f1aeb7db63332d96a40eae43140cb2380254d455bc9bf30ad7c".to_string(),
+            "2b9a45020cb1025a35c9ca5f8e389fcae9fad5d411416fefbdc7fdc354d39971".to_string(),
+        )
+    );
+    assert_eq!(
+        v2_txids[1],
+        (
+            7,
+            [71, 103, 23, 45, 59, 16, 72, 88],
+            "252a65247e375f1aeb7db63332d96a40eae43140cb2380254d455bc9bf30ad7c".to_string(),
+            "f176b7cd5db73388282f43f4d61adeb1b0b02c5a4e57f5a07864e6887a5ad6e7".to_string(),
+        )
+    );
+    assert_eq!(t87_found.k, 65_376);
+    assert_eq!(t87_found.sol.entries, [1, 25, 4, 81, 10, 22, 74, 76, 49]);
+    assert_eq!(
+        t87_signed.compute_txid().to_string(),
+        "7d4e36e5a7163ec6f1d72795e7fe932a8ca2d5ab1913d8ca42600486582f71b3"
+    );
 }

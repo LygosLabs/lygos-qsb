@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::legacy::LegacyLock;
 use crate::pins::PinsLock;
+use crate::tags_87::Tags87Lock;
+use crate::tags_v2::TagsV2Lock;
 use crate::{Network, QsbError};
 
 /// The script family a kind's lock belongs to.
@@ -39,18 +41,30 @@ pub enum LockKind {
     #[serde(rename = "mpins-80-dev")]
     Mpins80Dev,
     /// `tags-80`: SegWit P2WSH PQSB with tags over groups at level 80, Espresso's `qsb2/p2wsh_tags.py` (PR #36,
-    /// 7f04250), layout `AllBlCllllf 422` over 113 commitments: the lock new SegWit vaults use. See `crate::tags`.
+    /// 7f04250), layout `AllBlCllllf 422` over 113 commitments. See `crate::tags`.
     #[serde(rename = "tags-80")]
     Tags80,
+    /// `tags-80-v2`: Standard Lock v2 (`opt-v2-57-58-d5d6`), dual-bank `N=114, K=41`, star-topology `(D_i, D_8)` +
+    /// `OP_SIZE OP_PICK` + `OP_12 OP_CHECKMULTISIGVERIFY`, deferred `g=4` `[2, 2+1, 2, f]`, `3,592 B / 201 ops`,
+    /// `2^-79.725` unconditional all-16-key (`2^-79.999` matched-key) forgery bound. See `crate::tags_v2`.
+    #[serde(rename = "tags-80-v2")]
+    Tags80V2,
+    /// `tags-87`: Standard+ Lock (`opt-87-1b-n84-d6d0`), single-bank `N=84`, star-topology `(D_i, D_9)` +
+    /// `OP_SIZE OP_PICK` + `OP_15 OP_CHECKMULTISIGVERIFY`, deferred `g=5` `[P2, F3sf, F21, F1]`, `2,103 B / 201 ops`,
+    /// `2^-82.183` unconditional all-18-key peeling (`2^-86.994` matched-key) forgery bound. See `crate::tags_87`.
+    #[serde(rename = "tags-87")]
+    Tags87,
 }
 
 impl LockKind {
     /// Every kind.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::Legacy124,
         Self::Pins80,
         Self::Mpins80Dev,
         Self::Tags80,
+        Self::Tags80V2,
+        Self::Tags87,
     ];
 
     /// The id: `<family>-<level>`.
@@ -60,6 +74,8 @@ impl LockKind {
             Self::Pins80 => "pins-80",
             Self::Mpins80Dev => "mpins-80-dev",
             Self::Tags80 => "tags-80",
+            Self::Tags80V2 => "tags-80-v2",
+            Self::Tags87 => "tags-87",
         }
     }
 
@@ -78,14 +94,23 @@ impl LockKind {
     pub fn family(self) -> Family {
         match self {
             Self::Legacy124 => Family::Legacy,
-            Self::Pins80 | Self::Mpins80Dev | Self::Tags80 => Family::Pins,
+            Self::Pins80 | Self::Mpins80Dev | Self::Tags80 | Self::Tags80V2 | Self::Tags87 => {
+                Family::Pins
+            }
         }
     }
 
-    /// Whether this kind can make a receive vault (derivation spec, section 2.1): Standard (`tags-80`) only. Legacy
-    /// (`legacy-124`) has no Bitcoin address, and retired SegWit kinds (`pins-80`, `mpins-80-dev`) make no new vaults.
+    /// Whether this kind can make a receive vault (derivation spec v1, section 2.1): Standard (`tags-80`) only.
+    /// Legacy (`legacy-124`) has no Bitcoin address, retired SegWit kinds (`pins-80`, `mpins-80-dev`) make no new
+    /// vaults, and `tags-80-v2` / `tags-87` are explicitly refused under receive-v1 until a dedicated receive spec
+    /// defines their receive branch.
     pub fn supports_receive(self) -> bool {
-        matches!(self, Self::Tags80)
+        match self {
+            Self::Tags80 => true,
+            Self::Legacy124 | Self::Pins80 | Self::Mpins80Dev | Self::Tags80V2 | Self::Tags87 => {
+                false
+            }
+        }
     }
 
     /// The layout.
@@ -127,6 +152,10 @@ impl LockKind {
                 pins: crate::tags::GROUPS,
                 rule: PinRule::Tags,
             }),
+            // Standard Lock v2 (`opt-v2-57-58-d5d6`): dual-bank N=114, K=41, deferred g=4, star-topology.
+            Self::Tags80V2 => Layout::TagsV2(TagsV2Layout::opt_v2()),
+            // Standard+ Lock (`opt-87-1b-n84-d6d0`): single-bank N=84, deferred g=5, star-topology.
+            Self::Tags87 => Layout::Tags87(Tags87Layout::prod()),
         }
     }
 }
@@ -183,6 +212,20 @@ impl LockKind {
                 crate::pins::PinsPublic::for_kind(self, stand_ins(layout.n), [2; 33])?
                     .spend_vsize_with(output_scripts, nonce_script_len)
             }
+            Layout::TagsV2(layout) => {
+                let shared = stand_ins(layout.shared_count());
+                let bank0 = stand_ins(layout.k_private);
+                let bank1 = stand_ins(layout.k_private);
+                crate::tags_v2::TagsV2Public::for_layout(
+                    layout, shared, bank0, bank1, [2; 33], &[1; 32],
+                )?
+                .spend_vsize_with(output_scripts, nonce_script_len)
+            }
+            Layout::Tags87(layout) => {
+                let coms = stand_ins(crate::tags_87::N_POOL);
+                crate::tags_87::Tags87Public::for_layout(layout, coms, [2; 33], &[1; 32])?
+                    .spend_vsize_with(output_scripts, nonce_script_len)
+            }
         })
     }
 }
@@ -202,6 +245,10 @@ pub enum VaultLock {
     Legacy(Box<LegacyLock>),
     /// A pins kind.
     Pins(Box<PinsLock>),
+    /// Standard Lock v2 (`tags-80-v2`).
+    TagsV2(Box<TagsV2Lock>),
+    /// Standard+ Lock (`tags-87`).
+    Tags87(Box<Tags87Lock>),
 }
 
 impl VaultLock {
@@ -212,32 +259,49 @@ impl VaultLock {
         kind: LockKind,
         index: u32,
     ) -> Result<Self, QsbError> {
-        Ok(match kind.family() {
-            Family::Legacy => {
+        Ok(match kind {
+            LockKind::Legacy124 => {
                 Self::Legacy(Box::new(LegacyLock::derive(slip21, network, kind, index)?))
             }
-            Family::Pins => Self::Pins(Box::new(PinsLock::derive(slip21, network, kind, index)?)),
+            LockKind::Pins80 | LockKind::Mpins80Dev | LockKind::Tags80 => {
+                Self::Pins(Box::new(PinsLock::derive(slip21, network, kind, index)?))
+            }
+            LockKind::Tags80V2 => {
+                Self::TagsV2(Box::new(TagsV2Lock::derive(slip21, network, index)?))
+            }
+            LockKind::Tags87 => Self::Tags87(Box::new(Tags87Lock::derive(slip21, network, index)?)),
         })
     }
 
     /// Receive vault `index` of `kind` from the wallet's SLIP-21 key. Standard (`tags-80`) only; refuses any kind
-    /// where [`LockKind::supports_receive`] is false.
+    /// where [`LockKind::supports_receive`] is false (including `tags-80-v2` and `tags-87`).
     pub fn derive_receive(
         slip21: &[u8; 32],
         network: Network,
         kind: LockKind,
         index: u32,
     ) -> Result<Self, QsbError> {
-        Ok(Self::Pins(Box::new(PinsLock::derive_receive(
-            slip21, network, kind, index,
-        )?)))
+        match kind {
+            LockKind::Tags80 => Ok(Self::Pins(Box::new(PinsLock::derive_receive(
+                slip21, network, kind, index,
+            )?))),
+            LockKind::Legacy124
+            | LockKind::Pins80
+            | LockKind::Mpins80Dev
+            | LockKind::Tags80V2
+            | LockKind::Tags87 => Err(QsbError::Setup(format!(
+                "{kind} does not support receive vaults"
+            ))),
+        }
     }
 
-    /// The funding output's scriptPubKey: the bare script for legacy, `0020 <sha256(script)>` for pins.
+    /// The funding output's scriptPubKey: the bare script for legacy, `0020 <sha256(script)>` for SegWit kinds.
     pub fn script_pubkey(&self) -> Vec<u8> {
         match self {
             Self::Legacy(l) => l.public().script.clone(),
             Self::Pins(p) => p.public().script_pubkey(),
+            Self::TagsV2(v2) => v2.public().script_pubkey(),
+            Self::Tags87(v) => v.public().script_pubkey(),
         }
     }
 
@@ -246,17 +310,22 @@ impl VaultLock {
         match self {
             Self::Legacy(l) => l.public().script_hash(),
             Self::Pins(p) => p.public().script_hash(),
+            Self::TagsV2(v2) => v2.public().script_hash(),
+            Self::Tags87(v) => v.public().script_hash(),
         }
     }
 
     /// The scriptPubKey a funding may pay, checked before anything is built or signed: for a SegWit vault the proven
     /// script rebuilt from the lock's own commitments and key, compared byte for byte with the witness script and its
-    /// P2WSH output ([`PinsLock::proven_script_pubkey`]); a kind with no proven script (`mpins-80-dev`) is refused.
-    /// Legacy has no Lean script here and pays its bare script as before.
+    /// P2WSH output ([`PinsLock::proven_script_pubkey`], [`TagsV2Lock::proven_script_pubkey`],
+    /// [`Tags87Lock::proven_script_pubkey`]); a kind with no proven script (`mpins-80-dev`) is refused. Legacy pays
+    /// its own bare script.
     pub fn funding_script_pubkey(&self) -> Result<Vec<u8>, QsbError> {
         match self {
             Self::Legacy(l) => Ok(l.public().script.clone()),
             Self::Pins(p) => p.proven_script_pubkey().map(|spk| spk.to_vec()),
+            Self::TagsV2(v2) => v2.proven_script_pubkey().map(|spk| spk.to_vec()),
+            Self::Tags87(v) => v.proven_script_pubkey().map(|spk| spk.to_vec()),
         }
     }
 }
@@ -344,6 +413,132 @@ impl PinsLayout {
     }
 }
 
+/// Standard Lock v2 (`tags-80-v2`, `opt-v2-57-58-d5d6`) layout parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagsV2Layout {
+    /// The family's word in the derivation label (`"tags-v2"`).
+    pub kind_label: &'static str,
+    /// The level's word in the derivation label (`"80"`, or `"test"` in test builds).
+    pub level: &'static str,
+    /// Exact DER lengths `d_0 .. d_7` for Gates `0..7`.
+    pub d: [u8; crate::tags_v2::H_GATES],
+    /// Private commitments per bank (`K = 41`).
+    pub k_private: usize,
+    /// Trailing truthy push size in bytes (`17` = `PUSH(16)`).
+    pub pad_bytes: usize,
+    /// Sighash byte committed in PQSB openings (`0x01` or `0x81`).
+    pub sighash_type: u8,
+}
+
+impl TagsV2Layout {
+    /// Production `opt-v2-57-58-d5d6` (`3,592 B`, `201 ops`, `80.0`-bit, `SIGHASH_ALL`).
+    pub const fn opt_v2() -> Self {
+        Self {
+            kind_label: "tags-v2",
+            level: "80",
+            d: crate::tags_v2::LIMITS,
+            k_private: crate::tags_v2::K_PRIVATE,
+            pad_bytes: crate::tags_v2::PAD_BYTES,
+            sighash_type: crate::tx::SIGHASH_ALL,
+        }
+    }
+
+    /// `opt-v2-57-58-d5d6` with `SIGHASH_ALL | ANYONECANPAY` (`0x81`) for `O(k)` multi-input consolidation.
+    pub const fn opt_v2_anyonecanpay() -> Self {
+        Self {
+            sighash_type: crate::tags_v2::SIGHASH_ALL_ANYONECANPAY,
+            ..Self::opt_v2()
+        }
+    }
+
+    /// Number of shared commitments (`N - K = 73`).
+    pub const fn shared_count(&self) -> usize {
+        crate::tags_v2::N_POOL.saturating_sub(self.k_private)
+    }
+
+    /// Tightest gate index evaluated in the hot loop alongside Hub `D_8`.
+    pub fn tight_gate(&self) -> usize {
+        if self.d[crate::tags_v2::TIGHT_GATE] <= *self.d.iter().min().unwrap_or(&59) {
+            crate::tags_v2::TIGHT_GATE
+        } else {
+            self.d
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &v)| v)
+                .map_or(crate::tags_v2::TIGHT_GATE, |(i, _)| i)
+        }
+    }
+
+    /// Secondary tight gate (e.g. `d = 58` at `D_6`), checked before computing the remaining 6 digests.
+    pub fn second_gate(&self) -> Option<usize> {
+        let tg = self.tight_gate();
+        if tg != crate::tags_v2::SECOND_GATE && self.d[crate::tags_v2::SECOND_GATE] < 59 {
+            Some(crate::tags_v2::SECOND_GATE)
+        } else {
+            None
+        }
+    }
+}
+
+/// Standard+ Lock (`tags-87`, `opt-87-1b-n84-d6d0`) layout parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tags87Layout {
+    /// The family's word in the derivation label (`"tags-87"`).
+    pub kind_label: &'static str,
+    /// The level's word in the derivation label (`"87"`, or `"test"` in test builds).
+    pub level: &'static str,
+    /// Exact DER lengths `d_0 .. d_8` for Gates `0..8`.
+    pub d: [u8; crate::tags_87::H_GATES],
+    /// Trailing truthy push size in bytes (`18` = `PUSH(17)`).
+    pub pad_bytes: usize,
+    /// Sighash byte committed in PQSB openings (`0x01` or `0x81`).
+    pub sighash_type: u8,
+}
+
+impl Tags87Layout {
+    /// Production `tags-87` (`2,103 B`, `201 ops`, `87.05`-bit PQ, `mu = 1`, `SIGHASH_ALL`).
+    pub const fn prod() -> Self {
+        Self {
+            kind_label: "tags-87",
+            level: "87",
+            d: crate::tags_87::LIMITS,
+            pad_bytes: crate::tags_87::PAD_BYTES,
+            sighash_type: crate::tx::SIGHASH_ALL,
+        }
+    }
+
+    /// Production `tags-87` with `SIGHASH_ALL | ANYONECANPAY` (`0x81`) for `O(k)` multi-input consolidation.
+    pub const fn prod_anyonecanpay() -> Self {
+        Self {
+            sighash_type: crate::tags_v2::SIGHASH_ALL_ANYONECANPAY,
+            ..Self::prod()
+        }
+    }
+
+    /// Tightest gate index evaluated in the hot loop alongside Hub `D_9` (`D_6` at `244 B`, `mod 64 = 52`).
+    pub fn tight_gate(&self) -> usize {
+        if self.d[crate::tags_87::TIGHT_GATE] <= *self.d.iter().min().unwrap_or(&59) {
+            crate::tags_87::TIGHT_GATE
+        } else {
+            self.d
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &v)| v)
+                .map_or(crate::tags_87::TIGHT_GATE, |(i, _)| i)
+        }
+    }
+
+    /// Secondary tight gate (`D_0` at `d = 58`), checked before computing the remaining 7 digests.
+    pub fn second_gate(&self) -> Option<usize> {
+        let tg = self.tight_gate();
+        if tg != crate::tags_87::SECOND_GATE && self.d[crate::tags_87::SECOND_GATE] < 59 {
+            Some(crate::tags_87::SECOND_GATE)
+        } else {
+            None
+        }
+    }
+}
+
 /// A kind's layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Layout {
@@ -351,6 +546,10 @@ pub enum Layout {
     Legacy(LegacyLayout),
     /// SegWit PQSB with pins.
     Pins(PinsLayout),
+    /// Standard Lock v2 (`tags-80-v2`).
+    TagsV2(TagsV2Layout),
+    /// Standard+ Lock (`tags-87`).
+    Tags87(Tags87Layout),
 }
 
 impl Layout {
@@ -359,6 +558,8 @@ impl Layout {
         match self {
             Self::Legacy(l) => (l.kind_label, l.level),
             Self::Pins(p) => (p.kind_label, p.level),
+            Self::TagsV2(v) => (v.kind_label, v.level),
+            Self::Tags87(v) => (v.kind_label, v.level),
         }
     }
 }
@@ -368,7 +569,7 @@ impl Layout {
 /// production build enables.
 #[cfg(any(test, feature = "test-lengths"))]
 pub mod test_lengths {
-    use super::{LegacyLayout, PinRule, PinsLayout};
+    use super::{LegacyLayout, PinRule, PinsLayout, Tags87Layout, TagsV2Layout};
 
     /// Legacy 124's sizes, every T at 59 bytes.
     pub fn legacy() -> LegacyLayout {
@@ -437,6 +638,25 @@ pub mod test_lengths {
     pub fn tags_with(d: Vec<u8>) -> PinsLayout {
         PinsLayout { d, ..tags() }
     }
+
+    /// Standard Lock v2 (`tags-80-v2`) at test lengths: every T at 59 bytes (`3,592 B / 201 ops`).
+    pub fn tags_v2() -> TagsV2Layout {
+        TagsV2Layout {
+            level: "test",
+            d: [59; crate::tags_v2::H_GATES],
+            ..TagsV2Layout::opt_v2()
+        }
+    }
+
+    /// Standard+ Lock (`tags-87`) at test lengths: `d = [58, 59, 59, 59, 59, 59, 59, 59, 59]`
+    /// (`2,103 B / 201 ops`, zero `[64..=73]` dead-zone hits, `~30k` tries / `< 1 ms` on CPU).
+    pub fn tags_87() -> Tags87Layout {
+        Tags87Layout {
+            level: "test",
+            d: [58, 59, 59, 59, 59, 59, 59, 59, 59],
+            ..Tags87Layout::prod()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -474,6 +694,8 @@ mod tests {
                     let derived = match &lock {
                         VaultLock::Legacy(l) => l.public().spend_size(&outputs),
                         VaultLock::Pins(p) => p.public().spend_vsize(&outputs),
+                        VaultLock::TagsV2(v2) => v2.public().spend_vsize(&outputs),
+                        VaultLock::Tags87(v) => v.public().spend_vsize(&outputs),
                     };
                     assert_eq!(
                         kind.spend_vsize_bound(&outputs).unwrap(),

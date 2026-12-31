@@ -21,7 +21,7 @@ use std::time::Instant;
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, ScriptBuf, Transaction, TxOut};
-use lygos_qsb::kind::{Family, LockKind, VaultLock};
+use lygos_qsb::kind::{LockKind, VaultLock};
 use lygos_qsb::search::{self, Control, Options, Outcome};
 use lygos_qsb::sha256::{self, sha256};
 use lygos_qsb::spend::{Funding, SearchSeed, SpendMode, SpendTemplate};
@@ -42,15 +42,15 @@ fn fund(spk: &[u8]) -> Result<Funding, QsbError> {
     Funding::from_tx(&tx, 0)
 }
 
-/// One P2WPKH payment of 90,000 sats from the funding.
-fn template(family: Family, funding: &Funding) -> Result<SpendTemplate, QsbError> {
+/// One P2WPKH payment of 90,000 sats from the funding, using `kind`'s family and epoch width.
+fn template(kind: LockKind, funding: &Funding) -> Result<SpendTemplate, QsbError> {
     let mut spk = vec![0x00, 0x14];
     spk.extend([0x22; 20]);
     let out = TxOut {
         value: Amount::from_sat(90_000),
         script_pubkey: ScriptBuf::from_bytes(spk),
     };
-    SpendTemplate::for_funding(family, funding, vec![out])
+    SpendTemplate::for_kind(kind, funding, vec![out])
 }
 
 struct Run {
@@ -92,7 +92,7 @@ fn one(kind: LockKind, run: u64, opts: &Options) -> Result<Run, QsbError> {
     let k = match vault(kind)? {
         VaultLock::Legacy(lock) => {
             let funding = fund(&lock.public().script)?;
-            let tpl = template(Family::Legacy, &funding)?;
+            let tpl = template(kind, &funding)?;
             let Outcome::Found(f) = search::legacy(&lock, &tpl, &seed, None, &control, opts)?
             else {
                 return Err(QsbError::Job("cancelled".into()));
@@ -103,12 +103,34 @@ fn one(kind: LockKind, run: u64, opts: &Options) -> Result<Run, QsbError> {
         }
         VaultLock::Pins(lock) => {
             let funding = fund(&lock.public().script_pubkey())?;
-            let tpl = template(Family::Pins, &funding)?;
+            let tpl = template(kind, &funding)?;
             let Outcome::Found(f) = search::pins(&lock, &tpl, &seed, None, &control, opts)? else {
                 return Err(QsbError::Job("cancelled".into()));
             };
             let signed = lock.assemble(&f.tx, &funding, &f.sol)?;
             gate::verify_pins(lock.public(), &funding, &signed)?;
+            f.k
+        }
+        VaultLock::TagsV2(lock) => {
+            let funding = fund(&lock.public().script_pubkey())?;
+            let tpl = template(kind, &funding)?;
+            let Outcome::Found(f) = search::tags_v2(&lock, &tpl, &seed, None, &control, opts)?
+            else {
+                return Err(QsbError::Job("cancelled".into()));
+            };
+            let signed = lock.assemble(&f.tx, &funding, &f.sol)?;
+            gate::verify_tags_v2(lock.public(), &funding, &signed)?;
+            f.k
+        }
+        VaultLock::Tags87(lock) => {
+            let funding = fund(&lock.public().script_pubkey())?;
+            let tpl = template(kind, &funding)?;
+            let Outcome::Found(f) = search::tags_87(&lock, &tpl, &seed, None, &control, opts)?
+            else {
+                return Err(QsbError::Job("cancelled".into()));
+            };
+            let signed = lock.assemble(&f.tx, &funding, &f.sol)?;
+            gate::verify_tags_87(lock.public(), &funding, &signed)?;
             f.k
         }
     };
@@ -127,13 +149,16 @@ fn rates(opts: &Options) -> Result<(), QsbError> {
     let VaultLock::Pins(pins) = vault(LockKind::Pins80)? else {
         return Err(QsbError::Job("pins-80".into()));
     };
-    let tpl = template(Family::Legacy, &fund(&legacy.public().script)?)?;
-    let pins_tpl = template(Family::Pins, &fund(&pins.public().script_pubkey())?)?;
+    let tpl = template(LockKind::Legacy124, &fund(&legacy.public().script)?)?;
+    let pins_tpl = template(LockKind::Pins80, &fund(&pins.public().script_pubkey())?)?;
     let tx = tpl.tx(&[7; 32]);
     let VaultLock::Pins(mpins) = vault(LockKind::Mpins80Dev)? else {
         return Err(QsbError::Job("mpins-80-dev".into()));
     };
-    let mpins_tpl = template(Family::Pins, &fund(&mpins.public().script_pubkey())?)?;
+    let mpins_tpl = template(
+        LockKind::Mpins80Dev,
+        &fund(&mpins.public().script_pubkey())?,
+    )?;
     let aligned_tpl = pins_tpl.clone().with_mode(SpendMode::FreshAligned)?;
     let epoch_tpl = pins_tpl.clone().with_mode(SpendMode::TwoLevel)?;
     let mpins_aligned_tpl = mpins_tpl.clone().with_mode(SpendMode::FreshAligned)?;
@@ -141,7 +166,7 @@ fn rates(opts: &Options) -> Result<(), QsbError> {
     let VaultLock::Pins(tags) = vault(LockKind::Tags80)? else {
         return Err(QsbError::Job("tags-80".into()));
     };
-    let tags_tpl = template(Family::Pins, &fund(&tags.public().script_pubkey())?)?;
+    let tags_tpl = template(LockKind::Tags80, &fund(&tags.public().script_pubkey())?)?;
     let tags_aligned_tpl = tags_tpl.clone().with_mode(SpendMode::FreshAligned)?;
     let tags_epoch_tpl = tags_tpl.clone().with_mode(SpendMode::TwoLevel)?;
     let jobs = [
@@ -234,7 +259,7 @@ fn accept(kind: LockKind, bits: u32, seed: u64, opts: &Options) -> Result<(), Qs
     let VaultLock::Pins(lock) = vault(kind)? else {
         return Err(QsbError::Job("a pins kind".into()));
     };
-    let tpl = template(Family::Pins, &fund(&lock.public().script_pubkey())?)?;
+    let tpl = template(kind, &fund(&lock.public().script_pubkey())?)?;
     let job_seed = SearchSeed::saved(sha256(
         &[b"lygos-qsb bench accept".as_slice(), &seed.to_le_bytes()].concat(),
     ));

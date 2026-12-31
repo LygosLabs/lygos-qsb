@@ -4,12 +4,12 @@ exclude = ["proofs/pqsb-lean/scripts/tags80-bridge"]
 
 [package]
 name = "lygos-qsb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/LygosLabs/lygos-qsb"
 readme = "README.md"
-description = "Lygos Quantum Vault PQSB locks (tags-80, pins-80, legacy-124), two-level signing search, consensus gate, and Lean 4 formal proofs"
+description = "Lygos Quantum Vault PQSB locks (tags-80, tags-80-v2, tags-87, pins-80, legacy-124), two-level signing search, consensus gate, and Lean 4 formal proofs"
 keywords = ["bitcoin", "post-quantum", "pqsb", "cryptography", "lean4"]
 categories = ["cryptography::cryptocurrencies"]
 
