@@ -54,6 +54,7 @@ echo "=== Headline theorem #print axioms ==="
 import PQSB.Script.Tag113Main
 import PQSB.Script.TagV2Main
 import PQSB.Script.Tag87Main
+import PQSB.Script.TagH256Main
 #print axioms PQSB.Script.tags80_forgery_80_script
 #print axioms PQSB.Script.tags80_complete_wire
 #print axioms PQSB.Script.tags80v2_forgery_80_script
@@ -61,6 +62,12 @@ import PQSB.Script.Tag87Main
 #print axioms PQSB.Script.tags87_forgery_87_matched_script
 #print axioms PQSB.Script.tags87_forgery_87_script
 #print axioms PQSB.Script.tags87_complete_wire
+#print axioms PQSB.Script.tags79H256Turbo_forgery_matched_script
+#print axioms PQSB.Script.tags79H256Turbo_forgery_script
+#print axioms PQSB.Script.tags79H256Turbo_complete_wire
+#print axioms PQSB.Script.tags87H256_forgery_87_matched_script
+#print axioms PQSB.Script.tags87H256_forgery_87_script
+#print axioms PQSB.Script.tags87H256_complete_wire
 EOF
 )
 (
@@ -70,6 +77,7 @@ import Introspection.Script.TwoLevel.Tags80
 import Introspection.Script.TwoLevel.Pins80
 import Introspection.Script.TwoLevel.TagsV2
 import Introspection.Script.TwoLevel.Tags87
+import Introspection.Script.TwoLevel.TagsH256
 #print axioms Introspection.Script.TwoLevel.Tags80.unforgeable_twoLevel_tags80_bitcoin_B28
 #print axioms Introspection.Script.TwoLevel.Tags80.unforgeable_twoLevel_tags80_concrete_B28
 #print axioms Introspection.Script.TwoLevel.Pins80.unforgeable_twoLevel_pins80_bitcoin_B28
@@ -80,5 +88,11 @@ import Introspection.Script.TwoLevel.Tags87
 #print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_twoLevel_tags87_bitcoin_B28
 #print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_twoLevel_tags87_concrete_B28
 #print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_fresh_tags87_concrete
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_bitcoin_B20
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_concrete_B20
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_fresh_tags79h256turbo_concrete
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags87h256_bitcoin_B28
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags87h256_concrete_B28
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_fresh_tags87h256_concrete
 EOF
 )

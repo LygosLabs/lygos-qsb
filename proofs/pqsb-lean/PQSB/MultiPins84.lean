@@ -62,6 +62,14 @@ def tags87D87 : Fin 9 → ℕ := ![58, 59, 59, 59, 59, 59, 57, 59, 59]
 first for the `arrNum` peeling bound on the symmetric star topology `(D_i, D_9)`). -/
 def tags87D87Sorted : Fin 9 → ℕ := ![57, 58, 59, 59, 59, 59, 59, 59, 59]
 
+/-- Production window profile `d = [58, 59, 59, 59, 59, 59, 58, 59, 59]` of `tags-79-h256-turbo`
+(differing from `tags87D87` by one byte at gate 6: `58` vs `57`). -/
+def tags79TurboD : Fin 9 → ℕ := ![58, 59, 59, 59, 59, 59, 58, 59, 59]
+
+/-- Sorted window profile `[58, 58, 59, 59, 59, 59, 59, 59, 59]` of `tags-79-h256-turbo` (tightest
+gates first for the `arrNum` peeling bound on the symmetric star topology `(D_i, D_9)`). -/
+def tags79TurboDSorted : Fin 9 → ℕ := ![58, 58, 59, 59, 59, 59, 59, 59, 59]
+
 
 /-! ### The `[P2(0,1), F3sf(2,3,4), F21(5,6,7), F1(8)]` pool rule (`N = 84, H = 9, g = 5`) -/
 
@@ -1363,6 +1371,25 @@ theorem tags87_terms_87 :
     ∧ (arrExc tags87D87Sorted ^ 1000 * 2 ^ 94927 < (secpQ ^ 10) ^ 1000
       ∧ (secpQ ^ 10) ^ 1000 < arrExc tags87D87Sorted ^ 1000 * 2 ^ 94928) := by decide +kernel
 
+set_option maxRecDepth 100000 in
+/-- **78.994-bit matched-key forgery target for `tags-79-h256-turbo`**
+(`tags79TurboDSorted = [58, 58, 59×7]`, `μ = 1`): main term `2^(-79.000)` plus exceptional term
+`≈ 2^(-87.027)` gives `α ≈ 2^(-78.994479)`, certified as `2^(-78.995) < α-bound < 2^(-78.994)`. -/
+theorem tags79Turbo_target_79 :
+    arrNum 1 tags79TurboDSorted ^ 1000 * 2 ^ 78994 < (secpQ ^ 10) ^ 1000
+    ∧ (secpQ ^ 10) ^ 1000 < arrNum 1 tags79TurboDSorted ^ 1000 * 2 ^ 78995 := by decide +kernel
+
+set_option maxRecDepth 100000 in
+/-- Separate main-term and exceptional-term brackets for `tags-79-h256-turbo`
+(`tags79TurboDSorted`, `μ = 1`):
+- main term `∏ p_i`: `2^(-79.000) < main < 2^(-78.999)` (`≈ 2^(-79.000000)`),
+- exceptional term `∑ (9)_{i+1} (∏_{j<i} p_j) Δ_i`: `2^(-87.027) < exc < 2^(-87.026)`. -/
+theorem tags79Turbo_terms_79 :
+    (arrMain 1 tags79TurboDSorted ^ 1000 * 2 ^ 78999 < (secpQ ^ 10) ^ 1000
+      ∧ (secpQ ^ 10) ^ 1000 < arrMain 1 tags79TurboDSorted ^ 1000 * 2 ^ 79000)
+    ∧ (arrExc tags79TurboDSorted ^ 1000 * 2 ^ 87026 < (secpQ ^ 10) ^ 1000
+      ∧ (secpQ ^ 10) ^ 1000 < arrExc tags79TurboDSorted ^ 1000 * 2 ^ 87027) := by decide +kernel
+
 section Model
 
 variable [Fact secpQ.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod secpQ) E]
@@ -1422,6 +1449,22 @@ theorem tags87_forgery_87 (C : CurveData secpQ E) (hr : C.r.val = secpR)
   tag87_forgery_lt C hr hc tags87D87Sorted (by decide) s y0 y1 G Tg 1 hA 1000 86994
     tags87_target_87.1
 
+open scoped Classical in
+/-- **78.994-bit matched-key level (`tags-79-h256-turbo`):** any `μ = 1` disclosure of the
+84-commitment pool at `tags79TurboDSorted = [58, 58, 59, 59, 59, 59, 59, 59, 59]` has per-trial
+forgery probability `α < 2^(-78.994)`. -/
+theorem tags79Turbo_forgery_79 (C : CurveData secpQ E) (hr : C.r.val = secpR)
+    (hc : C.c = secpP - secpQ) (s : Fin 84 → ZMod secpQ)
+    (y0 y1 : Fin 9 → Fin 256 → ZMod secpQ) (G Tg : Finset (Fin 84))
+    (hA : tag87ArrangementCount 84 G Tg ≤ 1) :
+    (((univ.filter fun z : Fin (9 + 1) → ZMod secpQ =>
+        ∃ f : Fin 9 → Fin 84, ∃ g : Fin 5 → Fin 84, IsTag87Arrangement 84 G Tg f g ∧
+          ∀ i, RelaxedAccepts C (tags79TurboDSorted i) (s (f i)) (y0 i) (y1 i)
+            (z i.succ) (z i.castSucc)).card : ℚ)
+        / (secpQ : ℚ) ^ 10) ^ 1000 * 2 ^ 78994 < 1 :=
+  tag87_forgery_lt C hr hc tags79TurboDSorted (by decide) s y0 y1 G Tg 1 hA 1000 78994
+    tags79Turbo_target_79.1
+
 end Model
 
 
@@ -1454,6 +1497,15 @@ schedule/`μ = 1` filters: `2^(-30.161) < p_raw < 2^(-30.160)` (`≈ 8.33421 × 
 theorem multiPins84_raw_nonce_counts :
     multiPins84RawThetaNum tags87D87 ^ 1000 * 2 ^ 30160 < (secpQ ^ 9) ^ 1000
     ∧ (secpQ ^ 9) ^ 1000 < multiPins84RawThetaNum tags87D87 ^ 1000 * 2 ^ 30161 := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+/-- **Raw single-bank per-challenge probability bracket** for `tags-79-h256-turbo` before
+empirical schedule/`μ = 1` filters: `2^(-22.161) < p_raw < 2^(-22.160)` (`≈ 2.13356 × 10⁻⁷`,
+`256×` higher than `tags-87`). -/
+theorem multiPins84_raw_nonce_counts_79Turbo :
+    multiPins84RawThetaNum tags79TurboD ^ 1000 * 2 ^ 22160 < (secpQ ^ 9) ^ 1000
+    ∧ (secpQ ^ 9) ^ 1000 < multiPins84RawThetaNum tags79TurboD ^ 1000 * 2 ^ 22161 := by
   decide +kernel
 
 end PQSB

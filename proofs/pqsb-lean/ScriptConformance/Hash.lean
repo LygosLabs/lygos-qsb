@@ -1,4 +1,8 @@
-import ScriptConformance.Hex
+module
+
+public import ScriptConformance.Hex
+
+public section
 
 namespace ScriptConformance.Hash
 

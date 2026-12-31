@@ -31,6 +31,8 @@ truncation inequality
 | `tags-88-v2` (88b) | `2^28` | `< 589613 / (10^6 · 2^32)  < 2^-32.762` | `< 1.01854` (`< 0.027` bits; exact `0.0265`) | `< 1.0369` (`< 0.053` bits) |
 | `tags-87` (87b)    | `2^28` | `< 3579517 / (10^6 · 2^32) < 2^-30.160` | `< 1.117`  (`< 0.160` bits; exact `0.1584`) | `< 1.224`  (`< 0.292` bits) |
 | `tags-87` (87b)    | `2^24` | `< 3579517 / (10^6 · 2^32) < 2^-30.160` | `< 1.0071` (`< 0.011` bits; exact `0.0101`) | `< 1.014`  (`< 0.021` bits) |
+| `tags-79-h256-turbo` | `2^20` | `< 9163564 / (10^4 · 2^32) < 2^-22.160` | `< 1.117` (`< 0.160` bits; exact `0.1584`) | `< 1.224` (`< 0.292` bits) |
+| `tags-79-h256-turbo` | `2^22` | `< 9163564 / (10^4 · 2^32) < 2^-22.160` | `< 1.514` (`< 0.599` bits; exact `0.5977`) | `< 1.895` (`< 0.923` bits) |
 -/
 module
 
@@ -1248,6 +1250,129 @@ set_option maxRecDepth 100000 in
 theorem tags87_twoLevel_C_B24_bits :
     ((10071 : ℚ) / 10000) ^ 1000 < 2 ^ 11
     ∧ ((1014 : ℚ) / 1000) ^ 1000 < 2 ^ 21 :=
+  ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
+   nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-! ### 8. `tags-79-h256-turbo` (single-bank `N = 84, H = 9, g = 5`) at `B = 2^20` and `B = 2^22`
+
+Exact raw `p_raw = (84)_9 ∏ a_i / q^9 ≈ 2.133558 × 10⁻⁷ = 2^(-22.160235)` (`256×` higher than
+`tags-87` / `tags-87-h256`).
+- At `B = 2^20`: `B · p_raw ≈ 0.223720`, tight `C_K ≈ 1.116027 < 1.117`
+  (`log₂ C_K ≈ 0.1584 < 0.160` bits); crude `1 + B · p_max = 1.223720 < 1.224` (`< 0.292` bits).
+- At `B = 2^22`: `B · p_raw ≈ 0.894879`, tight `C_K ≈ 1.513300 < 1.514`
+  (`log₂ C_K ≈ 0.5977 < 0.599` bits); crude `1 + B · p_max = 1.894879 < 1.895` (`< 0.923` bits).
+-/
+
+/-- Exact raw single-bank per-challenge probability for `tags-79-h256-turbo`
+(`N = 84, H = 9, d = [58, 59, 59, 59, 59, 59, 58, 59, 59]`). -/
+def tags79TurboRawP : ℚ := (multiPins84RawThetaNum tags79TurboD : ℚ) / (secpQ : ℚ) ^ 9
+
+/-- Compact rational upper bound on `tags79TurboRawP`: `9163564 / (10^4 · 2^32) ≈ 2.133558 × 10⁻⁷`
+(so `2^20 · tags79TurboPMax = 0.22371982421875` and `2^22 · tags79TurboPMax = 0.894879296875`). -/
+def tags79TurboPMax : ℚ := (9163564 : ℚ) / ((10 ^ 4 * 2 ^ 32 : ℕ) : ℚ)
+
+theorem tags79TurboRawP_pos : 0 < tags79TurboRawP := by
+  unfold tags79TurboRawP
+  exact div_pos (Nat.cast_pos.mpr (by decide +kernel)) (pow_pos (Nat.cast_pos.mpr secpQ_pos) 9)
+
+/-- Kernel-checked rational upper bound `tags79TurboRawP < tags79TurboPMax`. -/
+theorem tags79TurboRawP_lt_pMax : tags79TurboRawP < tags79TurboPMax := by
+  unfold tags79TurboRawP tags79TurboPMax
+  rw [← Nat.cast_pow]
+  exact rat_div_lt_div_of_nat (pow_pos secpQ_pos 9) (by decide +kernel) (by decide +kernel)
+
+/-- Power-of-two upper bound `tags79TurboRawP < 2^(-22.160)` from
+`MultiPins84.multiPins84_raw_nonce_counts_79Turbo`. -/
+theorem tags79TurboRawP_lt_pow2 : tags79TurboRawP ^ 1000 * 2 ^ 22160 < 1 := by
+  unfold tags79TurboRawP
+  rw [← Nat.cast_pow]
+  exact ratio_pow_lt_one (pow_pos secpQ_pos 9) multiPins84_raw_nonce_counts_79Turbo.1
+
+private theorem tags79Turbo_B20_s_cert :
+    125071 * (10 ^ 4 * 2 ^ 32) ^ 4
+      ≤ 100000 * binomSumNum (2 ^ 20) 4 9163564 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags79Turbo_B20_c_cert :
+    2 ^ 20 * 9163564 * 125071 ^ 1 * 1000 + 1117 * (10 ^ 4 * 2 ^ 32) * 100000 ^ 1
+      < 1117 * (10 ^ 4 * 2 ^ 32) * 125071 ^ 1 := by
+  decide +kernel
+
+private theorem tags79Turbo_B22_s_cert :
+    244693 * (10 ^ 4 * 2 ^ 32) ^ 6
+      ≤ 100000 * binomSumNum (2 ^ 22) 6 9163564 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags79Turbo_B22_c_cert :
+    2 ^ 22 * 9163564 * 244693 ^ 1 * 1000 + 1514 * (10 ^ 4 * 2 ^ 32) * 100000 ^ 1
+      < 1514 * (10 ^ 4 * 2 ^ 32) * 244693 ^ 1 := by
+  decide +kernel
+
+/-- **Tight `C_K` certificate for `tags-79-h256-turbo` at `B = 2^20`:**
+`C_K < 1.117` (`< 0.160` bits). -/
+theorem tags79Turbo_twoLevel_C_B20_lt : epochRatio (2 ^ 20) tags79TurboRawP < 1117 / 1000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 20) (r := 4) (sNum := 125071) (sDen := 100000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags79Turbo_B20_s_cert tags79Turbo_B20_c_cert tags79TurboRawP_pos
+    tags79TurboRawP_lt_pMax.le
+
+/-- **Division-free epoch ratio bound for `tags-79-h256-turbo` at `B = 2^20`:** holds for every
+`0 ≤ p ≤ tags79TurboPMax` (including `p = 0` and any filtered `p_K ≤ tags79TurboRawP`). -/
+theorem tags79Turbo_twoLevel_ratio_B20_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags79TurboPMax) :
+    ((2 ^ 20 : ℕ) : ℚ) * p ≤ (1117 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 20)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 20) (r := 4) (sNum := 125071) (sDen := 100000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags79Turbo_B20_s_cert tags79Turbo_B20_c_cert hp0 hple
+
+/-- **Crude Bernoulli bound for `tags-79-h256-turbo` at `B = 2^20`:**
+`1 + B · p_max < 1.224` (`< 0.292` bits). -/
+theorem tags79Turbo_twoLevel_bernoulli_B20_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags79TurboPMax) :
+    ((2 ^ 20 : ℕ) : ℚ) * p ≤ (1224 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 20)) :=
+  bernoulli_epoch_ratio_of_le_const (2 ^ 20) hp0 hple
+    (by unfold tags79TurboPMax; norm_num) (by unfold tags79TurboPMax; norm_num)
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificates for `tags-79-h256-turbo` at `B = 2^20`:
+`log₂(1.117) < 0.160` bits (tight) and `log₂(1.224) < 0.292` bits (crude Bernoulli). -/
+theorem tags79Turbo_twoLevel_C_B20_bits :
+    ((1117 : ℚ) / 1000) ^ 1000 < 2 ^ 160
+    ∧ ((1224 : ℚ) / 1000) ^ 1000 < 2 ^ 292 :=
+  ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
+   nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-- **Tight `C_K` certificate for `tags-79-h256-turbo` at `B = 2^22`:**
+`C_K < 1.514` (`< 0.599` bits). -/
+theorem tags79Turbo_twoLevel_C_B22_lt : epochRatio (2 ^ 22) tags79TurboRawP < 1514 / 1000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 22) (r := 6) (sNum := 244693) (sDen := 100000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags79Turbo_B22_s_cert tags79Turbo_B22_c_cert tags79TurboRawP_pos
+    tags79TurboRawP_lt_pMax.le
+
+/-- **Division-free epoch ratio bound for `tags-79-h256-turbo` at `B = 2^22`:** holds for every
+`0 ≤ p ≤ tags79TurboPMax`. -/
+theorem tags79Turbo_twoLevel_ratio_B22_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags79TurboPMax) :
+    ((2 ^ 22 : ℕ) : ℚ) * p ≤ (1514 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 22)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 22) (r := 6) (sNum := 244693) (sDen := 100000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags79Turbo_B22_s_cert tags79Turbo_B22_c_cert hp0 hple
+
+/-- **Crude Bernoulli bound for `tags-79-h256-turbo` at `B = 2^22`:**
+`1 + B · p_max < 1.895` (`< 0.923` bits). -/
+theorem tags79Turbo_twoLevel_bernoulli_B22_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags79TurboPMax) :
+    ((2 ^ 22 : ℕ) : ℚ) * p ≤ (1895 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 22)) :=
+  bernoulli_epoch_ratio_of_le_const (2 ^ 22) hp0 hple
+    (by unfold tags79TurboPMax; norm_num) (by unfold tags79TurboPMax; norm_num)
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificates for `tags-79-h256-turbo` at `B = 2^22`:
+`log₂(1.514) < 0.599` bits (tight) and `log₂(1.895) < 0.923` bits (crude Bernoulli). -/
+theorem tags79Turbo_twoLevel_C_B22_bits :
+    ((1514 : ℚ) / 1000) ^ 1000 < 2 ^ 599
+    ∧ ((1895 : ℚ) / 1000) ^ 1000 < 2 ^ 923 :=
   ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
    nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
 

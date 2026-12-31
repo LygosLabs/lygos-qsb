@@ -54,3 +54,10 @@ public import PQSB.Script.Tag87Pick
 public import PQSB.Script.Tag87Soundness
 public import PQSB.Script.Tag87Obligations
 public import PQSB.Script.Tag87Main
+public import PQSB.Script.TagsH256Certificates
+public import PQSB.Script.TagH256Bytecode
+public import PQSB.Script.TagH256PickSpec
+public import PQSB.Script.TagH256Pick
+public import PQSB.Script.TagH256Soundness
+public import PQSB.Script.TagH256Obligations
+public import PQSB.Script.TagH256Main

@@ -1,3 +1,7 @@
+module
+
+public section
+
 namespace ScriptConformance.Hex
 
 def hexNibble (c : Char) : Option UInt8 :=

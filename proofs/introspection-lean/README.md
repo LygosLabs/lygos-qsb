@@ -1,6 +1,6 @@
 # Introspection signatures in Lean 4
 
-> **Lygos additions:** Building on Espresso Systems' base formalization described below, [`Introspection/Script/TwoLevel/`](Introspection/Script/TwoLevel/) composes the random-oracle unforgeability proof with `pqsb-lean`'s counting results for `tags-80`, `tags-80-v2` (`B = 2^24`), `tags-87` (`B = 2^28`), and `pins-80` under both fresh-nonce and two-level signing (`Tags80.lean`, `TagsV2.lean`, `Tags87.lean`, `Pins80.lean`, `Sha256RO.lean`, `Layer2.lean`, `ConcreteRefinement.lean`). See [`../../LYGOS-PROOFS.md`](../../LYGOS-PROOFS.md) for the headline theorems and named refinement obligations.
+> **Lygos additions:** Building on Espresso Systems' base formalization described below, [`Introspection/Script/TwoLevel/`](Introspection/Script/TwoLevel/) composes the random-oracle unforgeability proof with `pqsb-lean`'s counting results for `tags-79-h256-turbo` (`B = 2^20`, native `BitVec 256`), `tags-87-h256` (`B = 2^28`, native `BitVec 256`), `tags-80-v2` (`B = 2^24`), `tags-87` (`B = 2^28`), `tags-80` (`B = 2^28`), and `pins-80` (`B = 2^28`) under both fresh-nonce and two-level signing (`TagsH256.lean`, `TagsV2.lean`, `Tags87.lean`, `Tags80.lean`, `Pins80.lean`, `Sha256RO.lean`, `Layer2.lean`, `ConcreteRefinement.lean`). See [`../../LYGOS-PROOFS.md`](../../LYGOS-PROOFS.md) for the headline theorems and named refinement obligations.
 
 `Introspection.theorem_five` proves the following concrete bound for a bounded signer and a classical adversary that makes at most one signing request and at most $q$ puzzle queries.
 
