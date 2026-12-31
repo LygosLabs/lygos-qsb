@@ -26,19 +26,21 @@ For standalone, independent (including air-gapped) vault recovery from a 12- or 
 - **Consensus ops** include `OP_CHECKMULTISIG[VERIFY]` pubkey counts (`186 + 15 = 201` for `tags-79-h256-turbo`, `tags-87-h256`, and `tags-87`; `189 + 12 = 201` for `tags-80-v2`; `181 + 18 = 199` for `legacy-124`). **Spend vsize** is the worst-case bound (`LockKind::spend_vsize_bound_as`) for 1 vault input paying 1 P2WPKH output plus the 34-byte `OP_RETURN` nonce output (`legacy-124` carries its `9,987 B` bare script in the funding transaction, not the spend).
 - **At rest vs. in flight:** Before a SegWit vault is spent, only its 32-byte `SHA-256` P2WSH script hash is on-chain (`~2^128` idealized Grover); even if a vault's `witnessScript` is disclosed beforehand, `tags-79-h256-turbo` and `tags-87-h256` eliminate 160-bit `OP_HASH160`/`OP_RIPEMD160` commitments completely (`~2^124.8` multi-target Grover over `N = 84` 256-bit `OP_HASH256` commitments). In-flight figures bound forging a competing spend once an honest spend is broadcast (modeled estimates, not a promise). See [`LYGOS-PROOFS.md`](LYGOS-PROOFS.md) for the exact Lean 4 theorems, epoch factors, and named assumptions.
 
-### Measured CPU Search Performance
+### Measured CPU Benchmarks & Estimated iPhone Spend Times
 
-Measured with `examples/bench.rs` on an **AMD Ryzen 9 5950X** (16 cores / 32 threads, x86-64 `SHA-NI` backend, release profile, uncontended):
+CPU throughput and spend times are **measured** with `examples/bench.rs` on an **AMD Ryzen 9 5950X** (16 cores / 32 threads, x86-64 `SHA-NI` backend, release profile, uncontended). The right-hand column adds **modeled estimates** for an **iPhone 16 Pro (Apple A18 Pro)** running `two-level` signing (ARMv8 SHA-2 CPU alone vs. CPU + Apple Metal GPU).
 
-| Lock ID | `fresh` throughput | `two-level` throughput | `two-level` speedup | End-to-end spend time (32T CPU, search + sign + consensus gate) |
-|---|---:|---:|---:|---|
-| `tags-79-h256-turbo` | `42.1 M tries/s` | **`221.6 M tries/s`** | `5.3×` | **p50 `0.07 s`**, p95 `0.17 s` *(10 measured spends)* |
-| `tags-80-v2` | `40.6 M tries/s` | **`228.8 M tries/s`** | `5.6×` | **p50 `0.12 s`**, p95 `0.50 s` *(10 measured spends)* |
-| `tags-80` | `35.3 M tries/s` | **`194.8 M tries/s`** | `5.5×` | **p50 `0.76 s`**, p95 `1.39 s` *(5 measured spends)* |
-| `tags-87-h256` | `40.2 M tries/s` | **`218.9 M tries/s`** | `5.4×` | `~12.7 s` mean / `~8.8 s` median *(expected at `2.77B` tries)* |
-| `tags-87` | `40.7 M tries/s` | **`232.1 M tries/s`** | `5.7×` | `~11.9 s` mean / `~8.3 s` median *(expected at `2.77B` tries)* |
-| `pins-80` | `36.2 M tries/s` | **`167.8 M tries/s`** | `4.6×` | `~22.1 s` mean / `~15.3 s` median *(expected at `3.71B` tries)* |
-| `legacy-124` | `52.4 M/s` nonce / `31.0 M/s` sub | — | — | **p50 `15.84 s`**, p95 `22.92 s` *(3 measured `fresh` spends)* |
+| Lock ID | 5950X `fresh` | 5950X `two-level` | `two-level` speedup | 5950X measured spend (32T CPU, search + sign + gate) | Est. iPhone 16 Pro (A18 Pro, `two-level` mean: CPU+Metal / CPU-only)* |
+|---|---:|---:|---:|---|---|
+| `tags-79-h256-turbo` | `42.1 M/s` | **`221.6 M/s`** | `5.3×` | **p50 `0.07 s`**, p95 `0.17 s` *(10 spends)* | **`< 0.1 s`** (`~0.14 s` CPU-only) |
+| `tags-80-v2` | `40.6 M/s` | **`228.8 M/s`** | `5.6×` | **p50 `0.12 s`**, p95 `0.50 s` *(10 spends)* | **`~0.2–0.3 s`** (`~0.5 s` CPU-only) |
+| `tags-80` | `35.3 M/s` | **`194.8 M/s`** | `5.5×` | **p50 `0.76 s`**, p95 `1.39 s` *(5 spends)* | **`~1.4–1.7 s`** (`~3.1 s` CPU-only) |
+| `tags-87-h256` | `40.2 M/s` | **`218.9 M/s`** | `5.4×` | `~12.7 s` mean / `~8.8 s` median *(expected)* | **`~15–18 s`** (`~35 s` CPU-only; `~11–13 s` median) |
+| `tags-87` | `40.7 M/s` | **`232.1 M/s`** | `5.7×` | `~11.9 s` mean / `~8.3 s` median *(expected)* | **`~15–18 s`** (`~35 s` CPU-only; `~11–13 s` median) |
+| `pins-80` | `36.2 M/s` | **`167.8 M/s`** | `4.6×` | `~22.1 s` mean / `~15.3 s` median *(expected)* | **`~31–37 s`** (`~67 s` CPU-only; `~21–26 s` median) |
+| `legacy-124` | `52.4` / `31.0 M/s` | — | — | **p50 `15.84 s`**, p95 `22.92 s` *(3 `fresh` spends)* | **`~12–16 s`** *(`fresh` only; nonstandard bare script)* |
+
+*\*Modeled iPhone 16 Pro (A18 Pro) estimates (not device-benchmarked here), assuming `~150–180 M tries/s` combined ARMv8 SHA-2 + Metal `lqsb_pins_epoch_dual52` (`~80 M/s` CPU-only) for Dual-52 Star locks (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`), `~100–130 M tries/s` (`~55–60 M/s` CPU-only) for non-Dual-52 SegWit locks (`tags-80`, `pins-80`), and `~30–40 M tries/s` for `legacy-124` (`fresh`). Actual on-device times vary with thermal state, background load, and exponential search variance (`median ≈ 0.69× mean`).*
 
 Reproduce every size, rate, and end-to-end spend timing locally:
 
