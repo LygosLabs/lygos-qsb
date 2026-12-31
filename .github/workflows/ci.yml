@@ -52,6 +52,9 @@ jobs:
           -A clippy::too_many_lines
           -A clippy::assert_is_empty
 
+      - name: Clippy (tags80-bridge)
+        run: cargo clippy --manifest-path proofs/pqsb-lean/scripts/tags80-bridge/Cargo.toml -- -D warnings
+
       - name: Check wasm32-unknown-unknown build
         run: cargo check --target wasm32-unknown-unknown --no-default-features
 
@@ -111,11 +114,22 @@ jobs:
       - name: Kernel replay headline modules (leanchecker)
         run: |
           ulimit -s 65536
-          (cd proofs/pqsb-lean && lake env leanchecker -v PQSB.Script.Tag113Certificates && lake env leanchecker -v PQSB.Script.Tag113Main)
-          (cd proofs/introspection-lean && lake env leanchecker -v Introspection.Script.TwoLevel.Tags80 && lake env leanchecker -v Introspection.Script.TwoLevel.Pins80)
+          (cd proofs/pqsb-lean && \
+            lake env leanchecker -v PQSB.Script.Tag113Certificates && \
+            lake env leanchecker -v PQSB.Script.Tag113Main && \
+            lake env leanchecker -v PQSB.Script.TagV2Certificates && \
+            lake env leanchecker -v PQSB.Script.TagV2Main && \
+            lake env leanchecker -v PQSB.Script.Tag87Certificates && \
+            lake env leanchecker -v PQSB.Script.Tag87Main)
+          (cd proofs/introspection-lean && \
+            lake env leanchecker -v Introspection.Script.TwoLevel.Tags80 && \
+            lake env leanchecker -v Introspection.Script.TwoLevel.Pins80 && \
+            lake env leanchecker -v Introspection.Script.TwoLevel.TagsV2 && \
+            lake env leanchecker -v Introspection.Script.TwoLevel.Tags87)
 
       - name: 3-way differential conformance (Lean 4 vs Rust lygos-qsb vs Bitcoin Core)
         run: |
           (cd proofs/pqsb-lean && .lake/build/bin/pqsb-script-check --self-test)
           cargo build --locked --manifest-path proofs/pqsb-lean/scripts/tags80-bridge/Cargo.toml --release
           python3 proofs/pqsb-lean/scripts/tags80_crosscheck.py
+          python3 proofs/pqsb-lean/scripts/tags_v2_87_crosscheck.py

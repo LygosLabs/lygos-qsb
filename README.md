@@ -12,18 +12,20 @@ For standalone, independent (including air-gapped) vault recovery from a 12- or 
 
 | Lock ID | App label | Script type | Openings / Reveal | Modeled in-flight forgery work (classical / idealized Grover) |
 |---|---|---|---|---|
-| `tags-80` | Standard (SegWit) | P2WSH (`N = 113`, 8 positions, 3 tags) | `μ = 1` arrangement | `~2^80` / `~2^40` |
-| `pins-80` | Standard (earlier SegWit) | P2WSH (`N = 79`, 9 positions, 4 pins) | `μ = 120` | `~2^80` / `~2^40` |
+| `tags-80-v2` | Standard v2 (SegWit) | Dual-bank P2WSH (`N = 114`/bank: `73` shared + `41` private, `h = 8`, `c = 4` deferred tags, `3,592 B`) | `μ = 1` canonical bank | `~2^80` (`2^-79.725` unconditional all-16-key / `2^-79.999` matched) / `~2^40` |
+| `tags-87` | Standard+ (SegWit) | Single-bank P2WSH (`N = 84`, `h = 9`, `c = 5` deferred tags, `OP_15` multisig, `2,103 B`) | `μ = 1` arrangement | `~2^87` matched (`2^-86.994`; `2^-82.183` unconditional all-18-key peeling) / `~2^41`–`2^43.5` |
+| `tags-80` | Standard v1 (SegWit) | P2WSH (`N = 113`, 8 positions, 3 tags) | `μ = 1` arrangement | `~2^80` (`2^-79.999`) / `~2^40` |
+| `pins-80` | Standard (earlier SegWit) | P2WSH (`N = 79`, 9 positions, 4 pins) | `μ = 120` | `~2^80` (`2^-80.09`) / `~2^40` |
 | `legacy-124` | Enhanced (bare legacy) | Bare multisig-style script (`K = 206`) | 4 components | `~2^124` / `~2^62` |
 
 *Legacy compatibility note:* `LockKind::Mpins80Dev` and `SpendMode::FreshAligned` remain exported solely for backwards compatibility with earlier internal test/recovery fixtures; they are retired and never used for new vaults.
 
 *Before a spend is broadcast, none of a vault's hash commitments have revealed openings on-chain; the modeled figures above apply to forging a competing transaction once an honest spend is in flight (modeled estimates, not a promise). See [`LYGOS-PROOFS.md`](LYGOS-PROOFS.md) for the exact proved bounds, epoch factors, and named assumptions.*
 
-- **Two-level (2×) signing:** Fixes a 32-byte salt per `2^28`-try epoch and iterates masked `nLockTime` (with final sequence `0xffffffff`), saving the BIP-143 midstate and hashing only the final SHA-256 block per try—roughly doubling signing throughput over fresh-nonce grinding while preserving the `2^-80` forgery-density bound.
-- **Pre-funding script verification ([`src/proven.rs`](src/proven.rs)):** Independently rebuilds every SegWit vault script from Lean's certified bytecode layout before funding and rejects any single-byte mismatch.
-- **Pre-release disclosure gate ([`src/lean_count.rs`](src/lean_count.rs), [`src/interp.rs`](src/interp.rs)):** Independently checks exact arrangement count (`= 1`) and verifies the candidate witness against a pure-Rust Bitcoin Script consensus interpreter (cross-checked differentially against Bitcoin Core 26.0 `libbitcoinconsensus`).
-- **GPU shaders:** Apple Metal ([`metal/search.metal`](metal/search.metal)) and Vulkan 1.1 compute ([`vulkan/search.comp`](vulkan/search.comp)) kernels matching [`src/gpu.rs`](src/gpu.rs).
+- **Two-level (2×) signing & Star topology:** Fixes a 32-byte salt per epoch (`2^24` tries for `tags-80-v2`, `2^28` tries for `tags-80`, `tags-87`, and `pins-80`) and iterates masked `nLockTime` (with final sequence `0xffffffff`), saving the BIP-143 midstate and hashing only the final SHA-256 block per try. For `tags-80-v2` and `tags-87`, TV7 star search adds an 18-bit Stage-1 filter, bucketed top-32 Stage-2 index, ARMv8 SHA-2, and x86-64 SHA-NI 2× acceleration (`src/fast_x86.rs`).
+- **Pre-funding script verification ([`src/proven.rs`](src/proven.rs)):** Independently rebuilds every SegWit vault script (`tags-80`, `tags-80-v2`, `tags-87`, `pins-80`) from Lean's certified bytecode layout before funding and rejects any single-byte mismatch.
+- **Pre-release disclosure gate ([`src/lean_count.rs`](src/lean_count.rs), [`src/gate.rs`](src/gate.rs), [`src/interp.rs`](src/interp.rs)):** Independently checks exact arrangement count (`= 1`), verifies star-topology disclosure and dual-bank selector binding, and validates the candidate witness against a pure-Rust Bitcoin Script consensus interpreter (cross-checked differentially against Bitcoin Core 26.0 `libbitcoinconsensus`).
+- **GPU shaders (TV7):** Apple Metal ([`metal/search.metal`](metal/search.metal)) and Vulkan 1.1 compute ([`vulkan/search.comp`](vulkan/search.comp)) kernels matching [`src/gpu.rs`](src/gpu.rs) (`TABLE_VERSION = 7`, covering `tags-80`, `tags-80-v2`, `tags-87`, `pins-80`, and `legacy-124`).
 
 ---
 
@@ -50,14 +52,14 @@ Add a pinned release tag to `Cargo.toml`:
 
 ```toml
 [dependencies]
-lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.1.0" }
+lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.2.0" }
 ```
 
 For `wasm32-unknown-unknown` builds (derivation, lock assembly, script verification, and search-job encoding without host threads):
 
 ```toml
 [dependencies]
-lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.1.0", default-features = false }
+lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.2.0", default-features = false }
 ```
 
 ---
@@ -71,7 +73,7 @@ cargo test --locked
 cargo clippy --lib -- -D warnings
 cargo check --target wasm32-unknown-unknown --no-default-features
 
-# Verify `src/proven.rs` (`TAGS80_BODY`) matches Lean's `Tag113Certificates.lean` byte for byte:
+# Verify `src/proven.rs` (`TAGS80_BODY`, `TAGS80V2_BODY`, `TAGS87_BODY`) matches Lean's certificates byte for byte:
 PQSB_LEAN_DIR=proofs/pqsb-lean cargo test --locked --test proven -- --ignored
 ```
 
@@ -97,8 +99,18 @@ bash proofs/audit_axioms.sh
 
 # Standalone kernel replay on headline modules
 ulimit -s 65536
-(cd proofs/pqsb-lean && lake env leanchecker -v PQSB.Script.Tag113Certificates && lake env leanchecker -v PQSB.Script.Tag113Main)
-(cd proofs/introspection-lean && lake env leanchecker -v Introspection.Script.TwoLevel.Tags80 && lake env leanchecker -v Introspection.Script.TwoLevel.Pins80)
+(cd proofs/pqsb-lean && \
+  lake env leanchecker -v PQSB.Script.Tag113Certificates && \
+  lake env leanchecker -v PQSB.Script.Tag113Main && \
+  lake env leanchecker -v PQSB.Script.TagV2Certificates && \
+  lake env leanchecker -v PQSB.Script.TagV2Main && \
+  lake env leanchecker -v PQSB.Script.Tag87Certificates && \
+  lake env leanchecker -v PQSB.Script.Tag87Main)
+(cd proofs/introspection-lean && \
+  lake env leanchecker -v Introspection.Script.TwoLevel.Tags80 && \
+  lake env leanchecker -v Introspection.Script.TwoLevel.Pins80 && \
+  lake env leanchecker -v Introspection.Script.TwoLevel.TagsV2 && \
+  lake env leanchecker -v Introspection.Script.TwoLevel.Tags87)
 ```
 
 ### 3. 3-way differential spend conformance (Lean 4 ↔ Rust ↔ Bitcoin Core)
@@ -106,8 +118,9 @@ ulimit -s 65536
 After building `proofs/pqsb-lean` (including the `pqsb-script-check` executable) and `proofs/pqsb-lean/scripts/tags80-bridge`:
 
 ```sh
-cargo build --manifest-path proofs/pqsb-lean/scripts/tags80-bridge/Cargo.toml --release
+cargo build --locked --manifest-path proofs/pqsb-lean/scripts/tags80-bridge/Cargo.toml --release
 python3 proofs/pqsb-lean/scripts/tags80_crosscheck.py
+python3 proofs/pqsb-lean/scripts/tags_v2_87_crosscheck.py
 ```
 
 ---
