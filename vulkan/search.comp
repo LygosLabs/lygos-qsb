@@ -16,9 +16,25 @@
  *   (mode 4 pins aligned / AES-128 is omitted from this shader to avoid reserving workgroup shared
  *    memory, a conditional barrier, and a 256-word LUT across production dispatches.)
  *
+ * Specialization constants:
+ *   0  MODE        (default 0u): 0 = probe, 1/2/3/5 = search mode
+ *   1  SPEC        (default 0u): 1 = use FC_O0, FC_O1, FC_TOPO compile-time constants
+ *   2  FC_O0       (default 0u): order[0] (first/tightest gate)
+ *   3  FC_TOPO     (default 1u): 0 = chain, 1 = star
+ *   12 FC_O1       (default 0u): order[1] (second gate for 2-gate epilogue)
+ *   13 local_size_x_id (default 64): workgroup X width (128 recommended for Dual-52; 64 on Mali)
+ *   14 FC_DUAL52   (default 0u): 1 = Mode 5 Dual-52 fast path (q=11, r=0, spill=0, nb=1 on tight & hub)
+ *                                    with 256 B folded shared template + 1.5 KB WG Stage-1 compaction
+ *   16 FC_SHM_MODE (default 0u): Stage-1 bitmask residency in Dual-52 mode:
+ *                                0 = L1D global near18 (desktop default),
+ *                                1 = 16 KB cooperative shared near17,
+ *                                2 = 8 KB cooperative shared near16
+ *
  * Dispatch contract:
- *   local_size_x = 64, one try per invocation: idx = gl_GlobalInvocationID.x;
- *   if idx < tries and (base + idx) does not wrap 64 bits, evaluate try at index = base + idx.
+ *   Default (FC_DUAL52 == 0): local_size_x = 64, one try per invocation: idx = gl_GlobalInvocationID.x;
+ *     if idx < tries and (base + idx) does not wrap 64 bits, evaluate try at index = base + idx.
+ *   Dual-52 (MODE == 5 && FC_DUAL52 != 0): each invocation scans `max(pc.stride, 1u)` consecutive tries
+ *     starting at `baseLo + gl_GlobalInvocationID.x * stride` (up to `tries`, within the 2^32 epoch).
  *
  * Buffers (all little-endian std430, descriptor set 0):
  *   binding 0: readonly uint job[]       (job bytes, layout version 2)
@@ -26,11 +42,11 @@
  *   binding 2: storage  uint count; uint hits[]  (count at offset 0; hits at offset 4,
  *                                                 6 uints/hit: [indexLo, indexHi, kid, mode, tagLo, tagHi])
  *
- * Push constants (16 bytes, 4 uints):
+ * Push constants (16 bytes, 4 uints — 100% Vulkan 1.1 TV7 ABI compatible):
  *   baseLo, baseHi, tries, cap
  */
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 13, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer JobBuf {
     uint job[];
@@ -52,18 +68,41 @@ layout(push_constant) uniform PushConstants {
     uint cap;
 } pc;
 
-layout(constant_id = 0) const uint MODE = 0u;
+layout(constant_id = 0)  const uint MODE        = 0u;
+layout(constant_id = 1)  const uint SPEC        = 0u;
+layout(constant_id = 2)  const uint FC_O0       = 0u;
+layout(constant_id = 3)  const uint FC_TOPO     = 1u;
+layout(constant_id = 12) const uint FC_O1       = 0xffffffffu;
+layout(constant_id = 14) const uint FC_DUAL52   = 0u;
+layout(constant_id = 15) const uint FC_STRIDE   = 1u;
+layout(constant_id = 16) const uint FC_SHM_MODE = 0u;
 
 const uint TABLE_VERSION = 7u;
 const uint DESC_AT       = 48u;
 const uint DESC_LEN      = 16u;
 const uint PUSH          = 10u;
 const uint MAX_PICKS     = 5u;
+const uint Q_CAP         = 128u;
 
 const uint MODE_PINS_NONCE    = 1u;
 const uint MODE_LEGACY_NONCE  = 2u;
 const uint MODE_LEGACY_SUBSET = 3u;
 const uint MODE_PINS_EPOCH    = 5u;
+
+/* Specialization-sized workgroup memory: 0 overhead on modes 1/2/3 and non-Dual-52 mode 5;
+ * 1.75 KB on desktop Dual-52 (SHM_MODE == 0); +16 KB (SHM_MODE == 1) or +8 KB (SHM_MODE == 2). */
+const bool DUAL52_ON = (MODE == MODE_PINS_EPOCH) && (FC_DUAL52 != 0u);
+const uint TPL_LEN   = DUAL52_ON ? 64u : 1u;
+const uint Q_LEN     = DUAL52_ON ? Q_CAP : 1u;
+const uint SNEAR_LEN = (DUAL52_ON && FC_SHM_MODE == 1u) ? 4096u
+                     : ((DUAL52_ON && FC_SHM_MODE == 2u) ? 2048u : 1u);
+
+shared uint q_cnt;
+shared uint s_tpl[TPL_LEN];
+shared uint q_k[Q_LEN];
+shared uint q_zh[Q_LEN];
+shared uint q_zt[Q_LEN];
+shared uint s_near[SNEAR_LEN];
 
 /* Eight 32-bit words kept in scalar registers (avoids Function-storage array spills in SPIR-V).
  * For SHA-256 states/digests: w0..w7 are big-endian state words 0..7.
@@ -1055,9 +1094,476 @@ void run_legacy_subset(uvec2 rank) {
     }
 }
 
+/* ============================================================ mode 5 Dual-52 fast path */
+
+/* Outer SHA-256 returning ONLY word 0, with Round 0 and sparse Rounds 16..31 folded. */
+uint outer_top_fast(uint w0, uint w1, uint w2, uint w3, uint w4, uint w5, uint w6, uint w7) {
+    uint a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u, d = 0x98c7e2a2u + w0;
+    uint e = 0x510e527fu, f = 0x9b05688cu, g = 0x1f83d9abu, h = 0xfc08884du + w0;
+    RND(h, a, b, c, d, e, f, g, 0x71374491u + w1);
+    RND(g, h, a, b, c, d, e, f, 0xb5c0fbcfu + w2);
+    RND(f, g, h, a, b, c, d, e, 0xe9b5dba5u + w3);
+    RND(e, f, g, h, a, b, c, d, 0x3956c25bu + w4);
+    RND(d, e, f, g, h, a, b, c, 0x59f111f1u + w5);
+    RND(c, d, e, f, g, h, a, b, 0x923f82a4u + w6);
+    RND(b, c, d, e, f, g, h, a, 0xab1c5ed5u + w7);
+    RND(a, b, c, d, e, f, g, h, 0x5807aa98u);
+    RND(h, a, b, c, d, e, f, g, 0x12835b01u);
+    RND(g, h, a, b, c, d, e, f, 0x243185beu);
+    RND(f, g, h, a, b, c, d, e, 0x550c7dc3u);
+    RND(e, f, g, h, a, b, c, d, 0x72be5d74u);
+    RND(d, e, f, g, h, a, b, c, 0x80deb1feu);
+    RND(c, d, e, f, g, h, a, b, 0x9bdc06a7u);
+    RND(b, c, d, e, f, g, h, a, 0xc19bf274u);
+
+    w0  = w0 + SIG0(w1);                         RND(a, b, c, d, e, f, g, h, 0xe49b69c1u + w0);
+    w1  = w1 + SIG0(w2) + 0x00a00000u;           RND(h, a, b, c, d, e, f, g, 0xefbe4786u + w1);
+    w2  = w2 + SIG0(w3) + SIG1(w0);              RND(g, h, a, b, c, d, e, f, 0x0fc19dc6u + w2);
+    w3  = w3 + SIG0(w4) + SIG1(w1);              RND(f, g, h, a, b, c, d, e, 0x240ca1ccu + w3);
+    w4  = w4 + SIG0(w5) + SIG1(w2);              RND(e, f, g, h, a, b, c, d, 0x2de92c6fu + w4);
+    w5  = w5 + SIG0(w6) + SIG1(w3);              RND(d, e, f, g, h, a, b, c, 0x4a7484aau + w5);
+    w6  = w6 + SIG0(w7) + 256u + SIG1(w4);       RND(c, d, e, f, g, h, a, b, 0x5cb0a9dcu + w6);
+    w7  = w7 + 0x11002000u + w0 + SIG1(w5);      RND(b, c, d, e, f, g, h, a, 0x76f988dau + w7);
+    uint w8  = 0x80000000u + w1 + SIG1(w6);      RND(a, b, c, d, e, f, g, h, 0x983e5152u + w8);
+    uint w9  = w2 + SIG1(w7);                    RND(h, a, b, c, d, e, f, g, 0xa831c66du + w9);
+    uint w10 = w3 + SIG1(w8);                    RND(g, h, a, b, c, d, e, f, 0xb00327c8u + w10);
+    uint w11 = w4 + SIG1(w9);                    RND(f, g, h, a, b, c, d, e, 0xbf597fc7u + w11);
+    uint w12 = w5 + SIG1(w10);                   RND(e, f, g, h, a, b, c, d, 0xc6e00bf3u + w12);
+    uint w13 = w6 + SIG1(w11);                   RND(d, e, f, g, h, a, b, c, 0xd5a79147u + w13);
+    uint w14 = 0x00400022u + w7 + SIG1(w12);     RND(c, d, e, f, g, h, a, b, 0x06ca6351u + w14);
+    uint w15 = 256u + SIG0(w0) + w8 + SIG1(w13); RND(b, c, d, e, f, g, h, a, 0x14292967u + w15);
+
+    SHA_TAIL_16(32)
+    SHA_TAIL_16(48)
+    return 0x6a09e667u + a;
+}
+
+/* Rolled SHA-256 helpers used only in the Dual-52 cold epilogue (keeps instruction footprint small). */
+W8 compress_from_rolled(W8 baseSt, W8 v, uint skip,
+                        uint w0,  uint w1,  uint w2,  uint w3,  uint w4,  uint w5,  uint w6,  uint w7,
+                        uint w8,  uint w9,  uint w10, uint w11, uint w12, uint w13, uint w14, uint w15) {
+    uint a = 0u, b = 0u, c = 0u, d = 0u, e = 0u, f = 0u, g = 0u, h = 0u;
+    switch (skip & 7u) {
+        case 0u: a = v.w0; b = v.w1; c = v.w2; d = v.w3; e = v.w4; f = v.w5; g = v.w6; h = v.w7; break;
+        case 1u: h = v.w0; a = v.w1; b = v.w2; c = v.w3; d = v.w4; e = v.w5; f = v.w6; g = v.w7; break;
+        case 2u: g = v.w0; h = v.w1; a = v.w2; b = v.w3; c = v.w4; d = v.w5; e = v.w6; f = v.w7; break;
+        case 3u: f = v.w0; g = v.w1; h = v.w2; a = v.w3; b = v.w4; c = v.w5; d = v.w6; e = v.w7; break;
+        case 4u: e = v.w0; f = v.w1; g = v.w2; h = v.w3; a = v.w4; b = v.w5; c = v.w6; d = v.w7; break;
+        case 5u: d = v.w0; e = v.w1; f = v.w2; g = v.w3; h = v.w4; a = v.w5; b = v.w6; c = v.w7; break;
+        case 6u: c = v.w0; d = v.w1; e = v.w2; f = v.w3; g = v.w4; h = v.w5; a = v.w6; b = v.w7; break;
+        default: b = v.w0; c = v.w1; d = v.w2; e = v.w3; f = v.w4; g = v.w5; h = v.w6; a = v.w7; break;
+    }
+    if (skip < 8u) {
+        if (skip <= 0u) RND(a, b, c, d, e, f, g, h, K256[ 0] + w0);
+        if (skip <= 1u) RND(h, a, b, c, d, e, f, g, K256[ 1] + w1);
+        if (skip <= 2u) RND(g, h, a, b, c, d, e, f, K256[ 2] + w2);
+        if (skip <= 3u) RND(f, g, h, a, b, c, d, e, K256[ 3] + w3);
+        if (skip <= 4u) RND(e, f, g, h, a, b, c, d, K256[ 4] + w4);
+        if (skip <= 5u) RND(d, e, f, g, h, a, b, c, K256[ 5] + w5);
+        if (skip <= 6u) RND(c, d, e, f, g, h, a, b, K256[ 6] + w6);
+        if (skip <= 7u) RND(b, c, d, e, f, g, h, a, K256[ 7] + w7);
+    }
+    if (skip <=  8u) RND(a, b, c, d, e, f, g, h, K256[ 8] + w8);
+    if (skip <=  9u) RND(h, a, b, c, d, e, f, g, K256[ 9] + w9);
+    if (skip <= 10u) RND(g, h, a, b, c, d, e, f, K256[10] + w10);
+    if (skip <= 11u) RND(f, g, h, a, b, c, d, e, K256[11] + w11);
+    if (skip <= 12u) RND(e, f, g, h, a, b, c, d, K256[12] + w12);
+    if (skip <= 13u) RND(d, e, f, g, h, a, b, c, K256[13] + w13);
+    if (skip <= 14u) RND(c, d, e, f, g, h, a, b, K256[14] + w14);
+    if (skip <= 15u) RND(b, c, d, e, f, g, h, a, K256[15] + w15);
+    for (uint r_ = 16u; r_ < 64u; r_ += 16u) { SHA_TAIL_16(r_) }
+    return W8(baseSt.w0 + a, baseSt.w1 + b, baseSt.w2 + c, baseSt.w3 + d,
+              baseSt.w4 + e, baseSt.w5 + f, baseSt.w6 + g, baseSt.w7 + h);
+}
+
+W8 outer_rolled(W8 st) {
+    uint w0 = st.w0, w1 = st.w1, w2 = st.w2, w3 = st.w3;
+    uint w4 = st.w4, w5 = st.w5, w6 = st.w6, w7 = st.w7;
+    uint w8 = 0x80000000u, w9 = 0u, w10 = 0u, w11 = 0u;
+    uint w12 = 0u, w13 = 0u, w14 = 0u, w15 = 256u;
+    uint a = SHA_IV.w0, b = SHA_IV.w1, c = SHA_IV.w2, d = SHA_IV.w3;
+    uint e = SHA_IV.w4, f = SHA_IV.w5, g = SHA_IV.w6, h = SHA_IV.w7;
+    RND(a, b, c, d, e, f, g, h, K256[ 0] + w0);
+    RND(h, a, b, c, d, e, f, g, K256[ 1] + w1);
+    RND(g, h, a, b, c, d, e, f, K256[ 2] + w2);
+    RND(f, g, h, a, b, c, d, e, K256[ 3] + w3);
+    RND(e, f, g, h, a, b, c, d, K256[ 4] + w4);
+    RND(d, e, f, g, h, a, b, c, K256[ 5] + w5);
+    RND(c, d, e, f, g, h, a, b, K256[ 6] + w6);
+    RND(b, c, d, e, f, g, h, a, K256[ 7] + w7);
+    RND(a, b, c, d, e, f, g, h, K256[ 8] + 0x80000000u);
+    RND(h, a, b, c, d, e, f, g, K256[ 9]);
+    RND(g, h, a, b, c, d, e, f, K256[10]);
+    RND(f, g, h, a, b, c, d, e, K256[11]);
+    RND(e, f, g, h, a, b, c, d, K256[12]);
+    RND(d, e, f, g, h, a, b, c, K256[13]);
+    RND(c, d, e, f, g, h, a, b, K256[14]);
+    RND(b, c, d, e, f, g, h, a, K256[15] + 256u);
+    for (uint r_ = 16u; r_ < 64u; r_ += 16u) { SHA_TAIL_16(r_) }
+    return W8(SHA_IV.w0 + a, SHA_IV.w1 + b, SHA_IV.w2 + c, SHA_IV.w3 + d,
+              SHA_IV.w4 + e, SHA_IV.w5 + f, SHA_IV.w6 + g, SHA_IV.w7 + h);
+}
+
+W8 epoch_inner_rolled(uint t, uint ltBe) {
+    uint d = DESC_AT + DESC_LEN * t;
+    uint midW  = table[d + 0u];
+    uint nb    = table[d + 1u];
+    uint q     = table[d + 2u];
+    uint r     = table[d + 3u];
+    uint spill = table[d + 4u];
+    uint words = table[d + 5u];
+    uint kws   = table[d + 6u];
+    uint sv0 = (r == 0u) ? ltBe : (ltBe >> (8u * r));
+    uint sv1 = (r == 0u) ? 0u   : (ltBe << (32u - 8u * r));
+    uint w0  = table[words +  0u], w1  = table[words +  1u], w2  = table[words +  2u], w3  = table[words +  3u];
+    uint w4  = table[words +  4u], w5  = table[words +  5u], w6  = table[words +  6u], w7  = table[words +  7u];
+    uint w8  = table[words +  8u], w9  = table[words +  9u], w10 = table[words + 10u], w11 = table[words + 11u];
+    uint w12 = table[words + 12u], w13 = table[words + 13u], w14 = table[words + 14u], w15 = table[words + 15u];
+    switch (q) {
+        case  0u: w0|=sv0;  w1|=sv1;  break; case  1u: w1|=sv0;  w2|=sv1;  break;
+        case  2u: w2|=sv0;  w3|=sv1;  break; case  3u: w3|=sv0;  w4|=sv1;  break;
+        case  4u: w4|=sv0;  w5|=sv1;  break; case  5u: w5|=sv0;  w6|=sv1;  break;
+        case  6u: w6|=sv0;  w7|=sv1;  break; case  7u: w7|=sv0;  w8|=sv1;  break;
+        case  8u: w8|=sv0;  w9|=sv1;  break; case  9u: w9|=sv0;  w10|=sv1; break;
+        case 10u: w10|=sv0; w11|=sv1; break; case 11u: w11|=sv0; w12|=sv1; break;
+        case 12u: w12|=sv0; w13|=sv1; break; case 13u: w13|=sv0; w14|=sv1; break;
+        case 14u: w14|=sv0; w15|=sv1; break; case 15u: w15|=sv0; break;
+        default: break;
+    }
+    W8 st = compress_from_rolled(load_table_w8(midW), load_table_w8(d + 8u), q,
+                                 w0, w1, w2, w3, w4, w5, w6, w7,
+                                 w8, w9, w10, w11, w12, w13, w14, w15);
+    uint b = 1u;
+    if (spill != 0u) {
+        uint off1 = words + 16u;
+        st = compress_from_rolled(st, st, 0u,
+            table[off1 +  0u] | sv1, table[off1 +  1u], table[off1 +  2u], table[off1 +  3u],
+            table[off1 +  4u],       table[off1 +  5u], table[off1 +  6u], table[off1 +  7u],
+            table[off1 +  8u],       table[off1 +  9u], table[off1 + 10u], table[off1 + 11u],
+            table[off1 + 12u],       table[off1 + 13u], table[off1 + 14u], table[off1 + 15u]);
+        b = 2u;
+    }
+    for (; b < nb; b++) {
+        st = compress_kw(st, kws + 64u * (b - 1u - spill));
+    }
+    return st;
+}
+
+uint epoch_digest_top_rolled(uint t, uint ltBe) {
+    W8 st = epoch_inner_rolled(t, ltBe);
+    return outer_top_fast(st.w0, st.w1, st.w2, st.w3, st.w4, st.w5, st.w6, st.w7);
+}
+
+/* Fold a Dual-52 TV7 descriptor (q=11, r=0, spill=0, nb=1) once per workgroup into s_tpl[slot*32 .. +31]. */
+void fold_desc_to_shm(uint slot, uint descIdx) {
+    uint base = slot * 32u;
+    uint d = DESC_AT + DESC_LEN * descIdx;
+    uint midW = table[d + 0u];
+    uint wordsW = table[d + 5u];
+    for (uint i = 0u; i < 8u; i++) {
+        s_tpl[base + i] = table[midW + i];
+    }
+    uint f = table[d +  8u], g = table[d +  9u], h = table[d + 10u], a = table[d + 11u];
+    uint b = table[d + 12u], c = table[d + 13u], dd = table[d + 14u], e = table[d + 15u];
+    uint s1 = ROR32(b, 6u) ^ ROR32(b, 11u) ^ ROR32(b, 25u);
+    uint ch = ((b & (c ^ dd)) ^ dd);
+    uint t1_c = e + s1 + ch + 0x550c7dc3u;
+    uint s0 = ROR32(f, 2u) ^ ROR32(f, 13u) ^ ROR32(f, 22u);
+    uint maj = ((f & (g | h)) | (g & h));
+    uint t2_c = s0 + maj;
+    s_tpl[base +  8u] = f;        s_tpl[base +  9u] = g;
+    s_tpl[base + 10u] = h;        s_tpl[base + 11u] = a + t1_c;
+    s_tpl[base + 12u] = b;        s_tpl[base + 13u] = c;
+    s_tpl[base + 14u] = dd;       s_tpl[base + 15u] = t1_c + t2_c;
+
+    uint w0  = table[wordsW +  0u], w1  = table[wordsW +  1u], w2  = table[wordsW +  2u], w3  = table[wordsW +  3u];
+    uint w4  = table[wordsW +  4u], w5  = table[wordsW +  5u], w6  = table[wordsW +  6u], w7  = table[wordsW +  7u];
+    uint w8  = table[wordsW +  8u], w9  = table[wordsW +  9u], w10 = table[wordsW + 10u];
+    uint w12 = table[wordsW + 12u], w13 = table[wordsW + 13u], w14 = table[wordsW + 14u], w15 = table[wordsW + 15u];
+
+    uint w16 = w0 + SIG0(w1) + w9 + SIG1(w14);
+    uint w17 = w1 + SIG0(w2) + w10 + SIG1(w15);
+    uint c18 = w2 + SIG0(w3) + SIG1(w16);
+    uint w19 = w3 + SIG0(w4) + w12 + SIG1(w17);
+    uint c20 = w4 + SIG0(w5) + w13;
+    uint w21 = w5 + SIG0(w6) + w14 + SIG1(w19);
+    uint c22 = w6 + SIG0(w7) + w15;
+    uint w23 = w7 + SIG0(w8) + w16 + SIG1(w21);
+    uint c24 = w8 + SIG0(w9) + w17;
+    uint c25 = w9 + SIG0(w10) + SIG1(w23);
+    uint c26 = w10 + w19;
+    uint c27 = SIG0(w12);
+
+    s_tpl[base + 16u] = w12; s_tpl[base + 17u] = w13; s_tpl[base + 18u] = w14; s_tpl[base + 19u] = w15;
+    s_tpl[base + 20u] = w16; s_tpl[base + 21u] = w17; s_tpl[base + 22u] = c18; s_tpl[base + 23u] = w19;
+    s_tpl[base + 24u] = c20; s_tpl[base + 25u] = w21; s_tpl[base + 26u] = c22; s_tpl[base + 27u] = w23;
+    s_tpl[base + 28u] = c24; s_tpl[base + 29u] = c25; s_tpl[base + 30u] = c26; s_tpl[base + 31u] = c27;
+}
+
+/* Folded Dual-52 inner + outer_top_fast evaluation reading constants from s_tpl[slot*32 .. +31]. */
+uint mode5_eval(uint slot, uint ltBe) {
+    uint base = slot * 32u;
+    uint f = s_tpl[base +  8u], g = s_tpl[base +  9u], h = s_tpl[base + 10u];
+    uint a = s_tpl[base + 11u] + ltBe;
+    uint b = s_tpl[base + 12u], c = s_tpl[base + 13u], d = s_tpl[base + 14u];
+    uint e = s_tpl[base + 15u] + ltBe;
+    uint w11 = ltBe;
+    uint w12 = s_tpl[base + 16u], w13 = s_tpl[base + 17u], w14 = s_tpl[base + 18u], w15 = s_tpl[base + 19u];
+
+    RND(e, f, g, h, a, b, c, d, 0x72be5d74u + w12);
+    RND(d, e, f, g, h, a, b, c, 0x80deb1feu + w13);
+    RND(c, d, e, f, g, h, a, b, 0x9bdc06a7u + w14);
+    RND(b, c, d, e, f, g, h, a, 0xc19bf174u + w15);
+
+    uint w0  = s_tpl[base + 20u];                        RND(a, b, c, d, e, f, g, h, 0xe49b69c1u + w0);
+    uint w1  = s_tpl[base + 21u];                        RND(h, a, b, c, d, e, f, g, 0xefbe4786u + w1);
+    uint w2  = s_tpl[base + 22u] + w11;                  RND(g, h, a, b, c, d, e, f, 0x0fc19dc6u + w2);
+    uint w3  = s_tpl[base + 23u];                        RND(f, g, h, a, b, c, d, e, 0x240ca1ccu + w3);
+    uint w4  = s_tpl[base + 24u] + SIG1(w2);             RND(e, f, g, h, a, b, c, d, 0x2de92c6fu + w4);
+    uint w5  = s_tpl[base + 25u];                        RND(d, e, f, g, h, a, b, c, 0x4a7484aau + w5);
+    uint w6  = s_tpl[base + 26u] + SIG1(w4);             RND(c, d, e, f, g, h, a, b, 0x5cb0a9dcu + w6);
+    uint w7  = s_tpl[base + 27u];                        RND(b, c, d, e, f, g, h, a, 0x76f988dau + w7);
+    uint w8  = s_tpl[base + 28u] + SIG1(w6);             RND(a, b, c, d, e, f, g, h, 0x983e5152u + w8);
+    uint w9  = s_tpl[base + 29u] + w2;                   RND(h, a, b, c, d, e, f, g, 0xa831c66du + w9);
+    uint w10 = s_tpl[base + 30u] + SIG0(w11) + SIG1(w8); RND(g, h, a, b, c, d, e, f, 0xb00327c8u + w10);
+    w11      = s_tpl[base + 31u] + w11 + w4 + SIG1(w9);  RND(f, g, h, a, b, c, d, e, 0xbf597fc7u + w11);
+    EXP(w12, w13, w5, w10); RND(e, f, g, h, a, b, c, d, 0xc6e00bf3u + w12);
+    EXP(w13, w14, w6, w11); RND(d, e, f, g, h, a, b, c, 0xd5a79147u + w13);
+    EXP(w14, w15, w7, w12); RND(c, d, e, f, g, h, a, b, 0x06ca6351u + w14);
+    EXP(w15, w0,  w8, w13); RND(b, c, d, e, f, g, h, a, 0x14292967u + w15);
+
+    SHA_TAIL_16(32)
+    SHA_TAIL_16(48)
+    return outer_top_fast(
+        s_tpl[base + 0u] + a, s_tpl[base + 1u] + b, s_tpl[base + 2u] + c, s_tpl[base + 3u] + d,
+        s_tpl[base + 4u] + e, s_tpl[base + 5u] + f, s_tpl[base + 6u] + g, s_tpl[base + 7u] + h
+    );
+}
+
+/* Pack 32 bits -> 8 bits by OR-ing each group of 4 adjacent bits (for cooperative near18 -> near16). */
+uint pack4_or(uint x) {
+    uint t = x | (x >> 1u);
+    t = (t | (t >> 2u)) & 0x11111111u;
+    t = (t | (t >> 3u)) & 0x03030303u;
+    t = (t | (t >> 6u)) & 0x000f000fu;
+    return (t | (t >> 12u)) & 0x000000ffu;
+}
+
+/* Pack 32 bits -> 16 bits by OR-ing each pair of adjacent bits (for cooperative near18 -> near17). */
+uint pack2_or(uint x) {
+    uint a = (x | (x >> 1u)) & 0x55555555u;
+    a = (a | (a >> 1u)) & 0x33333333u;
+    a = (a | (a >> 2u)) & 0x0f0f0f0fu;
+    a = (a | (a >> 4u)) & 0x00ff00ffu;
+    return (a | (a >> 8u)) & 0x0000ffffu;
+}
+
+bool near_stage1(uint nearOff, uint z0Top, uint z1Top) {
+    if (z0Top == 0xffffffffu || z1Top == 0xffffffffu) {
+        return true;
+    }
+    if (FC_SHM_MODE == 1u) {
+        uint top = ((z1Top - z0Top) >> 14u) & 0x1ffffu;
+        return ((s_near[top >> 5u] >> (top & 31u)) & 1u) != 0u;
+    }
+    if (FC_SHM_MODE == 2u) {
+        uint top = ((z1Top - z0Top) >> 15u) & 0xffffu;
+        return ((s_near[top >> 5u] >> (top & 31u)) & 1u) != 0u;
+    }
+    uint top = ((z1Top - z0Top) >> 13u) & 0x3ffffu;
+    return ((table[nearOff + (top >> 5u)] >> (top & 31u)) & 1u) != 0u;
+}
+
+bool near_top32_rad(uint rad, uint nk, uint top32Off, uint bktOff, uint z0Top, uint z1Top) {
+    if (z0Top == 0xffffffffu || z1Top == 0xffffffffu || rad >= 0x3fffffffu) {
+        return true;
+    }
+    uint est = (z1Top - z0Top) << 1u;
+    uint b = est >> 23u;
+    uint lo = bkt_at(bktOff, b);
+    uint hi = bkt_at(bktOff, b + 1u);
+    while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1u);
+        if (table[top32Off + mid] >= est) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    uint below = (lo == 0u) ? (nk - 1u) : (lo - 1u);
+    uint above = (lo == nk) ? 0u : lo;
+    uint db = est - table[top32Off + below];
+    if (db <= rad || db >= (0u - rad)) {
+        return true;
+    }
+    uint da = table[top32Off + above] - est;
+    return (da <= rad || da >= (0u - rad));
+}
+
+bool pins_epoch_verify_cold(uint o0, uint h, uint orderW, uint topo, uint ltBe, out uint kidOut) {
+    if (topo == 1u) {
+        W8 zHub = limbs_from_digest(outer_rolled(epoch_inner_rolled(1u + h, ltBe)));
+        bool b0Ok = true, b1Ok = true;
+        W8 seenB0 = W8_ZERO, seenB1 = W8_ZERO;
+        uint lastB0 = 0u, lastB1 = 0u;
+        for (uint p = 0u; p < h; p++) {
+            uint pos = (p == 0u) ? o0 : job[orderW + p];
+            W8 zGate = limbs_from_digest(outer_rolled(epoch_inner_rolled(1u + pos, ltBe)));
+            if (!star_gate_check(pos, zHub, zGate, b0Ok, b1Ok, seenB0, seenB1, lastB0, lastB1)) {
+                kidOut = 0u;
+                return false;
+            }
+        }
+        kidOut = b0Ok ? lastB0 : lastB1;
+        return true;
+    }
+    uint kid = 0u;
+    for (uint p = 0u; p < h; p++) {
+        uint pos = (p == 0u) ? o0 : job[orderW + p];
+        W8 z1W = outer_rolled(epoch_inner_rolled(1u + pos, ltBe));
+        W8 z0W = outer_rolled(epoch_inner_rolled(2u + pos, ltBe));
+        if (!check_words(pos, z0W, z1W, kid)) {
+            kidOut = 0u;
+            return false;
+        }
+    }
+    kidOut = kid;
+    return true;
+}
+
+void run_mode5_dual52() {
+    if (table[2u] != TABLE_VERSION || table[3u] != MODE_PINS_EPOCH || pc.baseHi != 0u) {
+        return;
+    }
+    uint h = table[17u];
+    if (h == 0u) {
+        return;
+    }
+
+    uint lid     = gl_LocalInvocationID.x;
+    uint lsz     = gl_WorkGroupSize.x;
+    uint orderW  = table[18u] >> 2u;
+    uint topo    = (SPEC != 0u) ? FC_TOPO : table[13u];
+    uint o0      = (SPEC != 0u) ? FC_O0 : job[orderW];
+    uint o1      = (SPEC != 0u && FC_O1 < h) ? FC_O1 : ((h > 1u) ? job[orderW + 1u] : o0);
+    uint z0Desc  = (topo == 1u) ? (1u + h) : (2u + o0);
+    uint nearOff = table[12u];
+    uint mask    = job[(table[16u] >> 2u) + 8u];
+
+    if (lid == 0u) {
+        q_cnt = 0u;
+        fold_desc_to_shm(0u, 1u + o0);
+        if (lsz == 1u) {
+            fold_desc_to_shm(1u, z0Desc);
+        }
+    }
+    if (lid == 1u) {
+        fold_desc_to_shm(1u, z0Desc);
+    }
+    if (FC_SHM_MODE == 1u) {
+        for (uint i = lid; i < 4096u; i += lsz) {
+            uint lo = table[nearOff + 2u * i];
+            uint hi = table[nearOff + 2u * i + 1u];
+            s_near[i] = pack2_or(lo) | (pack2_or(hi) << 16u);
+        }
+    } else if (FC_SHM_MODE == 2u) {
+        for (uint i = lid; i < 2048u; i += lsz) {
+            uint b0 = pack4_or(table[nearOff + 4u * i + 0u]);
+            uint b1 = pack4_or(table[nearOff + 4u * i + 1u]);
+            uint b2 = pack4_or(table[nearOff + 4u * i + 2u]);
+            uint b3 = pack4_or(table[nearOff + 4u * i + 3u]);
+            s_near[i] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+    }
+
+    barrier();
+
+    uint stride = max(FC_STRIDE, 1u);
+    uint offHi = 0u, offLo = 0u;
+    umulExtended(gl_GlobalInvocationID.x, stride, offHi, offLo);
+    uint todo = (offHi == 0u && offLo < pc.tries) ? min(stride, pc.tries - offLo) : 0u;
+    uint c0 = 0u;
+    uint k0 = uaddCarry(pc.baseLo, offLo, c0);
+    if (c0 != 0u) {
+        todo = 0u;
+    } else if (todo > 0u) {
+        uint room = 0xffffffffu - k0;
+        if (todo - 1u > room) {
+            todo = room + 1u;
+        }
+    }
+
+    /* Hot loop: Dual-52 D_tight + D_hub + Stage-1 bit test only (zero Stage-2 / cold code). */
+    for (uint it = 0u; it < todo; it++) {
+        uint k = k0 + it;
+        uint ltBe = bswap32(k ^ mask);
+        uint z1Top = mode5_eval(0u, ltBe);
+        uint z0Top = mode5_eval(1u, ltBe);
+        if (near_stage1(nearOff, z0Top, z1Top)) {
+            uint qs = atomicAdd(q_cnt, 1u);
+            if (qs < Q_CAP) {
+                q_k[qs]  = k;
+                q_zh[qs] = z0Top;
+                q_zt[qs] = z1Top;
+            }
+        }
+    }
+
+    barrier();
+
+    uint totalQ = q_cnt;
+    if (totalQ <= Q_CAP) {
+        if (lid < totalQ) {
+            bool useGate1 = (topo == 1u && h >= 2u && o1 < h && o1 != o0);
+            uint nk       = table[4u];
+            uint top32Off = table[14u];
+            uint bktOff   = table[15u];
+            uint winBase  = table[8u] >> 2u;
+            uint bHi0     = job[winBase + 16u * o0 + 7u];
+            uint rad0     = (bHi0 >= 0x3fffffffu) ? 0xffffffffu : (bHi0 + 9u);
+            uint bHi1     = useGate1 ? job[winBase + 16u * o1 + 7u] : 0u;
+            uint rad1     = (bHi1 >= 0x3fffffffu) ? 0xffffffffu : (bHi1 + 9u);
+            for (uint qi = lid; qi < totalQ; qi += lsz) {
+                uint k     = q_k[qi];
+                uint z0Top = q_zh[qi];
+                uint z1Top = q_zt[qi];
+                if (near_top32_rad(rad0, nk, top32Off, bktOff, z0Top, z1Top)) {
+                    uint ltBe = bswap32(k ^ mask);
+                    bool passGate1 = true;
+                    if (useGate1) {
+                        uint z2Top = epoch_digest_top_rolled(1u + o1, ltBe);
+                        passGate1 = near_top32_rad(rad1, nk, top32Off, bktOff, z0Top, z2Top);
+                    }
+                    if (passGate1) {
+                        uint kid = 0u;
+                        if (pins_epoch_verify_cold(o0, h, orderW, topo, ltBe, kid)) {
+                            report_hit(uvec2(k, 0u), kid, MODE_PINS_EPOCH);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        /* Queue overflow fallback (e.g. wide-window test jobs): verify every try directly. */
+        for (uint it = 0u; it < todo; it++) {
+            uint k = k0 + it;
+            uint ltBe = bswap32(k ^ mask);
+            uint kid = 0u;
+            if (pins_epoch_verify_cold(o0, h, orderW, topo, ltBe, kid)) {
+                report_hit(uvec2(k, 0u), kid, MODE_PINS_EPOCH);
+            }
+        }
+    }
+}
+
 /* ============================================================ entry point */
 
 void main() {
+    if (DUAL52_ON) {
+        run_mode5_dual52();
+        return;
+    }
+
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= pc.tries) {
         return;

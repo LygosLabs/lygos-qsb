@@ -21,32 +21,39 @@ typedef uint u32;
 typedef ulong u64;
 
 /* Compatibility version covering both the table layout and the kernel dispatch/buffer ABI
- * (dual device/constant bindings, function constants 0..14, and Args.stride nonces per thread).
+ * (dual device/constant bindings, function constants 0..17, and Args.stride nonces per thread).
  * 5: the dev spend modes' kernels (modes 4 and 5).
  * 6: mode 5 descriptors tightened to the 4-byte nLockTime slot at pre.len() - 8 (advanced midstate in ctab).
- * 7: 18-bit Stage-1 bitmask (32 KB), packed top32 + 512-bucket u16 index (ctab[14..15]), and star-topology
- *    (ctab[13] = 1) 4-neighbor dual-bank cold verification across all h gates. */
+ * 7: 18-bit Stage-1 bitmask (32 KB), packed top32 + 512-bucket u16 index (ctab[14..15]), star-topology
+ *    (ctab[13] = 1) 4-neighbor dual-bank cold verification across all h gates, and optional Dual-52 TG
+ *    stream-compaction fast path (function constants 15..17, backwards-compatible via is_function_constant_defined). */
 #define TABLE_VERSION 7u
 #define DESC_AT 48u
 #define DESC_LEN 16u
 #define PUSH 10
+#define DUAL52_Q_CAP 128u
 
-/* Compile-time specialization constants per job shape (set via MTLFunctionConstantValues in LQSBMetal.m). */
-constant bool FC_SPEC   [[function_constant(0)]];
-constant u32  FC_O0     [[function_constant(1)]];
-constant u32  FC_Q0     [[function_constant(2)]];
-constant u32  FC_R0     [[function_constant(3)]];
-constant u32  FC_SPILL0 [[function_constant(4)]];
-constant u32  FC_NB0    [[function_constant(5)]];
-constant u32  FC_Q1     [[function_constant(6)]];
-constant u32  FC_R1     [[function_constant(7)]];
-constant u32  FC_SPILL1 [[function_constant(8)]];
-constant u32  FC_NB1    [[function_constant(9)]];
-constant u32  FC_Q2     [[function_constant(10)]];
-constant u32  FC_R2     [[function_constant(11)]];
-constant u32  FC_SPILL2 [[function_constant(12)]];
-constant u32  FC_NB2    [[function_constant(13)]];
-constant u32  FC_NPOST  [[function_constant(14)]];
+/* Compile-time specialization constants per job shape (set via MTLFunctionConstantValues in LQSBMetal.m).
+ * Constants 15..17 are optional (guarded with is_function_constant_defined so older hosts setting only 0..14
+ * continue to specialize cleanly with Dual-52 disabled). */
+constant bool FC_SPEC     [[function_constant(0)]];
+constant u32  FC_O0       [[function_constant(1)]];
+constant u32  FC_Q0       [[function_constant(2)]];
+constant u32  FC_R0       [[function_constant(3)]];
+constant u32  FC_SPILL0   [[function_constant(4)]];
+constant u32  FC_NB0      [[function_constant(5)]];
+constant u32  FC_Q1       [[function_constant(6)]];
+constant u32  FC_R1       [[function_constant(7)]];
+constant u32  FC_SPILL1   [[function_constant(8)]];
+constant u32  FC_NB1      [[function_constant(9)]];
+constant u32  FC_Q2       [[function_constant(10)]];
+constant u32  FC_R2       [[function_constant(11)]];
+constant u32  FC_SPILL2   [[function_constant(12)]];
+constant u32  FC_NB2      [[function_constant(13)]];
+constant u32  FC_NPOST    [[function_constant(14)]];
+constant u32  FC_O1       [[function_constant(15)]];
+
+constant bool HAS_FC_O1   = is_function_constant_defined(FC_O1);
 
 /* a rotation to the right by n, 0 < n < 32 */
 #define ROR32(x, n) rotate((uint)(x), (uint)(32 - (n)))
@@ -80,25 +87,29 @@ constant u64 MN[4] = {0xBFD25E8CD0364141UL, 0xBAAEDCE6AF48A03BUL, 0xFFFFFFFFFFFF
 #define SIG1(x) (ROR32((x), 17) ^ ROR32((x), 19) ^ ((x) >> 10))
 #define EXP(w0, w1, w9, w14) ((w0) += SIG0(w1) + (w9) + SIG1(w14))
 
+/* 16 rounds with compile-time K256 base R for unrolled hot loops. */
+#define SHA_STEP_16(R)                                                                              \
+    EXP(w0, w1, w9, w14);   RND(a, b, c, d, e, f, g, h, K256[(R) +  0] + w0);                       \
+    EXP(w1, w2, w10, w15);  RND(h, a, b, c, d, e, f, g, K256[(R) +  1] + w1);                       \
+    EXP(w2, w3, w11, w0);   RND(g, h, a, b, c, d, e, f, K256[(R) +  2] + w2);                       \
+    EXP(w3, w4, w12, w1);   RND(f, g, h, a, b, c, d, e, K256[(R) +  3] + w3);                       \
+    EXP(w4, w5, w13, w2);   RND(e, f, g, h, a, b, c, d, K256[(R) +  4] + w4);                       \
+    EXP(w5, w6, w14, w3);   RND(d, e, f, g, h, a, b, c, K256[(R) +  5] + w5);                       \
+    EXP(w6, w7, w15, w4);   RND(c, d, e, f, g, h, a, b, K256[(R) +  6] + w6);                       \
+    EXP(w7, w8, w0, w5);    RND(b, c, d, e, f, g, h, a, K256[(R) +  7] + w7);                       \
+    EXP(w8, w9, w1, w6);    RND(a, b, c, d, e, f, g, h, K256[(R) +  8] + w8);                       \
+    EXP(w9, w10, w2, w7);   RND(h, a, b, c, d, e, f, g, K256[(R) +  9] + w9);                       \
+    EXP(w10, w11, w3, w8);  RND(g, h, a, b, c, d, e, f, K256[(R) + 10] + w10);                      \
+    EXP(w11, w12, w4, w9);  RND(f, g, h, a, b, c, d, e, K256[(R) + 11] + w11);                      \
+    EXP(w12, w13, w5, w10); RND(e, f, g, h, a, b, c, d, K256[(R) + 12] + w12);                      \
+    EXP(w13, w14, w6, w11); RND(d, e, f, g, h, a, b, c, K256[(R) + 13] + w13);                      \
+    EXP(w14, w15, w7, w12); RND(c, d, e, f, g, h, a, b, K256[(R) + 14] + w14);                      \
+    EXP(w15, w0, w8, w13);  RND(b, c, d, e, f, g, h, a, K256[(R) + 15] + w15);
+
 /* Rounds 16..63 over scalar message words w0..w15 (3 iterations of 16 rounds). */
 #define SHA_TAIL_ROUNDS()                                                                           \
     for (int r_ = 16; r_ < 64; r_ += 16) {                                                          \
-        EXP(w0, w1, w9, w14);   RND(a, b, c, d, e, f, g, h, K256[r_ +  0] + w0);                    \
-        EXP(w1, w2, w10, w15);  RND(h, a, b, c, d, e, f, g, K256[r_ +  1] + w1);                    \
-        EXP(w2, w3, w11, w0);   RND(g, h, a, b, c, d, e, f, K256[r_ +  2] + w2);                    \
-        EXP(w3, w4, w12, w1);   RND(f, g, h, a, b, c, d, e, K256[r_ +  3] + w3);                    \
-        EXP(w4, w5, w13, w2);   RND(e, f, g, h, a, b, c, d, K256[r_ +  4] + w4);                    \
-        EXP(w5, w6, w14, w3);   RND(d, e, f, g, h, a, b, c, K256[r_ +  5] + w5);                    \
-        EXP(w6, w7, w15, w4);   RND(c, d, e, f, g, h, a, b, K256[r_ +  6] + w6);                    \
-        EXP(w7, w8, w0, w5);    RND(b, c, d, e, f, g, h, a, K256[r_ +  7] + w7);                    \
-        EXP(w8, w9, w1, w6);    RND(a, b, c, d, e, f, g, h, K256[r_ +  8] + w8);                    \
-        EXP(w9, w10, w2, w7);   RND(h, a, b, c, d, e, f, g, K256[r_ +  9] + w9);                    \
-        EXP(w10, w11, w3, w8);  RND(g, h, a, b, c, d, e, f, K256[r_ + 10] + w10);                   \
-        EXP(w11, w12, w4, w9);  RND(f, g, h, a, b, c, d, e, K256[r_ + 11] + w11);                   \
-        EXP(w12, w13, w5, w10); RND(e, f, g, h, a, b, c, d, K256[r_ + 12] + w12);                   \
-        EXP(w13, w14, w6, w11); RND(d, e, f, g, h, a, b, c, K256[r_ + 13] + w13);                   \
-        EXP(w14, w15, w7, w12); RND(c, d, e, f, g, h, a, b, K256[r_ + 14] + w14);                   \
-        EXP(w15, w0, w8, w13);  RND(b, c, d, e, f, g, h, a, K256[r_ + 15] + w15);                   \
+        SHA_STEP_16(r_)                                                                             \
     }
 
 /* What a launch passes besides the buffers: first index, tries, tries/thread (subset), hit cap, nonce stride. */
@@ -1004,6 +1015,337 @@ static bool pins_epoch_verify_cold(device const u32 *job, device const u32 *tab,
     }
     kid_out = kid;
     return true;
+}
+
+/* Outer SHA-256 returning ONLY word 0, with folded Round 0, sparse Rounds 16..31, and unrolled 32..63. */
+static inline u32 outer_top_fast(u32 w0, u32 w1, u32 w2, u32 w3, u32 w4, u32 w5, u32 w6, u32 w7) {
+    u32 a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u, d = 0x98c7e2a2u + w0;
+    u32 e = 0x510e527fu, f = 0x9b05688cu, g = 0x1f83d9abu, h = 0xfc08884du + w0;
+    RND(h, a, b, c, d, e, f, g, 0x71374491u + w1);
+    RND(g, h, a, b, c, d, e, f, 0xb5c0fbcfu + w2);
+    RND(f, g, h, a, b, c, d, e, 0xe9b5dba5u + w3);
+    RND(e, f, g, h, a, b, c, d, 0x3956c25bu + w4);
+    RND(d, e, f, g, h, a, b, c, 0x59f111f1u + w5);
+    RND(c, d, e, f, g, h, a, b, 0x923f82a4u + w6);
+    RND(b, c, d, e, f, g, h, a, 0xab1c5ed5u + w7);
+    RND(a, b, c, d, e, f, g, h, 0x5807aa98u);
+    RND(h, a, b, c, d, e, f, g, 0x12835b01u);
+    RND(g, h, a, b, c, d, e, f, 0x243185beu);
+    RND(f, g, h, a, b, c, d, e, 0x550c7dc3u);
+    RND(e, f, g, h, a, b, c, d, 0x72be5d74u);
+    RND(d, e, f, g, h, a, b, c, 0x80deb1feu);
+    RND(c, d, e, f, g, h, a, b, 0x9bdc06a7u);
+    RND(b, c, d, e, f, g, h, a, 0xc19bf274u);
+
+    w0  = w0 + SIG0(w1);                         RND(a, b, c, d, e, f, g, h, 0xe49b69c1u + w0);
+    w1  = w1 + SIG0(w2) + 0x00a00000u;           RND(h, a, b, c, d, e, f, g, 0xefbe4786u + w1);
+    w2  = w2 + SIG0(w3) + SIG1(w0);              RND(g, h, a, b, c, d, e, f, 0x0fc19dc6u + w2);
+    w3  = w3 + SIG0(w4) + SIG1(w1);              RND(f, g, h, a, b, c, d, e, 0x240ca1ccu + w3);
+    w4  = w4 + SIG0(w5) + SIG1(w2);              RND(e, f, g, h, a, b, c, d, 0x2de92c6fu + w4);
+    w5  = w5 + SIG0(w6) + SIG1(w3);              RND(d, e, f, g, h, a, b, c, 0x4a7484aau + w5);
+    w6  = w6 + SIG0(w7) + 256u + SIG1(w4);       RND(c, d, e, f, g, h, a, b, 0x5cb0a9dcu + w6);
+    w7  = w7 + 0x11002000u + w0 + SIG1(w5);      RND(b, c, d, e, f, g, h, a, 0x76f988dau + w7);
+    u32 w8  = 0x80000000u + w1 + SIG1(w6);       RND(a, b, c, d, e, f, g, h, 0x983e5152u + w8);
+    u32 w9  = w2 + SIG1(w7);                     RND(h, a, b, c, d, e, f, g, 0xa831c66du + w9);
+    u32 w10 = w3 + SIG1(w8);                     RND(g, h, a, b, c, d, e, f, 0xb00327c8u + w10);
+    u32 w11 = w4 + SIG1(w9);                     RND(f, g, h, a, b, c, d, e, 0xbf597fc7u + w11);
+    u32 w12 = w5 + SIG1(w10);                    RND(e, f, g, h, a, b, c, d, 0xc6e00bf3u + w12);
+    u32 w13 = w6 + SIG1(w11);                    RND(d, e, f, g, h, a, b, c, 0xd5a79147u + w13);
+    u32 w14 = 0x00400022u + w7 + SIG1(w12);      RND(c, d, e, f, g, h, a, b, 0x06ca6351u + w14);
+    u32 w15 = 256u + SIG0(w0) + w8 + SIG1(w13);  RND(b, c, d, e, f, g, h, a, 0x14292967u + w15);
+
+    SHA_STEP_16(32)
+    SHA_STEP_16(48)
+    return 0x6a09e667u + a;
+}
+
+/* Fold a Dual-52 TV7 descriptor (q=11, r=0, spill=0, nb=1) once per threadgroup into s_tpl[slot*32 .. +31]. */
+static inline void fold_desc_to_tg(constant u32 *ctab, threadgroup u32 *s_tpl, u32 slot, u32 desc_idx) {
+    const u32 base = slot * 32u;
+    constant u32 *d = ctab + DESC_AT + DESC_LEN * desc_idx;
+    const u32 mid_w = d[0];
+    const u32 words_w = d[5];
+    for (u32 i = 0u; i < 8u; i++) {
+        s_tpl[base + i] = ctab[mid_w + i];
+    }
+    const u32 f = d[8], g = d[9], h = d[10], a = d[11];
+    const u32 b = d[12], c = d[13], dd = d[14], e = d[15];
+    const u32 s1 = ROR32(b, 6) ^ ROR32(b, 11) ^ ROR32(b, 25);
+    const u32 ch = ((b & (c ^ dd)) ^ dd);
+    const u32 t1_c = e + s1 + ch + 0x550c7dc3u;
+    const u32 s0 = ROR32(f, 2) ^ ROR32(f, 13) ^ ROR32(f, 22);
+    const u32 maj = ((f & (g | h)) | (g & h));
+    const u32 t2_c = s0 + maj;
+    s_tpl[base +  8u] = f;        s_tpl[base +  9u] = g;
+    s_tpl[base + 10u] = h;        s_tpl[base + 11u] = a + t1_c;
+    s_tpl[base + 12u] = b;        s_tpl[base + 13u] = c;
+    s_tpl[base + 14u] = dd;       s_tpl[base + 15u] = t1_c + t2_c;
+
+    const u32 w0  = ctab[words_w +  0u], w1  = ctab[words_w +  1u], w2  = ctab[words_w +  2u], w3  = ctab[words_w +  3u];
+    const u32 w4  = ctab[words_w +  4u], w5  = ctab[words_w +  5u], w6  = ctab[words_w +  6u], w7  = ctab[words_w +  7u];
+    const u32 w8  = ctab[words_w +  8u], w9  = ctab[words_w +  9u], w10 = ctab[words_w + 10u];
+    const u32 w12 = ctab[words_w + 12u], w13 = ctab[words_w + 13u], w14 = ctab[words_w + 14u], w15 = ctab[words_w + 15u];
+
+    const u32 w16 = w0 + SIG0(w1) + w9 + SIG1(w14);
+    const u32 w17 = w1 + SIG0(w2) + w10 + SIG1(w15);
+    const u32 c18 = w2 + SIG0(w3) + SIG1(w16);
+    const u32 w19 = w3 + SIG0(w4) + w12 + SIG1(w17);
+    const u32 c20 = w4 + SIG0(w5) + w13;
+    const u32 w21 = w5 + SIG0(w6) + w14 + SIG1(w19);
+    const u32 c22 = w6 + SIG0(w7) + w15;
+    const u32 w23 = w7 + SIG0(w8) + w16 + SIG1(w21);
+    const u32 c24 = w8 + SIG0(w9) + w17;
+    const u32 c25 = w9 + SIG0(w10) + SIG1(w23);
+    const u32 c26 = w10 + w19;
+    const u32 c27 = SIG0(w12);
+
+    s_tpl[base + 16u] = w12; s_tpl[base + 17u] = w13; s_tpl[base + 18u] = w14; s_tpl[base + 19u] = w15;
+    s_tpl[base + 20u] = w16; s_tpl[base + 21u] = w17; s_tpl[base + 22u] = c18; s_tpl[base + 23u] = w19;
+    s_tpl[base + 24u] = c20; s_tpl[base + 25u] = w21; s_tpl[base + 26u] = c22; s_tpl[base + 27u] = w23;
+    s_tpl[base + 28u] = c24; s_tpl[base + 29u] = c25; s_tpl[base + 30u] = c26; s_tpl[base + 31u] = c27;
+}
+
+/* Folded Dual-52 inner + outer_top_fast evaluation reading constants from threadgroup s_tpl[slot*32 .. +31]. */
+static inline u32 mode5_eval_tg(threadgroup const u32 *s_tpl, u32 slot, u32 lt_be) {
+    const u32 base = slot * 32u;
+    u32 f = s_tpl[base +  8u], g = s_tpl[base +  9u], h = s_tpl[base + 10u];
+    u32 a = s_tpl[base + 11u] + lt_be;
+    u32 b = s_tpl[base + 12u], c = s_tpl[base + 13u], d = s_tpl[base + 14u];
+    u32 e = s_tpl[base + 15u] + lt_be;
+    u32 w11 = lt_be;
+    u32 w12 = s_tpl[base + 16u], w13 = s_tpl[base + 17u], w14 = s_tpl[base + 18u], w15 = s_tpl[base + 19u];
+
+    RND(e, f, g, h, a, b, c, d, 0x72be5d74u + w12);
+    RND(d, e, f, g, h, a, b, c, 0x80deb1feu + w13);
+    RND(c, d, e, f, g, h, a, b, 0x9bdc06a7u + w14);
+    RND(b, c, d, e, f, g, h, a, 0xc19bf174u + w15);
+
+    u32 w0  = s_tpl[base + 20u];                        RND(a, b, c, d, e, f, g, h, 0xe49b69c1u + w0);
+    u32 w1  = s_tpl[base + 21u];                        RND(h, a, b, c, d, e, f, g, 0xefbe4786u + w1);
+    u32 w2  = s_tpl[base + 22u] + w11;                  RND(g, h, a, b, c, d, e, f, 0x0fc19dc6u + w2);
+    u32 w3  = s_tpl[base + 23u];                        RND(f, g, h, a, b, c, d, e, 0x240ca1ccu + w3);
+    u32 w4  = s_tpl[base + 24u] + SIG1(w2);             RND(e, f, g, h, a, b, c, d, 0x2de92c6fu + w4);
+    u32 w5  = s_tpl[base + 25u];                        RND(d, e, f, g, h, a, b, c, 0x4a7484aau + w5);
+    u32 w6  = s_tpl[base + 26u] + SIG1(w4);             RND(c, d, e, f, g, h, a, b, 0x5cb0a9dcu + w6);
+    u32 w7  = s_tpl[base + 27u];                        RND(b, c, d, e, f, g, h, a, 0x76f988dau + w7);
+    u32 w8  = s_tpl[base + 28u] + SIG1(w6);             RND(a, b, c, d, e, f, g, h, 0x983e5152u + w8);
+    u32 w9  = s_tpl[base + 29u] + w2;                   RND(h, a, b, c, d, e, f, g, 0xa831c66du + w9);
+    u32 w10 = s_tpl[base + 30u] + SIG0(w11) + SIG1(w8); RND(g, h, a, b, c, d, e, f, 0xb00327c8u + w10);
+    w11     = s_tpl[base + 31u] + w11 + w4 + SIG1(w9);  RND(f, g, h, a, b, c, d, e, 0xbf597fc7u + w11);
+    EXP(w12, w13, w5, w10); RND(e, f, g, h, a, b, c, d, 0xc6e00bf3u + w12);
+    EXP(w13, w14, w6, w11); RND(d, e, f, g, h, a, b, c, 0xd5a79147u + w13);
+    EXP(w14, w15, w7, w12); RND(c, d, e, f, g, h, a, b, 0x06ca6351u + w14);
+    EXP(w15, w0,  w8, w13); RND(b, c, d, e, f, g, h, a, 0x14292967u + w15);
+
+    SHA_STEP_16(32)
+    SHA_STEP_16(48)
+    return outer_top_fast(
+        s_tpl[base + 0u] + a, s_tpl[base + 1u] + b, s_tpl[base + 2u] + c, s_tpl[base + 3u] + d,
+        s_tpl[base + 4u] + e, s_tpl[base + 5u] + f, s_tpl[base + 6u] + g, s_tpl[base + 7u] + h
+    );
+}
+
+static inline u32 pack2_or(u32 x) {
+    u32 a = (x | (x >> 1u)) & 0x55555555u;
+    a = (a | (a >> 1u)) & 0x33333333u;
+    a = (a | (a >> 2u)) & 0x0f0f0f0fu;
+    a = (a | (a >> 4u)) & 0x00ff00ffu;
+    return (a | (a >> 8u)) & 0x0000ffffu;
+}
+
+static inline u32 pack4_or(u32 x) {
+    u32 t = x | (x >> 1u);
+    t = (t | (t >> 2u)) & 0x11111111u;
+    t = (t | (t >> 3u)) & 0x03030303u;
+    t = (t | (t >> 6u)) & 0x000f000fu;
+    return (t | (t >> 12u)) & 0x000000ffu;
+}
+
+static inline bool near_stage1_tg(device const u32 *tab, threadgroup const u32 *s_near,
+                                  u32 near_off, u32 shm_mode, u32 z0_top, u32 z1_top) {
+    if (z0_top == 0xffffffffu || z1_top == 0xffffffffu) return true;
+    if (shm_mode == 1u) {
+        const u32 top = ((z1_top - z0_top) >> 14u) & 0x1ffffu;
+        return ((s_near[top >> 5u] >> (top & 31u)) & 1u) != 0u;
+    }
+    if (shm_mode == 2u) {
+        const u32 top = ((z1_top - z0_top) >> 15u) & 0xffffu;
+        return ((s_near[top >> 5u] >> (top & 31u)) & 1u) != 0u;
+    }
+    const u32 top = ((z1_top - z0_top) >> 13u) & 0x3ffffu;
+    return ((tab[near_off + (top >> 5u)] >> (top & 31u)) & 1u) != 0u;
+}
+
+__attribute__((noinline))
+static u32 epoch_digest_top_generic(constant u32 *ctab, u32 t, u32 lt_be) {
+    constant u32 *d = ctab + DESC_AT + DESC_LEN * t;
+    u32 st[8];
+    epoch_inner_const(ctab, t, d[2], d[3], d[4], d[1], lt_be, st);
+    return outer_top_fast(st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
+}
+
+/* Mode 5 Dual-52 + Threadgroup Stage-1 Stream Compaction + 2-Gate epilogue.
+ * Reached uniformly by every thread in the threadgroup (no early return before barriers). */
+static inline void pins_epoch_dual52(device const u32 *job, device const u32 *tab,
+                                     constant Args &a, device atomic_uint *cnt, device u32 *hits,
+                                     constant u32 *cjob, constant u32 *ctab,
+                                     threadgroup u32 *s_tpl, threadgroup atomic_uint *q_cnt,
+                                     threadgroup u32 *q_k, threadgroup u32 *q_zh, threadgroup u32 *q_zt,
+                                     threadgroup u32 *s_near, u32 shm_mode,
+                                     uint idx, uint lid, uint lsize) {
+    const u32 h = ctab[17];
+    if (h == 0u || a.base >= 0x100000000ULL) return;
+    const u32 order = ctab[18] >> 2;
+    const u32 o0 = FC_SPEC ? FC_O0 : cjob[order];
+    const u32 o1 = (FC_SPEC && HAS_FC_O1 && FC_O1 < h) ? FC_O1 : ((h > 1u) ? cjob[order + 1u] : o0);
+    const u32 topo = ctab[13];
+    const u32 z0_desc = (topo == 1u) ? (1u + h) : (2u + o0);
+    const u32 near_off = ctab[12];
+    const u32 val = ctab[16] >> 2;
+    const u32 mask = cjob[val + 8u];
+
+    if (lid == 0u) {
+        atomic_store_explicit(q_cnt, 0u, memory_order_relaxed);
+        fold_desc_to_tg(ctab, s_tpl, 0u, 1u + o0);
+        if (lsize == 1u) fold_desc_to_tg(ctab, s_tpl, 1u, z0_desc);
+    }
+    if (lid == 1u) {
+        fold_desc_to_tg(ctab, s_tpl, 1u, z0_desc);
+    }
+    if (shm_mode == 1u) {
+        for (u32 i = lid; i < 4096u; i += lsize) {
+            const u32 lo = tab[near_off + 2u * i];
+            const u32 hi = tab[near_off + 2u * i + 1u];
+            s_near[i] = pack2_or(lo) | (pack2_or(hi) << 16u);
+        }
+    } else if (shm_mode == 2u) {
+        for (u32 i = lid; i < 2048u; i += lsize) {
+            const u32 b0 = pack4_or(tab[near_off + 4u * i + 0u]);
+            const u32 b1 = pack4_or(tab[near_off + 4u * i + 1u]);
+            const u32 b2 = pack4_or(tab[near_off + 4u * i + 2u]);
+            const u32 b3 = pack4_or(tab[near_off + 4u * i + 3u]);
+            s_near[i] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const u32 stride = a.stride > 0u ? a.stride : 1u;
+    const u64 off0 = (u64)idx * (u64)stride;
+    u32 todo = (off0 < (u64)a.count) ? (u32)min((u64)stride, (u64)a.count - off0) : 0u;
+    const u64 room = 0x100000000ULL - a.base;
+    if (off0 >= room) {
+        todo = 0u;
+    } else if ((u64)todo > room - off0) {
+        todo = (u32)(room - off0);
+    }
+    const u32 k0 = (u32)(a.base + off0);
+
+    /* Hot loop: Dual-52 D_tight + D_hub + Stage-1 filter only (zero Stage-2 / cold code). */
+    for (u32 it = 0u; it < todo; it++) {
+        const u32 k = k0 + it;
+        const u32 lt_be = bswap(k ^ mask);
+        const u32 z1_top = mode5_eval_tg(s_tpl, 0u, lt_be);
+        const u32 z0_top = mode5_eval_tg(s_tpl, 1u, lt_be);
+        if (near_stage1_tg(tab, s_near, near_off, shm_mode, z0_top, z1_top)) {
+            const u32 qs = atomic_fetch_add_explicit(q_cnt, 1u, memory_order_relaxed);
+            if (qs < DUAL52_Q_CAP) {
+                q_k[qs]  = k;
+                q_zh[qs] = z0_top;
+                q_zt[qs] = z1_top;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool use_gate1 = (topo == 1u && h >= 2u && o1 < h && o1 != o0);
+    const u32 total_q = atomic_load_explicit(q_cnt, memory_order_relaxed);
+    if (total_q <= DUAL52_Q_CAP) {
+        for (u32 qi = lid; qi < total_q; qi += lsize) {
+            const u32 k = q_k[qi];
+            const u32 z0_top = q_zh[qi];
+            const u32 z1_top = q_zt[qi];
+            if (near_top32(job, tab, ctab, o0, z0_top, z1_top)) {
+                const u32 lt_be = bswap(k ^ mask);
+                bool pass_gate1 = true;
+                if (use_gate1) {
+                    const u32 z2_top = epoch_digest_top_generic(ctab, 1u + o1, lt_be);
+                    pass_gate1 = near_top32(job, tab, ctab, o1, z0_top, z2_top);
+                }
+                if (pass_gate1) {
+                    u32 kid = 0u;
+                    if (pins_epoch_verify_cold(job, tab, cjob, ctab, o0, h, order, topo, lt_be, kid)) {
+                        report(job, cnt, hits, a.cap, (u64)k, kid, 5u);
+                    }
+                }
+            }
+        }
+    } else {
+        /* Queue overflow fallback (e.g. wide-window test jobs): verify every try directly. */
+        for (u32 it = 0u; it < todo; it++) {
+            const u32 k = k0 + it;
+            const u32 lt_be = bswap(k ^ mask);
+            u32 kid = 0u;
+            if (pins_epoch_verify_cold(job, tab, cjob, ctab, o0, h, order, topo, lt_be, kid)) {
+                report(job, cnt, hits, a.cap, (u64)k, kid, 5u);
+            }
+        }
+    }
+}
+
+/* Mode 5 Dual-52 entry points with outermost-scope threadgroup declarations (MSL 4.4 compliant):
+ * - lqsb_pins_epoch_dual52:       1.75 KB TG mem (global near18 in L2/SLC)
+ * - lqsb_pins_epoch_dual52_shm17: 17.75 KB TG mem (cooperative 16 KB near17)
+ * - lqsb_pins_epoch_dual52_shm16:  9.75 KB TG mem (cooperative  8 KB near16) */
+kernel void lqsb_pins_epoch_dual52(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
+                                   constant Args &a [[buffer(2)]], device atomic_uint *cnt [[buffer(3)]],
+                                   device u32 *hits [[buffer(4)]],
+                                   constant u32 *cjob [[buffer(5)]], constant u32 *ctab [[buffer(6)]],
+                                   uint idx [[thread_position_in_grid]],
+                                   uint lid [[thread_index_in_threadgroup]],
+                                   uint lsize [[threads_per_threadgroup]]) {
+    threadgroup u32 s_tpl[64];
+    threadgroup atomic_uint q_cnt;
+    threadgroup u32 q_k[DUAL52_Q_CAP];
+    threadgroup u32 q_zh[DUAL52_Q_CAP];
+    threadgroup u32 q_zt[DUAL52_Q_CAP];
+    pins_epoch_dual52(job, tab, a, cnt, hits, cjob, ctab,
+                      s_tpl, &q_cnt, q_k, q_zh, q_zt, s_tpl, 0u, idx, lid, lsize);
+}
+
+kernel void lqsb_pins_epoch_dual52_shm17(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
+                                         constant Args &a [[buffer(2)]], device atomic_uint *cnt [[buffer(3)]],
+                                         device u32 *hits [[buffer(4)]],
+                                         constant u32 *cjob [[buffer(5)]], constant u32 *ctab [[buffer(6)]],
+                                         uint idx [[thread_position_in_grid]],
+                                         uint lid [[thread_index_in_threadgroup]],
+                                         uint lsize [[threads_per_threadgroup]]) {
+    threadgroup u32 s_tpl[64];
+    threadgroup atomic_uint q_cnt;
+    threadgroup u32 q_k[DUAL52_Q_CAP];
+    threadgroup u32 q_zh[DUAL52_Q_CAP];
+    threadgroup u32 q_zt[DUAL52_Q_CAP];
+    threadgroup u32 s_near17[4096];
+    pins_epoch_dual52(job, tab, a, cnt, hits, cjob, ctab,
+                      s_tpl, &q_cnt, q_k, q_zh, q_zt, s_near17, 1u, idx, lid, lsize);
+}
+
+kernel void lqsb_pins_epoch_dual52_shm16(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
+                                         constant Args &a [[buffer(2)]], device atomic_uint *cnt [[buffer(3)]],
+                                         device u32 *hits [[buffer(4)]],
+                                         constant u32 *cjob [[buffer(5)]], constant u32 *ctab [[buffer(6)]],
+                                         uint idx [[thread_position_in_grid]],
+                                         uint lid [[thread_index_in_threadgroup]],
+                                         uint lsize [[threads_per_threadgroup]]) {
+    threadgroup u32 s_tpl[64];
+    threadgroup atomic_uint q_cnt;
+    threadgroup u32 q_k[DUAL52_Q_CAP];
+    threadgroup u32 q_zh[DUAL52_Q_CAP];
+    threadgroup u32 q_zt[DUAL52_Q_CAP];
+    threadgroup u32 s_near16[2048];
+    pins_epoch_dual52(job, tab, a, cnt, hits, cjob, ctab,
+                      s_tpl, &q_cnt, q_k, q_zh, q_zt, s_near16, 2u, idx, lid, lsize);
 }
 
 /* Mode 5, two-level: one epoch of 2^32 tries. Only the 4-byte nLockTime at pre.len() - 8 moves per try

@@ -28,12 +28,23 @@ use std::arch::aarch64::{
     vsetq_lane_u32, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
 };
 
-use crate::fast::{EpochFast, Fast, Filter, Suffix};
+use crate::fast::{EpochFast, Fast, Filter, Stage2, Suffix};
 use crate::job::{
-    unrank, Hit, Job, LegacyNonce, LegacySubset, PinsEpoch, PinsNonce, Template, Window, PUSH,
+    unrank, Hit, Job, LegacyNonce, LegacySubset, PinsEpoch, PinsNonce, Template, Topology, Window,
+    PUSH,
 };
 use crate::sha256::{state_bytes, Kw, IV, K256};
 use zeroize::{Zeroize, Zeroizing};
+
+#[inline]
+const fn ssig0(x: u32) -> u32 {
+    x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
+}
+
+#[inline]
+const fn ssig1(x: u32) -> u32 {
+    x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
+}
 
 /// A template pre-laid out for ARMv8 NEON/SHA-2: big-endian words for the up-to-2 slot blocks
 /// plus `kw` schedules for any fixed blocks after them.
@@ -129,6 +140,13 @@ impl ArmFast {
             kw,
         })
     }
+
+    /// Whether this template matches the Dual-52 layout (`slot == 44`, `slot_len == 4`,
+    /// `head_len == 1`, `kw.is_empty()`): 4-byte aligned `nLockTime` in word 11 of a single block.
+    #[inline]
+    pub(crate) fn is_dual52(&self) -> bool {
+        self.slot == 44 && self.slot_len == 4 && self.head_len == 1 && self.kw.is_empty()
+    }
 }
 
 impl Drop for ArmFast {
@@ -209,6 +227,105 @@ macro_rules! tail_quads_2x {
         step_only!(13, $m01, $m11);
         step_only!(14, $m02, $m12);
         step_only!(15, $m03, $m13);
+    }};
+}
+
+/// Unrolled quads 4..14 (rounds 16..59) for 4 interleaved lanes (28/32 NEON registers, zero spills).
+/// Saturates 2- and 3-pipe ARMv8 SHA-2 execution units across quads 12..15 where no SU0/SU1 runs.
+macro_rules! tail_quads_4x_4_14 {
+    (
+        $kp:expr,
+        $a0:expr, $e0:expr, $m00:expr, $m01:expr, $m02:expr, $m03:expr,
+        $a1:expr, $e1:expr, $m10:expr, $m11:expr, $m12:expr, $m13:expr,
+        $a2:expr, $e2:expr, $m20:expr, $m21:expr, $m22:expr, $m23:expr,
+        $a3:expr, $e3:expr, $m30:expr, $m31:expr, $m32:expr, $m33:expr
+    ) => {{
+        macro_rules! step_sched {
+            ($q:expr, $u0:expr, $v0:expr, $x0:expr, $y0:expr, $u1:expr, $v1:expr, $x1:expr, $y1:expr, $u2:expr, $v2:expr, $x2:expr, $y2:expr, $u3:expr, $v3:expr, $x3:expr, $y3:expr) => {{
+                let k = kq($kp, $q);
+                let wk0 = vaddq_u32($u0, k);
+                let wk1 = vaddq_u32($u1, k);
+                round_quad!($a0, $e0, wk0);
+                round_quad!($a1, $e1, wk1);
+                let wk2 = vaddq_u32($u2, k);
+                let wk3 = vaddq_u32($u3, k);
+                round_quad!($a2, $e2, wk2);
+                round_quad!($a3, $e3, wk3);
+                sched_quad!($u0, $v0, $x0, $y0);
+                sched_quad!($u1, $v1, $x1, $y1);
+                sched_quad!($u2, $v2, $x2, $y2);
+                sched_quad!($u3, $v3, $x3, $y3);
+            }};
+        }
+        macro_rules! step_only {
+            ($q:expr, $u0:expr, $u1:expr, $u2:expr, $u3:expr) => {{
+                let k = kq($kp, $q);
+                let wk0 = vaddq_u32($u0, k);
+                let wk1 = vaddq_u32($u1, k);
+                round_quad!($a0, $e0, wk0);
+                round_quad!($a1, $e1, wk1);
+                let wk2 = vaddq_u32($u2, k);
+                let wk3 = vaddq_u32($u3, k);
+                round_quad!($a2, $e2, wk2);
+                round_quad!($a3, $e3, wk3);
+            }};
+        }
+        step_sched!(
+            4, $m00, $m01, $m02, $m03, $m10, $m11, $m12, $m13, $m20, $m21, $m22, $m23, $m30, $m31,
+            $m32, $m33
+        );
+        step_sched!(
+            5, $m01, $m02, $m03, $m00, $m11, $m12, $m13, $m10, $m21, $m22, $m23, $m20, $m31, $m32,
+            $m33, $m30
+        );
+        step_sched!(
+            6, $m02, $m03, $m00, $m01, $m12, $m13, $m10, $m11, $m22, $m23, $m20, $m21, $m32, $m33,
+            $m30, $m31
+        );
+        step_sched!(
+            7, $m03, $m00, $m01, $m02, $m13, $m10, $m11, $m12, $m23, $m20, $m21, $m22, $m33, $m30,
+            $m31, $m32
+        );
+        step_sched!(
+            8, $m00, $m01, $m02, $m03, $m10, $m11, $m12, $m13, $m20, $m21, $m22, $m23, $m30, $m31,
+            $m32, $m33
+        );
+        step_sched!(
+            9, $m01, $m02, $m03, $m00, $m11, $m12, $m13, $m10, $m21, $m22, $m23, $m20, $m31, $m32,
+            $m33, $m30
+        );
+        step_sched!(
+            10, $m02, $m03, $m00, $m01, $m12, $m13, $m10, $m11, $m22, $m23, $m20, $m21, $m32, $m33,
+            $m30, $m31
+        );
+        step_sched!(
+            11, $m03, $m00, $m01, $m02, $m13, $m10, $m11, $m12, $m23, $m20, $m21, $m22, $m33, $m30,
+            $m31, $m32
+        );
+        step_only!(12, $m00, $m10, $m20, $m30);
+        step_only!(13, $m01, $m11, $m21, $m31);
+        step_only!(14, $m02, $m12, $m22, $m32);
+    }};
+}
+
+/// Unrolled quads 4..16 (rounds 16..63) for 4 interleaved lanes (full `a` and `e` state).
+macro_rules! tail_quads_4x {
+    (
+        $kp:expr,
+        $a0:expr, $e0:expr, $m00:expr, $m01:expr, $m02:expr, $m03:expr,
+        $a1:expr, $e1:expr, $m10:expr, $m11:expr, $m12:expr, $m13:expr,
+        $a2:expr, $e2:expr, $m20:expr, $m21:expr, $m22:expr, $m23:expr,
+        $a3:expr, $e3:expr, $m30:expr, $m31:expr, $m32:expr, $m33:expr
+    ) => {{
+        tail_quads_4x_4_14!(
+            $kp, $a0, $e0, $m00, $m01, $m02, $m03, $a1, $e1, $m10, $m11, $m12, $m13, $a2, $e2,
+            $m20, $m21, $m22, $m23, $a3, $e3, $m30, $m31, $m32, $m33
+        );
+        let k15 = kq($kp, 15);
+        round_quad!($a0, $e0, vaddq_u32($m03, k15));
+        round_quad!($a1, $e1, vaddq_u32($m13, k15));
+        round_quad!($a2, $e2, vaddq_u32($m23, k15));
+        round_quad!($a3, $e3, vaddq_u32($m33, k15));
     }};
 }
 
@@ -394,6 +511,220 @@ impl OuterPre {
             (vaddq_u32(a0, self.iv_a), vaddq_u32(e0, self.iv_e)),
             (vaddq_u32(a1, self.iv_a), vaddq_u32(e1, self.iv_e)),
         ]
+    }
+
+    /// 4-lane outer SHA-256 returning ONLY big-endian word 0 (`vgetq_lane_u32::<0>(a) + IV[0]`),
+    /// skipping both vector end-adds on every lane.
+    #[inline]
+    #[target_feature(enable = "neon,sha2")]
+    unsafe fn hash_top_4x(
+        &self,
+        kp: *const u32,
+        mut m00: uint32x4_t,
+        mut m01: uint32x4_t,
+        mut m10: uint32x4_t,
+        mut m11: uint32x4_t,
+        mut m20: uint32x4_t,
+        mut m21: uint32x4_t,
+        mut m30: uint32x4_t,
+        mut m31: uint32x4_t,
+    ) -> [u32; 4] {
+        let (mut a0, mut e0) = (self.iv_a, self.iv_e);
+        let (mut a1, mut e1) = (self.iv_a, self.iv_e);
+        let (mut a2, mut e2) = (self.iv_a, self.iv_e);
+        let (mut a3, mut e3) = (self.iv_a, self.iv_e);
+        let k0 = kq(kp, 0);
+        round_quad!(a0, e0, vaddq_u32(m00, k0));
+        round_quad!(a1, e1, vaddq_u32(m10, k0));
+        round_quad!(a2, e2, vaddq_u32(m20, k0));
+        round_quad!(a3, e3, vaddq_u32(m30, k0));
+        sched_quad!(m00, m01, self.m2, self.m3);
+        sched_quad!(m10, m11, self.m2, self.m3);
+        sched_quad!(m20, m21, self.m2, self.m3);
+        sched_quad!(m30, m31, self.m2, self.m3);
+        let k1 = kq(kp, 1);
+        round_quad!(a0, e0, vaddq_u32(m01, k1));
+        round_quad!(a1, e1, vaddq_u32(m11, k1));
+        round_quad!(a2, e2, vaddq_u32(m21, k1));
+        round_quad!(a3, e3, vaddq_u32(m31, k1));
+        sched_quad!(m01, self.m2, self.m3, m00);
+        sched_quad!(m11, self.m2, self.m3, m10);
+        sched_quad!(m21, self.m2, self.m3, m20);
+        sched_quad!(m31, self.m2, self.m3, m30);
+        round_quad!(a0, e0, self.wk2);
+        round_quad!(a1, e1, self.wk2);
+        round_quad!(a2, e2, self.wk2);
+        round_quad!(a3, e3, self.wk2);
+        let mut m02 = vsha256su1q_u32(self.su0_23, m00, m01);
+        let mut m12 = vsha256su1q_u32(self.su0_23, m10, m11);
+        let mut m22 = vsha256su1q_u32(self.su0_23, m20, m21);
+        let mut m32 = vsha256su1q_u32(self.su0_23, m30, m31);
+        round_quad!(a0, e0, self.wk3);
+        round_quad!(a1, e1, self.wk3);
+        round_quad!(a2, e2, self.wk3);
+        round_quad!(a3, e3, self.wk3);
+        let mut m03 = vsha256su1q_u32(vsha256su0q_u32(self.m3, m00), m01, m02);
+        let mut m13 = vsha256su1q_u32(vsha256su0q_u32(self.m3, m10), m11, m12);
+        let mut m23 = vsha256su1q_u32(vsha256su0q_u32(self.m3, m20), m21, m22);
+        let mut m33 = vsha256su1q_u32(vsha256su0q_u32(self.m3, m30), m31, m32);
+        tail_quads_4x_4_14!(
+            kp, a0, e0, m00, m01, m02, m03, a1, e1, m10, m11, m12, m13, a2, e2, m20, m21, m22, m23,
+            a3, e3, m30, m31, m32, m33
+        );
+        // Quad 15: only H[0] (lane 0 of `a`) is needed, so skip `vsha256h2q_u32` on all 4 lanes.
+        let k15 = kq(kp, 15);
+        a0 = vsha256hq_u32(a0, e0, vaddq_u32(m03, k15));
+        a1 = vsha256hq_u32(a1, e1, vaddq_u32(m13, k15));
+        a2 = vsha256hq_u32(a2, e2, vaddq_u32(m23, k15));
+        a3 = vsha256hq_u32(a3, e3, vaddq_u32(m33, k15));
+        [
+            vgetq_lane_u32::<0>(a0).wrapping_add(IV[0]),
+            vgetq_lane_u32::<0>(a1).wrapping_add(IV[0]),
+            vgetq_lane_u32::<0>(a2).wrapping_add(IV[0]),
+            vgetq_lane_u32::<0>(a3).wrapping_add(IV[0]),
+        ]
+    }
+}
+
+/// 4-lane Dual-52 (`slot == 44, slot_len == 4, head_len == 1, kw.is_empty()`) NEON state:
+/// single-op `vsetq_lane_u32::<3>` splice, folded `m4` (zero `su0/su1`), folded `m5` (zero `su0`),
+/// precomputed `wk3`, and 28/32 register-resident 4-lane execution.
+#[repr(C)]
+struct ArmDual52Pre {
+    mid_a: uint32x4_t,
+    mid_e: uint32x4_t,
+    pre_a: uint32x4_t,
+    pre_e: uint32x4_t,
+    b0_m2: uint32x4_t,
+    b0_m3: uint32x4_t,
+    wk3: uint32x4_t,
+    c_m4: uint32x4_t,
+    c18: u32,
+    su0_12: uint32x4_t,
+}
+
+impl Drop for ArmDual52Pre {
+    fn drop(&mut self) {
+        // SAFETY: `ArmDual52Pre` is a plain-old-data `#[repr(C)]` struct of NEON vectors and `u32`;
+        // volatile zero-fill prevents dead-store elimination of epoch SHA-256 midstate words.
+        unsafe {
+            std::ptr::write_volatile(self, std::mem::zeroed());
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ArmDual52Pre {
+    #[inline]
+    #[target_feature(enable = "neon,sha2")]
+    unsafe fn new(t: &ArmFast, kp: *const u32) -> Self {
+        let mid_a = vld1q_u32(t.mid.as_ptr());
+        let mid_e = vld1q_u32(t.mid.as_ptr().add(4));
+        let w = &t.head_words[0];
+        let b0_0 = vld1q_u32(w.as_ptr());
+        let b0_1 = vld1q_u32(w.as_ptr().add(4));
+        let b0_m2 = vld1q_u32(w.as_ptr().add(8));
+        let b0_m3 = vld1q_u32(w.as_ptr().add(12));
+        let mut pre_a = mid_a;
+        let mut pre_e = mid_e;
+        round_quad!(pre_a, pre_e, vaddq_u32(b0_0, kq(kp, 0)));
+        round_quad!(pre_a, pre_e, vaddq_u32(b0_1, kq(kp, 1)));
+        let wk3 = vaddq_u32(b0_m3, kq(kp, 3));
+        let w16 = w[0]
+            .wrapping_add(ssig0(w[1]))
+            .wrapping_add(w[9])
+            .wrapping_add(ssig1(w[14]));
+        let w17 = w[1]
+            .wrapping_add(ssig0(w[2]))
+            .wrapping_add(w[10])
+            .wrapping_add(ssig1(w[15]));
+        let c18 = w[2].wrapping_add(ssig0(w[3])).wrapping_add(ssig1(w16));
+        let w19 = w[3]
+            .wrapping_add(ssig0(w[4]))
+            .wrapping_add(w[12])
+            .wrapping_add(ssig1(w17));
+        let m4_arr = [w16, w17, c18, w19];
+        let c_m4 = vld1q_u32(m4_arr.as_ptr());
+        // SHA256SU0(b0_1, b0_m2) reads only w8 from b0_m2 (independent of w11).
+        let su0_12 = vsha256su0q_u32(b0_1, b0_m2);
+        Self {
+            mid_a,
+            mid_e,
+            pre_a,
+            pre_e,
+            b0_m2,
+            b0_m3,
+            wk3,
+            c_m4,
+            c18,
+            su0_12,
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,sha2")]
+    unsafe fn digest_top_4x(&self, kp: *const u32, outer: &OuterPre, lts_be: [u32; 4]) -> [u32; 4] {
+        let (mut a0, mut e0) = (self.pre_a, self.pre_e);
+        let (mut a1, mut e1) = (self.pre_a, self.pre_e);
+        let (mut a2, mut e2) = (self.pre_a, self.pre_e);
+        let (mut a3, mut e3) = (self.pre_a, self.pre_e);
+
+        // Single-op INS replaces 2x vqtbl2q_u8 + 2x vorrq_u32.
+        let mut m02 = vsetq_lane_u32::<3>(lts_be[0], self.b0_m2);
+        let mut m12 = vsetq_lane_u32::<3>(lts_be[1], self.b0_m2);
+        let mut m22 = vsetq_lane_u32::<3>(lts_be[2], self.b0_m2);
+        let mut m32 = vsetq_lane_u32::<3>(lts_be[3], self.b0_m2);
+        let mut m03 = self.b0_m3;
+        let mut m13 = self.b0_m3;
+        let mut m23 = self.b0_m3;
+        let mut m33 = self.b0_m3;
+
+        // Folded m4 (zero su0/su1) and folded m5 (zero su0).
+        let mut m00 = vsetq_lane_u32::<2>(self.c18.wrapping_add(lts_be[0]), self.c_m4);
+        let mut m10 = vsetq_lane_u32::<2>(self.c18.wrapping_add(lts_be[1]), self.c_m4);
+        let mut m20 = vsetq_lane_u32::<2>(self.c18.wrapping_add(lts_be[2]), self.c_m4);
+        let mut m30 = vsetq_lane_u32::<2>(self.c18.wrapping_add(lts_be[3]), self.c_m4);
+        let mut m01 = vsha256su1q_u32(self.su0_12, self.b0_m3, m00);
+        let mut m11 = vsha256su1q_u32(self.su0_12, self.b0_m3, m10);
+        let mut m21 = vsha256su1q_u32(self.su0_12, self.b0_m3, m20);
+        let mut m31 = vsha256su1q_u32(self.su0_12, self.b0_m3, m30);
+
+        // Quad 2 (rounds 8..11) + m6.
+        let k2 = kq(kp, 2);
+        round_quad!(a0, e0, vaddq_u32(m02, k2));
+        round_quad!(a1, e1, vaddq_u32(m12, k2));
+        round_quad!(a2, e2, vaddq_u32(m22, k2));
+        round_quad!(a3, e3, vaddq_u32(m32, k2));
+        sched_quad!(m02, m03, m00, m01);
+        sched_quad!(m12, m13, m10, m11);
+        sched_quad!(m22, m23, m20, m21);
+        sched_quad!(m32, m33, m30, m31);
+
+        // Quad 3 (rounds 12..15, precomputed wk3) + m7.
+        round_quad!(a0, e0, self.wk3);
+        round_quad!(a1, e1, self.wk3);
+        round_quad!(a2, e2, self.wk3);
+        round_quad!(a3, e3, self.wk3);
+        sched_quad!(m03, m00, m01, m02);
+        sched_quad!(m13, m10, m11, m12);
+        sched_quad!(m23, m20, m21, m22);
+        sched_quad!(m33, m30, m31, m32);
+
+        tail_quads_4x!(
+            kp, a0, e0, m00, m01, m02, m03, a1, e1, m10, m11, m12, m13, a2, e2, m20, m21, m22, m23,
+            a3, e3, m30, m31, m32, m33
+        );
+        outer.hash_top_4x(
+            kp,
+            vaddq_u32(a0, self.mid_a),
+            vaddq_u32(e0, self.mid_e),
+            vaddq_u32(a1, self.mid_a),
+            vaddq_u32(e1, self.mid_e),
+            vaddq_u32(a2, self.mid_a),
+            vaddq_u32(e2, self.mid_e),
+            vaddq_u32(a3, self.mid_a),
+            vaddq_u32(e3, self.mid_e),
+        )
     }
 }
 
@@ -960,30 +1291,91 @@ unsafe fn pins_2x(
     }
 }
 
+struct EpochColdCtx<'a> {
+    plan: &'a crate::fast::Plan,
+    job: &'a Job,
+    e: &'a PinsEpoch,
+    digests: &'a [EpochFast],
+    stage2: Option<&'a Stage2>,
+    i0: usize,
+    z0_idx: usize,
+    rad0: u32,
+    sec_gate: Option<(usize, u32)>,
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "neon,sha2")]
+unsafe fn check_epoch_dual52_cold(
+    ctx: &EpochColdCtx<'_>,
+    k: u64,
+    z1_top: u32,
+    z0_top: u32,
+    out: &mut Vec<Hit>,
+) {
+    let lt = (u32::try_from(k).unwrap_or(u32::MAX) ^ ctx.e.mask).to_le_bytes();
+    if let Some(s2) = ctx.stage2 {
+        if !s2.pass(ctx.rad0, z0_top, z1_top) {
+            return;
+        }
+        if let Some((i1, rad1)) = ctx.sec_gate {
+            if let Some(d_sec) = ctx.digests.get(i1) {
+                if !s2.pass(rad1, z0_top, d_sec.digest_top32(lt)) {
+                    return;
+                }
+            }
+        }
+    }
+    let (Some(d1), Some(d0)) = (ctx.digests.get(ctx.i0), ctx.digests.get(ctx.z0_idx)) else {
+        return;
+    };
+    let z1b = d1.digest(lt);
+    let z0b = d0.digest(lt);
+    if let Some(kid) = ctx
+        .plan
+        .epoch_cold(ctx.job, ctx.e, ctx.digests, lt, (ctx.i0, z1b, z0b))
+    {
+        out.push(Hit { index: k, kid });
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "neon,sha2")]
 unsafe fn check_epoch_cold(
-    plan: &crate::fast::Plan,
-    job: &Job,
-    e: &PinsEpoch,
-    digests: &[EpochFast],
-    i0: usize,
+    ctx: &EpochColdCtx<'_>,
     k: u64,
     lt: [u8; 4],
     z1: (uint32x4_t, uint32x4_t),
     z0: (uint32x4_t, uint32x4_t),
     out: &mut Vec<Hit>,
 ) {
+    if let Some(s2) = ctx.stage2 {
+        let z0_top = vgetq_lane_u32::<0>(z0.0);
+        let z1_top = vgetq_lane_u32::<0>(z1.0);
+        if !s2.pass(ctx.rad0, z0_top, z1_top) {
+            return;
+        }
+        if let Some((i1, rad1)) = ctx.sec_gate {
+            if let Some(d_sec) = ctx.digests.get(i1) {
+                if !s2.pass(rad1, z0_top, d_sec.digest_top32(lt)) {
+                    return;
+                }
+            }
+        }
+    }
     let z0b = state_to_bytes(z0.0, z0.1);
     let z1b = state_to_bytes(z1.0, z1.1);
-    if let Some(kid) = plan.epoch_cold(job, e, digests, lt, (i0, z1b, z0b)) {
+    if let Some(kid) = ctx
+        .plan
+        .epoch_cold(ctx.job, ctx.e, ctx.digests, lt, (ctx.i0, z1b, z0b))
+    {
         out.push(Hit { index: k, kid });
     }
 }
 
-/// Mode 5 (a `two-level` epoch) on ARMv8 SHA-2: only the 4-byte `nLockTime` at `pre.len() - 8` moves, two tries
-/// at a time, only the first position's two digests hashed.
+/// Mode 5 (a `two-level` epoch) on ARMv8 SHA-2: dispatches to 4-lane Dual-52 NEON (`28/32` regs)
+/// when both descriptors have `slot == 44 && nb == 1`, else 2-lane generic `epoch_2x`.
 pub(crate) unsafe fn epoch(
     plan: &crate::fast::Plan,
     job: &Job,
@@ -992,24 +1384,84 @@ pub(crate) unsafe fn epoch(
     d0: &ArmFast,
     digests: &[EpochFast],
     first_filter: &Filter,
+    stage2: Option<&Stage2>,
     i0: usize,
     a: u64,
     b: u64,
     out: &mut Vec<Hit>,
 ) {
-    epoch_2x(plan, job, e, d1, d0, digests, first_filter, i0, a, b, out);
+    let z0_idx = match e.topology {
+        Topology::Chain => i0 + 1,
+        Topology::Star => e.order.len(),
+    };
+    let rad0 = job.windows.get(i0).map_or(u32::MAX, Stage2::rad_of);
+    let sec_gate = (e.topology == Topology::Star)
+        .then(|| {
+            let i1 = *e.order.get(1)? as usize;
+            let rad1 = Stage2::rad_of(job.windows.get(i1)?);
+            Some((i1, rad1))
+        })
+        .flatten();
+    let ctx = EpochColdCtx {
+        plan,
+        job,
+        e,
+        digests,
+        stage2,
+        i0,
+        z0_idx,
+        rad0,
+        sec_gate,
+    };
+    if d1.is_dual52() && d0.is_dual52() {
+        epoch_dual52_4x(&ctx, d1, d0, first_filter, a, b, out);
+    } else {
+        epoch_2x(&ctx, d1, d0, first_filter, a, b, out);
+    }
 }
 
+#[inline(never)]
 #[target_feature(enable = "neon,sha2")]
-unsafe fn epoch_2x(
-    plan: &crate::fast::Plan,
-    job: &Job,
-    e: &PinsEpoch,
+unsafe fn epoch_dual52_4x(
+    ctx: &EpochColdCtx<'_>,
     d1: &ArmFast,
     d0: &ArmFast,
-    digests: &[EpochFast],
     first_filter: &Filter,
-    i0: usize,
+    a: u64,
+    b: u64,
+    out: &mut Vec<Hit>,
+) {
+    let kp = K256.as_ptr();
+    let outer = OuterPre::new(kp);
+    let d1p = ArmDual52Pre::new(d1, kp);
+    let d0p = ArmDual52Pre::new(d0, kp);
+    let mask = ctx.e.mask;
+    let b = b.min(crate::spend::EPOCH_TRIES);
+    let mut k = a;
+    while k < b {
+        let ks = [0u64, 1, 2, 3].map(|l| k.saturating_add(l));
+        let lt_words = ks.map(|j| (u32::try_from(j).unwrap_or(u32::MAX) ^ mask).swap_bytes());
+        let z1 = d1p.digest_top_4x(kp, &outer, lt_words);
+        let z0 = d0p.digest_top_4x(kp, &outer, lt_words);
+        for l in 0..4usize {
+            if ks[l] >= b {
+                break;
+            }
+            if first_filter.pass_top32(z0[l], z1[l]) {
+                check_epoch_dual52_cold(ctx, ks[l], z1[l], z0[l], out);
+            }
+        }
+        k = k.saturating_add(4);
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "neon,sha2")]
+unsafe fn epoch_2x(
+    ctx: &EpochColdCtx<'_>,
+    d1: &ArmFast,
+    d0: &ArmFast,
+    first_filter: &Filter,
     a: u64,
     b: u64,
     out: &mut Vec<Hit>,
@@ -1018,14 +1470,15 @@ unsafe fn epoch_2x(
     let outer = OuterPre::new(kp);
     let d1p = TplPre::new(d1, kp);
     let d0p = TplPre::new(d0, kp);
+    let mask = ctx.e.mask;
     let b = b.min(crate::spend::EPOCH_TRIES);
     let zero = vdupq_n_u32(0);
     let mut k = a;
     while k < b {
         let k0 = k;
         let k1 = k.saturating_add(1);
-        let lt0 = (u32::try_from(k0).unwrap_or(u32::MAX) ^ e.mask).to_le_bytes();
-        let lt1 = (u32::try_from(k1).unwrap_or(u32::MAX) ^ e.mask).to_le_bytes();
+        let lt0 = (u32::try_from(k0).unwrap_or(u32::MAX) ^ mask).to_le_bytes();
+        let lt1 = (u32::try_from(k1).unwrap_or(u32::MAX) ^ mask).to_le_bytes();
         let vals = [
             (vsetq_lane_u32::<0>(u32::from_be_bytes(lt0), zero), zero),
             (vsetq_lane_u32::<0>(u32::from_be_bytes(lt1), zero), zero),
@@ -1033,12 +1486,12 @@ unsafe fn epoch_2x(
         let z1 = d1p.digest_2x(kp, &outer, vals);
         let z0 = d0p.digest_2x(kp, &outer, vals);
         if first_filter.pass_top32(vgetq_lane_u32::<0>(z0[0].0), vgetq_lane_u32::<0>(z1[0].0)) {
-            check_epoch_cold(plan, job, e, digests, i0, k0, lt0, z1[0], z0[0], out);
+            check_epoch_cold(ctx, k0, lt0, z1[0], z0[0], out);
         }
         if k1 < b
             && first_filter.pass_top32(vgetq_lane_u32::<0>(z0[1].0), vgetq_lane_u32::<0>(z1[1].0))
         {
-            check_epoch_cold(plan, job, e, digests, i0, k1, lt1, z1[1], z0[1], out);
+            check_epoch_cold(ctx, k1, lt1, z1[1], z0[1], out);
         }
         k = k.saturating_add(2);
     }

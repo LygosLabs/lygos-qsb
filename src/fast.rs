@@ -95,6 +95,87 @@ impl Drop for Filter {
     }
 }
 
+/// L1-hot Stage-2 filter: 512-bucket `u16` index over sorted `top32` key prefixes (`keys[i].0[3] >> 32`).
+/// Turns away Stage-1 false positives before secondary gates or full 256-bit cold verification.
+/// Secret-derived (`top32` holds the top 32 bits of every signed scalar): wiped on drop.
+pub(crate) struct Stage2 {
+    top32: Vec<u32>,
+    bkt: Box<[u16; 513]>,
+}
+
+impl Stage2 {
+    /// Build from sorted `keys`, or `None` when the bucket index does not apply (empty, > 65,535 keys,
+    /// or any key `>= N`).
+    pub(crate) fn new(keys: &[U256]) -> Option<Self> {
+        let nk = keys.len();
+        if nk == 0 || nk > usize::from(u16::MAX) || keys.iter().any(|k| *k >= N) {
+            return None;
+        }
+        // Pre-sized so `top32` never reallocates and leaves an unwiped copy behind.
+        let mut top32 = Vec::with_capacity(nk);
+        for k in keys {
+            top32.push(u32::try_from(k.0[3] >> 32).unwrap_or(0));
+        }
+        let mut bkt = Box::new([0u16; 513]);
+        let mut cur = 0usize;
+        for (b, slot) in bkt.iter_mut().enumerate().take(512) {
+            while cur < nk && ((top32[cur] >> 23) as usize) < b {
+                cur += 1;
+            }
+            *slot = u16::try_from(cur).unwrap_or(u16::MAX);
+        }
+        bkt[512] = u16::try_from(nk).unwrap_or(u16::MAX);
+        Some(Self { top32, bkt })
+    }
+
+    /// Conservative top-32 radius for window `w` (`bound_hi + 9`, or `u32::MAX` if too wide to filter).
+    #[inline]
+    pub(crate) fn rad_of(w: &Window) -> u32 {
+        let bound_hi = u32::try_from(w.bound.0[3] >> 32).unwrap_or(0);
+        if bound_hi >= 0x3fff_ffff {
+            u32::MAX
+        } else {
+            bound_hi + 9
+        }
+    }
+
+    /// Whether `x = 2 (z1 - z0) mod n` may lie within a window of radius `rad` around any key.
+    #[inline]
+    pub(crate) fn pass(&self, rad: u32, z0_top: u32, z1_top: u32) -> bool {
+        if z0_top == u32::MAX || z1_top == u32::MAX || rad >= 0x3fff_ffff {
+            return true;
+        }
+        let est = z1_top.wrapping_sub(z0_top) << 1;
+        let b = (est >> 23) as usize;
+        let mut lo = usize::from(self.bkt[b]);
+        let mut hi = usize::from(self.bkt[b + 1]);
+        while lo < hi {
+            let mid = usize::midpoint(lo, hi);
+            if self.top32[mid] >= est {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let nk = self.top32.len();
+        let below = if lo == 0 { nk - 1 } else { lo - 1 };
+        let above = if lo == nk { 0 } else { lo };
+        let db = est.wrapping_sub(self.top32[below]);
+        if db <= rad || db >= 0u32.wrapping_sub(rad) {
+            return true;
+        }
+        let da = self.top32[above].wrapping_sub(est);
+        da <= rad || da >= 0u32.wrapping_sub(rad)
+    }
+}
+
+impl Drop for Stage2 {
+    fn drop(&mut self) {
+        self.top32.zeroize();
+        self.bkt.zeroize();
+    }
+}
+
 /// A template with its padding laid out: the blocks the slot touches, as bytes to write each try's value into, then
 /// the blocks after them, the same every try, as schedules.
 pub(crate) struct Fast {
@@ -273,6 +354,25 @@ impl EpochFast {
         sha256_of_32(&state_bytes(&st))
     }
 
+    /// Big-endian top 32 bits of the SHA-256d digest (for Stage-2 Gate-1 early reject).
+    #[inline]
+    pub(crate) fn digest_top32(&self, lt: [u8; 4]) -> u32 {
+        let mut st = self.mid;
+        for bi in 0..self.head.len() {
+            compress(&mut st, &self.block(bi, lt));
+        }
+        for kw in &self.kw {
+            compress_kw(&mut st, kw);
+        }
+        let mut ob = [0u8; 64];
+        ob[..32].copy_from_slice(&state_bytes(&st));
+        ob[32] = 0x80;
+        ob[62] = 0x01;
+        let mut ost = IV;
+        compress(&mut ost, &ob);
+        ost[0]
+    }
+
     pub(crate) fn digest_x4(&self, lts: [[u8; 4]; LANES]) -> [[u8; 32]; LANES] {
         let mut st = [self.mid; LANES];
         for bi in 0..self.head.len() {
@@ -425,6 +525,7 @@ enum Mode {
     Epoch {
         digests: Vec<EpochFast>,
         first_filter: Filter,
+        stage2: Option<Stage2>,
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         arm: Option<(crate::fast_arm::ArmFast, crate::fast_arm::ArmFast)>,
         #[cfg(target_arch = "x86_64")]
@@ -519,6 +620,7 @@ impl Plan {
                         .map(|t| EpochFast::new(t, &e.value))
                         .collect(),
                     first_filter: first_filter(job, &e.order),
+                    stage2: Stage2::new(&job.keys),
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     arm,
                     #[cfg(target_arch = "x86_64")]
@@ -610,6 +712,7 @@ impl Plan {
                 Mode::Epoch {
                     digests,
                     first_filter,
+                    stage2,
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     arm,
                     #[cfg(target_arch = "x86_64")]
@@ -634,6 +737,7 @@ impl Plan {
                                 ad0,
                                 digests,
                                 first_filter,
+                                stage2.as_ref(),
                                 first as usize,
                                 a,
                                 b,
@@ -661,6 +765,7 @@ impl Plan {
                                 xd0,
                                 digests,
                                 first_filter,
+                                stage2.as_ref(),
                                 first as usize,
                                 a,
                                 b,
@@ -670,7 +775,7 @@ impl Plan {
                         return;
                     }
                 }
-                self.epoch(job, e, digests, first_filter, a, b, out);
+                self.epoch(job, e, digests, first_filter, stage2.as_ref(), a, b, out);
             }
             (
                 Mode::LegacyNonce {
@@ -792,6 +897,7 @@ impl Plan {
         e: &PinsEpoch,
         digests: &[EpochFast],
         first_filter: &Filter,
+        stage2: Option<&Stage2>,
         a: u64,
         b: u64,
         out: &mut Vec<Hit>,
@@ -807,6 +913,14 @@ impl Plan {
         let (Some(d1), Some(d0)) = (digests.get(i0), digests.get(z0_idx)) else {
             return;
         };
+        let rad0 = job.windows.get(i0).map_or(u32::MAX, Stage2::rad_of);
+        let sec_gate = (e.topology == Topology::Star)
+            .then(|| {
+                let i1 = *e.order.get(1)? as usize;
+                let rad1 = Stage2::rad_of(job.windows.get(i1)?);
+                Some((i1, rad1))
+            })
+            .flatten();
         let b = b.min(crate::spend::EPOCH_TRIES);
         let mut k = a;
         while k < b {
@@ -817,8 +931,22 @@ impl Plan {
                 if ks[l] >= b {
                     break;
                 }
-                if !first_filter.pass(&z0[l], &z1[l]) {
+                let z0_top = u32::from_be_bytes([z0[l][0], z0[l][1], z0[l][2], z0[l][3]]);
+                let z1_top = u32::from_be_bytes([z1[l][0], z1[l][1], z1[l][2], z1[l][3]]);
+                if !first_filter.pass_top32(z0_top, z1_top) {
                     continue;
+                }
+                if let Some(s2) = stage2 {
+                    if !s2.pass(rad0, z0_top, z1_top) {
+                        continue;
+                    }
+                    if let Some((i1, rad1)) = sec_gate {
+                        if let Some(d_sec) = digests.get(i1) {
+                            if !s2.pass(rad1, z0_top, d_sec.digest_top32(lts[l])) {
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if let Some(kid) = self.epoch_cold(job, e, digests, lts[l], (i0, z1[l], z0[l])) {
                     out.push(Hit { index: ks[l], kid });
@@ -1172,7 +1300,7 @@ impl Lanes {
 
 #[cfg(test)]
 mod tests {
-    use super::{EpochFast, Fast, Filter};
+    use super::{EpochFast, Fast, Filter, Stage2};
     use crate::job::{Template, Window};
     use crate::u256::U256;
 
@@ -1258,6 +1386,12 @@ mod tests {
         };
         let fast = Fast::new(&t);
         assert_eq!(crate::freed::holding(&tail[40..56], || drop(fast)), 0);
+        // Stage2 top32 prefixes are wiped before free.
+        let mut sorted_keys = keys;
+        sorted_keys.sort_unstable();
+        let s2 = Stage2::new(&sorted_keys).unwrap();
+        let s2_needle: Vec<u8> = s2.top32[..4].iter().flat_map(|w| w.to_ne_bytes()).collect();
+        assert_eq!(crate::freed::holding(&s2_needle, || drop(s2)), 0);
     }
 
     /// The filter never turns away a try whose x lies within a window of a key: x built from a key and an offset
@@ -1284,6 +1418,8 @@ mod tests {
                 k
             };
             let f = Filter::new(&keys, &[w]);
+            let s2 = Stage2::new(&keys).unwrap();
+            let radius = Stage2::rad_of(&w);
             for k in &keys {
                 for off in [
                     U256::ZERO,
@@ -1296,7 +1432,12 @@ mod tests {
                     for _ in 0..20 {
                         let z0 = rand(&mut next);
                         let z1 = z0.add_mod(&x.mul_mod(&half));
-                        assert!(f.pass(&z0.to_be_bytes(), &z1.to_be_bytes()), "d {d}");
+                        let z0b = z0.to_be_bytes();
+                        let z1b = z1.to_be_bytes();
+                        assert!(f.pass(&z0b, &z1b), "d {d}");
+                        let z0_top = u32::from_be_bytes([z0b[0], z0b[1], z0b[2], z0b[3]]);
+                        let z1_top = u32::from_be_bytes([z1b[0], z1b[1], z1b[2], z1b[3]]);
+                        assert!(s2.pass(radius, z0_top, z1_top), "stage2 d {d}");
                     }
                 }
             }
