@@ -1,6 +1,6 @@
 # Introspection signatures in Lean 4
 
-> **Lygos additions:** Building on Espresso Systems' base formalization described below, [`Introspection/Script/TwoLevel/`](Introspection/Script/TwoLevel/) composes the random-oracle unforgeability proof with `pqsb-lean`'s counting results for both `tags-80` and `pins-80` under both fresh-nonce and two-level (`2^28`-epoch) signing (`Tags80.lean`, `Pins80.lean`, `Sha256RO.lean`, `Layer2.lean`, `ConcreteRefinement.lean`). See [`../../LYGOS-PROOFS.md`](../../LYGOS-PROOFS.md) for the headline theorems and named refinement obligations.
+> **Lygos additions:** Building on Espresso Systems' base formalization described below, [`Introspection/Script/TwoLevel/`](Introspection/Script/TwoLevel/) composes the random-oracle unforgeability proof with `pqsb-lean`'s counting results for `tags-80`, `tags-80-v2` (`B = 2^24`), `tags-87` (`B = 2^28`), and `pins-80` under both fresh-nonce and two-level signing (`Tags80.lean`, `TagsV2.lean`, `Tags87.lean`, `Pins80.lean`, `Sha256RO.lean`, `Layer2.lean`, `ConcreteRefinement.lean`). See [`../../LYGOS-PROOFS.md`](../../LYGOS-PROOFS.md) for the headline theorems and named refinement obligations.
 
 `Introspection.theorem_five` proves the following concrete bound for a bounded signer and a classical adversary that makes at most one signing request and at most $q$ puzzle queries.
 
@@ -91,6 +91,6 @@ How these statements differ from the paper's:
 - **No hidden inputs.** Theorem 2 is proved for predicates whose oracle inputs do not depend on unopened secrets (`ε_hid = 0` in the paper). This covers QSB and both PQSB constructions, and not PQB.
 - **Whole-label queries.** One query to the challenge oracle returns the whole challenge of a label, which makes the adversary stronger.
 - **Hash-chain oracle model.** `Malleable/HashChain.lean` models all `L = d + 1` chain steps as level-separated independent random oracles with a shared output space `V` of size `2^b` (the minimum digest size across steps). This covers two-link PQSB-segwit pin tags (`d = 1`, `RIPEMD160 ∘ SHA256`) directly and three-link chains such as PQSB-legacy's auxiliary chain (`d = 2`) with the two inner `SHA256` steps treated as domain-separated oracles.
-- **Not composed.** Theorem 2 is not yet instantiated with Proposition 1 and with the counting results of `pqsb-lean` in one statement.
+- **Not composed (Espresso base).** In Espresso's base `Script/Construction.lean`, Theorem 2 is not instantiated with Proposition 1 and with the counting results of `pqsb-lean` in one statement; Lygos's composed `Introspection/Script/TwoLevel/{Pins80,Tags80,TagsV2,Tags87}.lean` proofs instantiate this composition for the shipped locks.
 
 `Script/Toy.lean`, `Malleable/CommitRevealExample.lean`, and `Malleable/HashChainExample.lean` give instances in which the hypotheses hold.

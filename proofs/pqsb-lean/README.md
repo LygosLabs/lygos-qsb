@@ -1,6 +1,6 @@
 # Practical Quantum Safe Bitcoin: Lean 4 formalization
 
-> **Lygos additions:** Building on Espresso Systems' base formalization described below, this directory also includes Lygos's complete machine-checked proofs for the shipped `tags-80` (`N = 113`) SegWit script (`PQSB/Script/Tag113*.lean`, including kernel-checked byte certificates in `Tag113Certificates.lean`, variable `OP_ROLL` soundness in `Tag113Pick.lean` / `Tag113Soundness.lean`, and headline theorems in `Tag113Main.lean`) and epoch parameters for two-level (2×) signing (`PQSB/TwoLevelParams.lean`). See [`../../LYGOS-PROOFS.md`](../../LYGOS-PROOFS.md) for the up-to-date proof map.
+> **Lygos additions:** Building on Espresso Systems' base formalization described below, this directory also includes Lygos's complete machine-checked proofs for the shipped `tags-80` (`N = 113`, `PQSB/Script/Tag113*.lean`), `tags-80-v2` (dual-bank `N = 114`/bank, `PQSB/DualBank114.lean`, `PQSB/Script/StarCore.lean`, `StarCrossKey.lean`, `TagV2*.lean`), and `tags-87` (`N = 84`, `PQSB/MultiPins84.lean`, `PQSB/Script/Tag87*.lean`) SegWit scripts, plus epoch parameters for two-level (2×) signing (`PQSB/TwoLevelParams.lean`). See [`../../LYGOS-PROOFS.md`](../../LYGOS-PROOFS.md) for the up-to-date proof map.
 
 Formal statements and machine-checked proofs for the counting and the algebra behind the
 constructions of *Practical Quantum Safe Bitcoin. Introspection Signatures: Hash-Based One-Time
@@ -13,7 +13,7 @@ introspection signature of Construction 1. The companion development `introspect
 Theorem 1, as `Introspection.theorem_five`.
 
 - Lean 4.36.0 with Mathlib v4.36.0.
-- 26 Lean files in `PQSB/` (plus `PQSB.lean`), 16,268 lines, 794 theorems, counted by the keyword `theorem`.
+- Espresso's base library (before Lygos's additions listed in the banner above): 26 Lean files in `PQSB/` (plus `PQSB.lean`), 16,268 lines, 794 theorems, counted by the keyword `theorem`.
 - No `sorry`, no `native_decide`, no added axioms. Every declaration depends on at most the three
   standard axioms `propext`, `Classical.choice` and `Quot.sound`. This was checked over every
   declaration of this project in the `PQSB` namespace with `Lean.collectAxioms`.

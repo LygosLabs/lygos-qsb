@@ -52,8 +52,15 @@ echo "=== Headline theorem #print axioms ==="
   cd "${ROOT_DIR}/proofs/pqsb-lean"
   lake env lean --stdin <<'EOF'
 import PQSB.Script.Tag113Main
+import PQSB.Script.TagV2Main
+import PQSB.Script.Tag87Main
 #print axioms PQSB.Script.tags80_forgery_80_script
 #print axioms PQSB.Script.tags80_complete_wire
+#print axioms PQSB.Script.tags80v2_forgery_80_script
+#print axioms PQSB.Script.tags80v2_complete_wire
+#print axioms PQSB.Script.tags87_forgery_87_matched_script
+#print axioms PQSB.Script.tags87_forgery_87_script
+#print axioms PQSB.Script.tags87_complete_wire
 EOF
 )
 (
@@ -61,9 +68,17 @@ EOF
   lake env lean --stdin <<'EOF'
 import Introspection.Script.TwoLevel.Tags80
 import Introspection.Script.TwoLevel.Pins80
+import Introspection.Script.TwoLevel.TagsV2
+import Introspection.Script.TwoLevel.Tags87
 #print axioms Introspection.Script.TwoLevel.Tags80.unforgeable_twoLevel_tags80_bitcoin_B28
 #print axioms Introspection.Script.TwoLevel.Tags80.unforgeable_twoLevel_tags80_concrete_B28
 #print axioms Introspection.Script.TwoLevel.Pins80.unforgeable_twoLevel_pins80_bitcoin_B28
 #print axioms Introspection.Script.TwoLevel.Pins80.unforgeable_twoLevel_pins80_concrete_B28
+#print axioms Introspection.Script.TwoLevel.TagsV2.unforgeable_twoLevel_tags80v2_bitcoin_B24
+#print axioms Introspection.Script.TwoLevel.TagsV2.unforgeable_twoLevel_tags80v2_concrete_B24
+#print axioms Introspection.Script.TwoLevel.TagsV2.unforgeable_fresh_tags80v2_concrete
+#print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_twoLevel_tags87_bitcoin_B28
+#print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_twoLevel_tags87_concrete_B28
+#print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_fresh_tags87_concrete
 EOF
 )

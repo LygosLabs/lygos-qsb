@@ -26,12 +26,19 @@ truncation inequality
 | `tags-80` (80b)    | `2^30` | `< 710418 / (10^4 · 2^32)  < 2^-25.849` | `< 17.761` (`< 4.151` bits; exact `4.1506`) | `< 18.761` (`< 4.230` bits) |
 | `tags-80` (80b)    | `2^28` | `< 710418 / (10^4 · 2^32)  < 2^-25.849` | `< 4.494` (`< 4.5`, `< 2.169` bits; exact `2.1677`) | `< 5.441` (`< 2.444` bits) |
 | `tags-88` (88b)    | `2^32` | `< 277508 / (10^6 · 2^32)  < 2^-33.849` | `< 1.146`  (`< 0.197` bits; exact `0.1956`) | `< 1.278`  (`< 0.354` bits) |
+| `tags-80-v2` (80b) | `2^28` | `< 1509408 / (10^4 · 2^32) < 2^-24.762` | `< 9.4346` (`< 3.238` bits; exact `3.2380`) | `< 10.434` (`< 3.384` bits) |
+| `tags-80-v2` (80b) | `2^24` | `< 1509408 / (10^4 · 2^32) < 2^-24.762` | `< 1.324`  (`< 0.405` bits; exact `0.4045`) | `< 1.590`  (`< 0.670` bits) |
+| `tags-88-v2` (88b) | `2^28` | `< 589613 / (10^6 · 2^32)  < 2^-32.762` | `< 1.01854` (`< 0.027` bits; exact `0.0265`) | `< 1.0369` (`< 0.053` bits) |
+| `tags-87` (87b)    | `2^28` | `< 3579517 / (10^6 · 2^32) < 2^-30.160` | `< 1.117`  (`< 0.160` bits; exact `0.1584`) | `< 1.224`  (`< 0.292` bits) |
+| `tags-87` (87b)    | `2^24` | `< 3579517 / (10^6 · 2^32) < 2^-30.160` | `< 1.0071` (`< 0.011` bits; exact `0.0101`) | `< 1.014`  (`< 0.021` bits) |
 -/
 module
 
 public import PQSB.PinsParams
 public import PQSB.MultiPins
 public import PQSB.MultiPins113
+public import PQSB.DualBank114
+public import PQSB.MultiPins84
 public import Mathlib.Data.Nat.Choose.Sum
 public import Mathlib.Algebra.Order.Ring.Pow
 public import Mathlib.Tactic.Linarith
@@ -915,6 +922,332 @@ set_option maxRecDepth 100000 in
 theorem tags88_twoLevel_C_bits :
     ((1146 : ℚ) / 1000) ^ 1000 < 2 ^ 197
     ∧ ((1278 : ℚ) / 1000) ^ 1000 < 2 ^ 354 :=
+  ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
+   nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-! ### 5. `tags-80-v2` (dual-bank `N = 114, K = 41, N_SHARED = 73`) at `B = 2^28` and `B = 2^24`
+
+Exact dual-bank raw `p_raw = (2·(114)_8 - (73)_8) ∏ a_i / q^8 ≈ 3.514363 × 10⁻⁸ = 2^(-24.762162)`.
+- At `B = 2^28`: `B · p_raw ≈ 9.433795`, tight `9.433 < C_K ≈ 9.434550 < 9.4346`
+  (`log₂ C_K ≈ 3.2380 < 3.238` bits); crude `1 + B · p_max = 10.4338 < 10.434` (`< 3.384` bits).
+- At `B = 2^24`: `B · p_raw ≈ 0.589612`, tight `C_K ≈ 1.323610 < 1.324`
+  (`log₂ C_K ≈ 0.4045 < 0.405` bits); crude `1 + B · p_max = 1.5896125 < 1.590` (`< 0.670` bits).
+-/
+
+/-- Exact raw dual-bank per-challenge probability for `tags-80-v2`
+(`N = 114, K = 41, N_SHARED = 73, d = [59, 59, 59, 59, 59, 57, 58, 59]`). -/
+def tags80V2RawP : ℚ := (dualBank114RawThetaNum tagsV2D80 : ℚ) / (secpQ : ℚ) ^ 8
+
+/-- Compact rational upper bound on `tags80V2RawP`: `1509408 / (10^4 · 2^32) ≈ 3.514364 × 10⁻⁸`
+(so `2^28 · tags80V2PMax = 9.4338` and `2^24 · tags80V2PMax = 0.5896125`). -/
+def tags80V2PMax : ℚ := (1509408 : ℚ) / ((10 ^ 4 * 2 ^ 32 : ℕ) : ℚ)
+
+/-- Exact raw dual-bank per-challenge probability for `tags-88-v2`
+(`N = 114, K = 41, N_SHARED = 73, d = [58, 59, 59, 59, 59, 57, 58, 59]`). -/
+def tags88V2RawP : ℚ := (dualBank114RawThetaNum tagsV2D88 : ℚ) / (secpQ : ℚ) ^ 8
+
+/-- Compact rational upper bound on `tags88V2RawP`: `589613 / (10^6 · 2^32) ≈ 1.372800 × 10⁻¹⁰`
+(so `2^28 · tags88V2PMax = 0.0368508125`). -/
+def tags88V2PMax : ℚ := (589613 : ℚ) / ((10 ^ 6 * 2 ^ 32 : ℕ) : ℚ)
+
+theorem tags80V2RawP_pos : 0 < tags80V2RawP := by
+  unfold tags80V2RawP
+  exact div_pos (Nat.cast_pos.mpr (by decide +kernel)) (pow_pos (Nat.cast_pos.mpr secpQ_pos) 8)
+
+theorem tags88V2RawP_pos : 0 < tags88V2RawP := by
+  unfold tags88V2RawP
+  exact div_pos (Nat.cast_pos.mpr (by decide +kernel)) (pow_pos (Nat.cast_pos.mpr secpQ_pos) 8)
+
+/-- Kernel-checked rational upper bound `tags80V2RawP < tags80V2PMax`. -/
+theorem tags80V2RawP_lt_pMax : tags80V2RawP < tags80V2PMax := by
+  unfold tags80V2RawP tags80V2PMax
+  rw [← Nat.cast_pow]
+  exact rat_div_lt_div_of_nat (pow_pos secpQ_pos 8) (by decide +kernel) (by decide +kernel)
+
+/-- Power-of-two upper bound `tags80V2RawP < 2^(-24.762)` from
+`DualBank114.dualBank114_raw_nonce_counts`. -/
+theorem tags80V2RawP_lt_pow2 : tags80V2RawP ^ 1000 * 2 ^ 24762 < 1 := by
+  unfold tags80V2RawP
+  rw [← Nat.cast_pow]
+  exact ratio_pow_lt_one (pow_pos secpQ_pos 8) dualBank114_raw_nonce_counts.1.1
+
+/-- Kernel-checked rational upper bound `tags88V2RawP < tags88V2PMax`. -/
+theorem tags88V2RawP_lt_pMax : tags88V2RawP < tags88V2PMax := by
+  unfold tags88V2RawP tags88V2PMax
+  rw [← Nat.cast_pow]
+  exact rat_div_lt_div_of_nat (pow_pos secpQ_pos 8) (by decide +kernel) (by decide +kernel)
+
+/-- Power-of-two upper bound `tags88V2RawP < 2^(-32.762)` from
+`DualBank114.dualBank114_raw_nonce_counts`. -/
+theorem tags88V2RawP_lt_pow2 : tags88V2RawP ^ 1000 * 2 ^ 32762 < 1 := by
+  unfold tags88V2RawP
+  rw [← Nat.cast_pow]
+  exact ratio_pow_lt_one (pow_pos secpQ_pos 8) dualBank114_raw_nonce_counts.2.1
+
+private theorem tags80V2_B28_s_cert :
+    3247 * (10 ^ 4 * 2 ^ 32) ^ 5 ≤ 1000 * binomSumNum (2 ^ 25) 5 1509408 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags80V2_B28_c_cert :
+    2 ^ 28 * 1509408 * 3247 ^ 8 * 10000 + 94346 * (10 ^ 4 * 2 ^ 32) * 1000 ^ 8
+      < 94346 * (10 ^ 4 * 2 ^ 32) * 3247 ^ 8 := by
+  decide +kernel
+
+private theorem tags80V2_B24_s_cert :
+    18030 * (10 ^ 4 * 2 ^ 32) ^ 5 ≤ 10000 * binomSumNum (2 ^ 24) 5 1509408 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags80V2_B24_c_cert :
+    2 ^ 24 * 1509408 * 18030 ^ 1 * 1000 + 1324 * (10 ^ 4 * 2 ^ 32) * 10000 ^ 1
+      < 1324 * (10 ^ 4 * 2 ^ 32) * 18030 ^ 1 := by
+  decide +kernel
+
+private theorem tags88V2_B28_s_cert :
+    10375382 * (10 ^ 6 * 2 ^ 32) ^ 4
+      ≤ 10 ^ 7 * binomSumNum (2 ^ 28) 4 589613 (10 ^ 6 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags88V2_B28_c_cert :
+    2 ^ 28 * 589613 * 10375382 ^ 1 * 100000 + 101854 * (10 ^ 6 * 2 ^ 32) * (10 ^ 7) ^ 1
+      < 101854 * (10 ^ 6 * 2 ^ 32) * 10375382 ^ 1 := by
+  decide +kernel
+
+/-- **Tight `C_K` certificate for `tags-80-v2` at `B = 2^28`:** `C_K < 9.4346` (`< 3.238` bits). -/
+theorem tags80V2_twoLevel_C_B28_lt : epochRatio (2 ^ 28) tags80V2RawP < 94346 / 10000 :=
+  epochRatio_lt_of_cert (m := 8) (q := 2 ^ 25) (r := 5) (sNum := 3247) (sDen := 1000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags80V2_B28_s_cert tags80V2_B28_c_cert tags80V2RawP_pos
+    tags80V2RawP_lt_pMax.le
+
+/-- Lower bracket confirming `tags-80-v2` has `C_K > 9.433` at `B = 2^28`. -/
+theorem tags80V2_twoLevel_C_B28_gt : (9433 / 1000 : ℚ) < epochRatio (2 ^ 28) tags80V2RawP := by
+  have hp1 : tags80V2RawP < 1 := lt_trans tags80V2RawP_lt_pMax (by unfold tags80V2PMax; norm_num)
+  have hlt := mul_lt_epochRatio (B := 2 ^ 28) (by decide +kernel) tags80V2RawP_pos hp1
+  have hBp : (9433 / 1000 : ℚ) < ((2 ^ 28 : ℕ) : ℚ) * tags80V2RawP := by
+    unfold tags80V2RawP
+    have hmul : (9433 : ℚ) / 1000 <
+        ((2 ^ 28 * dualBank114RawThetaNum tagsV2D80 : ℕ) : ℚ) / ((secpQ ^ 8 : ℕ) : ℚ) :=
+      rat_div_lt_div_of_nat' (pow_pos secpQ_pos 8) (by decide +kernel) (by decide +kernel)
+    push_cast at hmul
+    simpa [mul_div_assoc] using hmul
+  exact lt_trans hBp hlt
+
+/-- **Division-free epoch ratio bound for `tags-80-v2` at `B = 2^28`:** holds for every
+`0 ≤ p ≤ tags80V2PMax` (including `p = 0` and any filtered/single-bank `p_K ≤ tags80V2RawP`). -/
+theorem tags80V2_twoLevel_ratio_B28_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags80V2PMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (94346 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  epoch_ratio_le_of_cert (m := 8) (q := 2 ^ 25) (r := 5) (sNum := 3247) (sDen := 1000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags80V2_B28_s_cert tags80V2_B28_c_cert hp0 hple
+
+/-- **Crude Bernoulli bound for `tags-80-v2` at `B = 2^28`:** `1 + B · p_max < 10.434`
+(`< 3.384` bits). -/
+theorem tags80V2_twoLevel_bernoulli_B28_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags80V2PMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (10434 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  bernoulli_epoch_ratio_of_le_const (2 ^ 28) hp0 hple
+    (by unfold tags80V2PMax; norm_num) (by unfold tags80V2PMax; norm_num)
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificates for `tags-80-v2` at `B = 2^28`:
+`log₂(9.4346) < 3.238` bits (tight) and `log₂(10.434) < 3.384` bits (crude Bernoulli). -/
+theorem tags80V2_twoLevel_C_B28_bits :
+    ((94346 : ℚ) / 10000) ^ 1000 < 2 ^ 3238
+    ∧ ((10434 : ℚ) / 1000) ^ 1000 < 2 ^ 3384 :=
+  ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
+   nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-- **Tight `C_K` certificate for `tags-80-v2` at `B = 2^24`:** `C_K < 1.324` (`< 0.405` bits). -/
+theorem tags80V2_twoLevel_C_B24_lt : epochRatio (2 ^ 24) tags80V2RawP < 1324 / 1000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 24) (r := 5) (sNum := 18030) (sDen := 10000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags80V2_B24_s_cert tags80V2_B24_c_cert tags80V2RawP_pos
+    tags80V2RawP_lt_pMax.le
+
+/-- **Division-free epoch ratio bound for `tags-80-v2` at `B = 2^24`:** holds for every
+`0 ≤ p ≤ tags80V2PMax`. -/
+theorem tags80V2_twoLevel_ratio_B24_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags80V2PMax) :
+    ((2 ^ 24 : ℕ) : ℚ) * p ≤ (1324 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 24)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 24) (r := 5) (sNum := 18030) (sDen := 10000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags80V2_B24_s_cert tags80V2_B24_c_cert hp0 hple
+
+/-- **Crude Bernoulli bound for `tags-80-v2` at `B = 2^24`:** `1 + B · p_max < 1.590`
+(`< 0.670` bits). -/
+theorem tags80V2_twoLevel_bernoulli_B24_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags80V2PMax) :
+    ((2 ^ 24 : ℕ) : ℚ) * p ≤ (1590 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 24)) :=
+  bernoulli_epoch_ratio_of_le_const (2 ^ 24) hp0 hple
+    (by unfold tags80V2PMax; norm_num) (by unfold tags80V2PMax; norm_num)
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificates for `tags-80-v2` at `B = 2^24`:
+`log₂(1.324) < 0.405` bits (tight) and `log₂(1.590) < 0.670` bits (crude Bernoulli). -/
+theorem tags80V2_twoLevel_C_B24_bits :
+    ((1324 : ℚ) / 1000) ^ 1000 < 2 ^ 405
+    ∧ ((1590 : ℚ) / 1000) ^ 1000 < 2 ^ 670 :=
+  ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
+   nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-! ### 6. `tags-88-v2` (dual-bank `N = 114, K = 41, N_SHARED = 73`) at `B = 2^28`
+
+Exact dual-bank raw `p_raw ≈ 1.372798 × 10⁻¹⁰ = 2^(-32.762162)`, `B · p_raw ≈ 0.036851`.
+- Tight epoch constant: `C_K ≈ 1.018539 < 1.01854` (`log₂ C_K ≈ 0.0265 < 0.027` bits).
+- Crude Bernoulli bound: `1 + B · p_max = 1.036851 < 1.0369` (`log₂ ≈ 0.0522 < 0.053` bits).
+-/
+
+/-- **Tight `C_K` certificate for `tags-88-v2` at `B = 2^28`:** `C_K < 1.01854` (`< 0.027` bits). -/
+theorem tags88V2_twoLevel_C_B28_lt : epochRatio (2 ^ 28) tags88V2RawP < 101854 / 100000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 28) (r := 4) (sNum := 10375382) (sDen := 10 ^ 7)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags88V2_B28_s_cert tags88V2_B28_c_cert tags88V2RawP_pos
+    tags88V2RawP_lt_pMax.le
+
+/-- **Division-free epoch ratio bound for `tags-88-v2` at `B = 2^28`:** holds for every
+`0 ≤ p ≤ tags88V2PMax`. -/
+theorem tags88V2_twoLevel_ratio_B28_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags88V2PMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (101854 / 100000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 28) (r := 4) (sNum := 10375382) (sDen := 10 ^ 7)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags88V2_B28_s_cert tags88V2_B28_c_cert hp0 hple
+
+/-- **Crude Bernoulli bound for `tags-88-v2` at `B = 2^28`:** `1 + B · p_max < 1.0369`
+(`< 0.053` bits). -/
+theorem tags88V2_twoLevel_bernoulli_B28_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags88V2PMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (10369 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  bernoulli_epoch_ratio_of_le_const (2 ^ 28) hp0 hple
+    (by unfold tags88V2PMax; norm_num) (by unfold tags88V2PMax; norm_num)
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificates for `tags-88-v2` at `B = 2^28`:
+`log₂(1.01854) < 0.027` bits (tight) and `log₂(1.0369) < 0.053` bits (crude Bernoulli). -/
+theorem tags88V2_twoLevel_C_B28_bits :
+    ((101854 : ℚ) / 100000) ^ 1000 < 2 ^ 27
+    ∧ ((10369 : ℚ) / 10000) ^ 1000 < 2 ^ 53 :=
+  ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
+   nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-! ### 7. `tags-87` (single-bank `N = 84, H = 9, g = 5`) at `B = 2^28` and `B = 2^24`
+
+Exact raw `p_raw = (84)_9 ∏ a_i / q^9 ≈ 8.334212 × 10⁻¹⁰ = 2^(-30.160235)`.
+- At `B = 2^28`: `B · p_raw ≈ 0.223720`, tight `C_K ≈ 1.116027 < 1.117`
+  (`log₂ C_K ≈ 0.1584 < 0.160` bits); crude `1 + B · p_max = 1.223720 < 1.224` (`< 0.292` bits).
+- At `B = 2^24`: `B · p_raw ≈ 0.013982`, tight `C_K ≈ 1.007008 < 1.0071`
+  (`log₂ C_K ≈ 0.0101 < 0.011` bits); crude `1 + B · p_max = 1.013982 < 1.014` (`< 0.021` bits).
+-/
+
+/-- Exact raw single-bank per-challenge probability for `tags-87`
+(`N = 84, H = 9, d = [58, 59, 59, 59, 59, 59, 57, 59, 59]`). -/
+def tags87RawP : ℚ := (multiPins84RawThetaNum tags87D87 : ℚ) / (secpQ : ℚ) ^ 9
+
+/-- Compact rational upper bound on `tags87RawP`: `3579517 / (10^6 · 2^32) ≈ 8.334212 × 10⁻¹⁰`
+(so `2^28 · tags87PMax = 0.2237198125` and `2^24 · tags87PMax = 0.01398248828125`). -/
+def tags87PMax : ℚ := (3579517 : ℚ) / ((10 ^ 6 * 2 ^ 32 : ℕ) : ℚ)
+
+theorem tags87RawP_pos : 0 < tags87RawP := by
+  unfold tags87RawP
+  exact div_pos (Nat.cast_pos.mpr (by decide +kernel)) (pow_pos (Nat.cast_pos.mpr secpQ_pos) 9)
+
+/-- Kernel-checked rational upper bound `tags87RawP < tags87PMax`. -/
+theorem tags87RawP_lt_pMax : tags87RawP < tags87PMax := by
+  unfold tags87RawP tags87PMax
+  rw [← Nat.cast_pow]
+  exact rat_div_lt_div_of_nat (pow_pos secpQ_pos 9) (by decide +kernel) (by decide +kernel)
+
+/-- Power-of-two upper bound `tags87RawP < 2^(-30.160)` from
+`MultiPins84.multiPins84_raw_nonce_counts`. -/
+theorem tags87RawP_lt_pow2 : tags87RawP ^ 1000 * 2 ^ 30160 < 1 := by
+  unfold tags87RawP
+  rw [← Nat.cast_pow]
+  exact ratio_pow_lt_one (pow_pos secpQ_pos 9) multiPins84_raw_nonce_counts.1
+
+private theorem tags87_B28_s_cert :
+    125071 * (10 ^ 6 * 2 ^ 32) ^ 4
+      ≤ 100000 * binomSumNum (2 ^ 28) 4 3579517 (10 ^ 6 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags87_B28_c_cert :
+    2 ^ 28 * 3579517 * 125071 ^ 1 * 1000 + 1117 * (10 ^ 6 * 2 ^ 32) * 100000 ^ 1
+      < 1117 * (10 ^ 6 * 2 ^ 32) * 125071 ^ 1 := by
+  decide +kernel
+
+private theorem tags87_B24_s_cert :
+    10140806 * (10 ^ 6 * 2 ^ 32) ^ 3
+      ≤ 10 ^ 7 * binomSumNum (2 ^ 24) 3 3579517 (10 ^ 6 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags87_B24_c_cert :
+    2 ^ 24 * 3579517 * 10140806 ^ 1 * 10000 + 10071 * (10 ^ 6 * 2 ^ 32) * (10 ^ 7) ^ 1
+      < 10071 * (10 ^ 6 * 2 ^ 32) * 10140806 ^ 1 := by
+  decide +kernel
+
+/-- **Tight `C_K` certificate for `tags-87` at `B = 2^28`:** `C_K < 1.117` (`< 0.160` bits). -/
+theorem tags87_twoLevel_C_B28_lt : epochRatio (2 ^ 28) tags87RawP < 1117 / 1000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 28) (r := 4) (sNum := 125071) (sDen := 100000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags87_B28_s_cert tags87_B28_c_cert tags87RawP_pos
+    tags87RawP_lt_pMax.le
+
+/-- **Division-free epoch ratio bound for `tags-87` at `B = 2^28`:** holds for every
+`0 ≤ p ≤ tags87PMax` (including `p = 0` and any filtered `p_K ≤ tags87RawP`). -/
+theorem tags87_twoLevel_ratio_B28_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87PMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (1117 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 28) (r := 4) (sNum := 125071) (sDen := 100000)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags87_B28_s_cert tags87_B28_c_cert hp0 hple
+
+/-- **Crude Bernoulli bound for `tags-87` at `B = 2^28`:** `1 + B · p_max < 1.224`
+(`< 0.292` bits). -/
+theorem tags87_twoLevel_bernoulli_B28_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87PMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (1224 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  bernoulli_epoch_ratio_of_le_const (2 ^ 28) hp0 hple
+    (by unfold tags87PMax; norm_num) (by unfold tags87PMax; norm_num)
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificates for `tags-87` at `B = 2^28`:
+`log₂(1.117) < 0.160` bits (tight) and `log₂(1.224) < 0.292` bits (crude Bernoulli). -/
+theorem tags87_twoLevel_C_B28_bits :
+    ((1117 : ℚ) / 1000) ^ 1000 < 2 ^ 160
+    ∧ ((1224 : ℚ) / 1000) ^ 1000 < 2 ^ 292 :=
+  ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
+   nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-- **Tight `C_K` certificate for `tags-87` at `B = 2^24`:** `C_K < 1.0071` (`< 0.011` bits). -/
+theorem tags87_twoLevel_C_B24_lt : epochRatio (2 ^ 24) tags87RawP < 10071 / 10000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 24) (r := 3) (sNum := 10140806) (sDen := 10 ^ 7)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags87_B24_s_cert tags87_B24_c_cert tags87RawP_pos
+    tags87RawP_lt_pMax.le
+
+/-- **Division-free epoch ratio bound for `tags-87` at `B = 2^24`:** holds for every
+`0 ≤ p ≤ tags87PMax`. -/
+theorem tags87_twoLevel_ratio_B24_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87PMax) :
+    ((2 ^ 24 : ℕ) : ℚ) * p ≤ (10071 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 24)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 24) (r := 3) (sNum := 10140806) (sDen := 10 ^ 7)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags87_B24_s_cert tags87_B24_c_cert hp0 hple
+
+/-- **Crude Bernoulli bound for `tags-87` at `B = 2^24`:** `1 + B · p_max < 1.014`
+(`< 0.021` bits). -/
+theorem tags87_twoLevel_bernoulli_B24_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87PMax) :
+    ((2 ^ 24 : ℕ) : ℚ) * p ≤ (1014 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 24)) :=
+  bernoulli_epoch_ratio_of_le_const (2 ^ 24) hp0 hple
+    (by unfold tags87PMax; norm_num) (by unfold tags87PMax; norm_num)
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificates for `tags-87` at `B = 2^24`:
+`log₂(1.0071) < 0.011` bits (tight) and `log₂(1.014) < 0.021` bits (crude Bernoulli). -/
+theorem tags87_twoLevel_C_B24_bits :
+    ((10071 : ℚ) / 10000) ^ 1000 < 2 ^ 11
+    ∧ ((1014 : ℚ) / 1000) ^ 1000 < 2 ^ 21 :=
   ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
    nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
 

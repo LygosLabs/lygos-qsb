@@ -21,3 +21,5 @@ import Introspection.Script.TwoLevel.LockCommon
 import Introspection.Script.TwoLevel.ConcreteRefinement
 import Introspection.Script.TwoLevel.Pins80
 import Introspection.Script.TwoLevel.Tags80
+import Introspection.Script.TwoLevel.TagsV2
+import Introspection.Script.TwoLevel.Tags87
