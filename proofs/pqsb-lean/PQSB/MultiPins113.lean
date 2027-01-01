@@ -1651,6 +1651,272 @@ theorem tag113_raw_nonce_counts :
       ∧ (secpQ ^ 8) ^ 1000 < tag113RawThetaNum pptD96 ^ 1000 * 2 ^ 41850) := by decide +kernel
 
 
+/-! ### Exact combinatorial valid-tuple counts (`absDiff` interval counting and `AllBlCllllf`)
+
+Every accepted pool run uniquely recovers its opening vector `es` from its witness numbers
+`w = j + u` via `tagPoolRunDepth_of_tagPoolRun`. Bounding the number of depth vectors `j`
+whose join depths stay in bounds gives an exact closed-form combinatorial upper bound on
+`p_valid` (zero Monte Carlo). -/
+
+section ExactValidCounts
+
+/-- Kernel-friendly primitive recursive sum `∑_{x < n} f x`, avoiding `Finset`/`Multiset`
+overhead during `decide +kernel` reduction. -/
+def natSum : ℕ → (ℕ → ℕ) → ℕ
+  | 0, _ => 0
+  | n + 1, f => natSum n f + f n
+
+theorem sum_range_eq_natSum (n : ℕ) (f : ℕ → ℕ) :
+    ∑ x ∈ range n, f x = natSum n f := by
+  induction n with
+  | zero => simp [natSum]
+  | succ n ih => rw [sum_range_succ, natSum, ih]
+
+/-- Exact `O(a)` count of pairs `(x, y) : Fin a × Fin b` satisfying
+`absDiff (y.val + c1) (x.val + c2) < hi` (valid for `0 < hi` and `c1 ≤ hi`). -/
+def absDiffPairCountZero (a b c1 c2 hi : ℕ) : ℕ :=
+  natSum a fun x => min b (x + c2 + hi - c1) - (x + c2 + 1 - (hi + c1))
+
+/-- Exact `O(a)` count of pairs `(x, y) : Fin a × Fin b` satisfying
+`lo ≤ absDiff (y.val + c1) (x.val + c2) < hi` (valid for `1 ≤ lo ≤ hi` and `c1 ≤ hi`). -/
+def absDiffPairCountPos (a b c1 c2 lo hi : ℕ) : ℕ :=
+  natSum a fun x =>
+    (min b (x + c2 + 1 - (lo + c1)) - (x + c2 + 1 - (hi + c1))) +
+    (min b (x + c2 + hi - c1) - (x + c2 + lo - c1))
+
+/-- Cardinality of a product filter over `Fin a × Fin b` computed via fiber sums over `range a`. -/
+theorem card_fin_prod_filter_eq_sum {a b : ℕ} (P : ℕ → ℕ → Prop) [DecidablePred (fun p : Fin a × Fin b => P p.1.val p.2.val)]
+    [∀ x, DecidablePred (P x)] :
+    (univ.filter fun p : Fin a × Fin b => P p.1.val p.2.val).card
+      = ∑ x ∈ range a, ((range b).filter (P x)).card := by
+  have h1 : (univ.filter fun p : Fin a × Fin b => P p.1.val p.2.val).card
+      = ∑ x : Fin a, (univ.filter fun y : Fin b => P x.val y.val).card := by
+    rw [← card_sigma]
+    refine Finset.card_bij (fun p _ => ⟨p.1, p.2⟩) ?_ ?_ ?_
+    · intro p hp
+      simp only [mem_filter, mem_univ, true_and] at hp
+      simp only [mem_sigma, mem_univ, mem_filter, true_and, hp]
+    · intro p1 _ p2 _ h
+      cases p1; cases p2; simp only [Sigma.mk.inj_iff, heq_eq_eq] at h
+      exact Prod.ext h.1 h.2
+    · intro ⟨x, y⟩ h
+      simp only [mem_sigma, mem_univ, mem_filter, true_and] at h
+      exact ⟨(x, y), mem_filter.mpr ⟨mem_univ _, h⟩, rfl⟩
+  rw [h1, Fin.sum_univ_eq_sum_range (fun x => (univ.filter fun y : Fin b => P x y.val).card)]
+  refine sum_congr rfl fun x _ => ?_
+  refine Finset.card_bij (fun y _ => y.val) ?_ ?_ ?_
+  · intro y hy
+    simp only [mem_filter, mem_univ, true_and] at hy
+    exact mem_filter.mpr ⟨mem_range.mpr y.isLt, hy⟩
+  · intro y1 _ y2 _ h; exact Fin.ext h
+  · intro y hy
+    obtain ⟨hylt, hyP⟩ := mem_filter.mp hy
+    exact ⟨⟨y, mem_range.mp hylt⟩, mem_filter.mpr ⟨mem_univ _, hyP⟩, rfl⟩
+
+/-- Exact cardinality of `{(x, y) : Fin a × Fin b | absDiff (y + c1) (x + c2) < hi}`. -/
+theorem card_absDiff_pairs_zero {a b c1 c2 hi : ℕ} (hhi : 0 < hi) (hc1 : c1 ≤ hi) :
+    (univ.filter fun p : Fin a × Fin b => absDiff (p.2.val + c1) (p.1.val + c2) < hi).card
+      = absDiffPairCountZero a b c1 c2 hi := by
+  rw [card_fin_prod_filter_eq_sum (fun x y => absDiff (y + c1) (x + c2) < hi),
+    absDiffPairCountZero, ← sum_range_eq_natSum]
+  refine sum_congr rfl fun x _ => ?_
+  have hset : (range b).filter (fun y => absDiff (y + c1) (x + c2) < hi)
+      = Ico (x + c2 + 1 - (hi + c1)) (min b (x + c2 + hi - c1)) := by
+    ext y
+    simp only [mem_filter, mem_range, mem_Ico, lt_min_iff]
+    unfold absDiff
+    omega
+  rw [hset, Nat.card_Ico]
+
+/-- Exact cardinality of `{(x, y) : Fin a × Fin b | lo ≤ absDiff (y + c1) (x + c2) < hi}`. -/
+theorem card_absDiff_pairs_pos {a b c1 c2 lo hi : ℕ} (hlo : 1 ≤ lo) (hlo_hi : lo ≤ hi)
+    (hc1 : c1 ≤ hi) :
+    (univ.filter fun p : Fin a × Fin b =>
+        lo ≤ absDiff (p.2.val + c1) (p.1.val + c2) ∧
+        absDiff (p.2.val + c1) (p.1.val + c2) < hi).card
+      = absDiffPairCountPos a b c1 c2 lo hi := by
+  rw [card_fin_prod_filter_eq_sum (fun x y =>
+      lo ≤ absDiff (y + c1) (x + c2) ∧ absDiff (y + c1) (x + c2) < hi),
+    absDiffPairCountPos, ← sum_range_eq_natSum]
+  refine sum_congr rfl fun x _ => ?_
+  set L := Ico (x + c2 + 1 - (hi + c1)) (min b (x + c2 + 1 - (lo + c1)))
+  set R := Ico (x + c2 + lo - c1) (min b (x + c2 + hi - c1))
+  have hdisj : Disjoint L R := by
+    rw [disjoint_left]
+    intro y hyL hyR
+    simp only [L, R, mem_Ico, lt_min_iff] at hyL hyR
+    omega
+  have hset : (range b).filter (fun y =>
+        lo ≤ absDiff (y + c1) (x + c2) ∧ absDiff (y + c1) (x + c2) < hi) = L ∪ R := by
+    ext y
+    simp only [L, R, mem_filter, mem_range, mem_union, mem_Ico, lt_min_iff]
+    unfold absDiff
+    omega
+  rw [hset, card_union_of_disjoint hdisj, Nat.card_Ico, Nat.card_Ico]
+
+/-- Exact `O(215)` count of `(j0, j1, j6) ∈ Fin 112 × Fin 111 × Fin 104` satisfying pin 1's
+range bound `j1 + 2 ≤ j6 + j0 ∧ j6 + j0 < j1 + 115`, indexed by `s = j6 + j0 ∈ range 215`. -/
+def tag113Pin1Count : ℕ :=
+  natSum 215 fun s =>
+    (min 112 (s + 1) - (s + 1 - 104)) * (min 111 (s - 1) - (s + 1 - 115))
+
+/-- Exact combinatorial valid-tuple bound for `AllBlCllllf` (`N = 113, H = 8, g = 3`):
+`880,885 × 10,926 × 10,611 × 103 = 10,518,987,769,612,830` (`50.9826%` of `(113)_8`). -/
+def tag113ValidTuples : ℕ :=
+  tag113Pin1Count *
+  absDiffPairCountPos 109 105 1 2 3 113 *
+  absDiffPairCountPos 107 106 2 3 4 112 *
+  103
+
+/-- Kernel-checked closed-form value of `tag113ValidTuples` and ratio `< (113)_8`:
+`tag113ValidTuples = 10,518,987,769,612,830` (`50.982593%` of `20,632,508,204,394,240`). -/
+theorem tag113ValidTuples_value :
+    tag113Pin1Count = 880885
+    ∧ absDiffPairCountPos 109 105 1 2 3 113 = 10926
+    ∧ absDiffPairCountPos 107 106 2 3 4 112 = 10611
+    ∧ tag113ValidTuples = 10518987769612830
+    ∧ tag113ValidTuples ≤ Nat.descFactorial 113 8 := by decide +kernel
+
+/-- The set of opening 8-tuples `es : Fin 8 → Fin 113` accepted by `TagAccepts 113` for some
+tag triple `ts`. -/
+noncomputable def tag113ValidSet : Finset (Fin 8 → Fin 113) :=
+  (Set.toFinite {es : Fin 8 → Fin 113 | ∃ ts : Fin 3 → Fin 113, TagAccepts 113 es ts}).toFinset
+
+theorem mem_tag113ValidSet {es : Fin 8 → Fin 113} :
+    es ∈ tag113ValidSet ↔ ∃ ts : Fin 3 → Fin 113, TagAccepts 113 es ts := by
+  simp [tag113ValidSet]
+
+set_option linter.constructorNameAsVariable false in
+open scoped Classical in
+/-- **Exact combinatorial bound on `tag113ValidSet`:** at most `10,518,987,769,612,830`
+(`50.9826%` of `(113)_8`) ordered 8-tuples of openings admit a valid `AllBlCllllf` tag triple. -/
+theorem card_tag113ValidSet_le : tag113ValidSet.card ≤ tag113ValidTuples := by
+  let S1 : Finset ((Fin 112 × Fin 111) × Fin 104) :=
+    univ.filter fun t => t.1.2.val + 2 ≤ t.2.val + t.1.1.val ∧
+      t.2.val + t.1.1.val < t.1.2.val + 115
+  let S2 : Finset (Fin 109 × Fin 105) :=
+    univ.filter fun p => 3 ≤ absDiff (p.2.val + 1) (p.1.val + 2) ∧
+      absDiff (p.2.val + 1) (p.1.val + 2) < 113
+  let S3 : Finset (Fin 107 × Fin 106) :=
+    univ.filter fun p => 4 ≤ absDiff (p.2.val + 2) (p.1.val + 3) ∧
+      absDiff (p.2.val + 2) (p.1.val + 3) < 112
+  let S4 : Finset (Fin 103) := univ
+  have hS1 : S1.card = tag113Pin1Count := by
+    rw [tag113Pin1Count, ← sum_range_eq_natSum]
+    let fiber : ℕ → Finset (ℕ × ℕ) := fun s =>
+      Ico (s + 1 - 104) (min 112 (s + 1)) ×ˢ Ico (s + 1 - 115) (min 111 (s - 1))
+    have hcard_f : ∀ s, (fiber s).card =
+        (min 112 (s + 1) - (s + 1 - 104)) * (min 111 (s - 1) - (s + 1 - 115)) := by
+      intro s; simp [fiber, card_product, Nat.card_Ico]
+    simp_rw [← hcard_f, ← card_sigma]
+    refine Finset.card_bij
+      (fun t _ => ⟨t.2.val + t.1.1.val, (t.1.1.val, t.1.2.val)⟩) ?_ ?_ ?_
+    · intro t ht
+      simp only [S1, mem_filter, mem_univ, true_and] at ht
+      have h0 := t.1.1.isLt; have h1 := t.1.2.isLt; have h6 := t.2.isLt
+      simp only [mem_sigma, mem_range, fiber, mem_product, mem_Ico, lt_min_iff]
+      omega
+    · intro t1 _ t2 _ h
+      rcases t1 with ⟨⟨a0, a1⟩, a6⟩
+      rcases t2 with ⟨⟨b0, b1⟩, b6⟩
+      simp only [Sigma.mk.inj_iff, heq_eq_eq, Prod.mk.injEq] at h
+      obtain ⟨hs, h0, h1⟩ := h
+      exact Prod.ext (Prod.ext (Fin.ext h0) (Fin.ext h1))
+        (Fin.ext (show a6.val = b6.val by omega))
+    · intro ⟨s, (j0, j1)⟩ h
+      simp only [mem_sigma, mem_range, fiber, mem_product, mem_Ico, lt_min_iff] at h
+      refine ⟨((⟨j0, by omega⟩, ⟨j1, by omega⟩), ⟨s - j0, by omega⟩), ?_, ?_⟩
+      · simp only [S1, mem_filter, mem_univ, true_and]; omega
+      · have hsum : s - j0 + j0 = s := by omega
+        simp [hsum]
+  have hS2 : S2.card = absDiffPairCountPos 109 105 1 2 3 113 :=
+    card_absDiff_pairs_pos (by omega) (by omega) (by omega)
+  have hS3 : S3.card = absDiffPairCountPos 107 106 2 3 4 112 :=
+    card_absDiff_pairs_pos (by omega) (by omega) (by omega)
+  have hS4 : S4.card = 103 := by simp [S4]
+  have hprod : (S1 ×ˢ S2 ×ˢ S3 ×ˢ S4).card = tag113ValidTuples := by
+    simp only [card_product, hS1, hS2, hS3, hS4, tag113ValidTuples, mul_assoc]
+  obtain ⟨P, hP_card, hP_mem⟩ :
+      ∃ P : Finset (((Fin 112 × Fin 111) × Fin 104) × (Fin 109 × Fin 105) × (Fin 107 × Fin 106) × Fin 103),
+        P.card = tag113ValidTuples ∧
+        ∀ t, t ∈ P ↔
+          (t.1.1.2.val + 2 ≤ t.1.2.val + t.1.1.1.val ∧ t.1.2.val + t.1.1.1.val < t.1.1.2.val + 115) ∧
+          (3 ≤ absDiff (t.2.1.2.val + 1) (t.2.1.1.val + 2) ∧ absDiff (t.2.1.2.val + 1) (t.2.1.1.val + 2) < 113) ∧
+          (4 ≤ absDiff (t.2.2.1.2.val + 2) (t.2.2.1.1.val + 3) ∧ absDiff (t.2.2.1.2.val + 2) (t.2.2.1.1.val + 3) < 112) :=
+    ⟨S1 ×ˢ S2 ×ˢ S3 ×ˢ S4, hprod, fun t => by
+      simp only [mem_product, S1, S2, S3, S4, mem_filter, mem_univ, true_and, and_true]⟩
+  rw [← hP_card]
+  -- Extract witness `(ts, w, rest)` and depth coordinates from `es ∈ tag113ValidSet`
+  have hwit : ∀ es ∈ tag113ValidSet,
+      ∃ t ∈ P,
+        ∃ ts rest, tagPoolRunDepth (List.finRange 113)
+          (tagNumbers ![t.1.1.1.val, t.1.1.2.val, t.2.1.1.val, t.2.2.1.1.val,
+            t.2.2.1.2.val, t.2.1.2.val, t.1.2.val, t.2.2.2.val]) = some (es, ts, rest) := by
+    intro es hes
+    obtain ⟨ts, hacc⟩ := mem_tag113ValidSet.mp hes
+    obtain ⟨w, rest, hrun⟩ := tagAccepts_iff.mp hacc
+    have hdepth := tagPoolRunDepth_of_tagPoolRun hrun
+    obtain ⟨p1, rt1, j0, p2, j1, p3, p4, rt2, j2, p5, p6, rt3, j3, p7, j4, p8, j5, p9, j6, p10, j7,
+      h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, rfl, c1, c2, c3⟩ :=
+      tagPoolRun_eq_some_iff.mp hrun
+    have l0 : (List.finRange 113).length = 113 := List.length_finRange
+    have := takeEntry_lt h1; have := takeEntry_lt h2; have := takeEntry_lt h3
+    have := takeEntry_lt h4; have := takeEntry_lt h5; have := takeEntry_lt h6
+    have := takeEntry_lt h7; have := takeEntry_lt h8; have := takeEntry_lt h9
+    have := takeEntry_lt h10; have := takeEntry_lt h11
+    simp only [tagJoin1, tagJoin2, tagJoin3, tagNumbers, tagAbove,
+      Matrix.cons_val_zero, Matrix.cons_val_one, Matrix.cons_val] at c1 c2 c3
+    rw [natAbs_sub_eq_absDiff] at c2 c3
+    refine ⟨(((⟨j0, by omega⟩, ⟨j1, by omega⟩), ⟨j6, by omega⟩),
+             (⟨j2, by omega⟩, ⟨j5, by omega⟩),
+             (⟨j3, by omega⟩, ⟨j4, by omega⟩),
+             ⟨j7, by omega⟩), ?_, ts, rest, hdepth⟩
+    rw [hP_mem]
+    dsimp only
+    refine ⟨⟨by omega, by omega⟩, ⟨by omega, by omega⟩, ⟨by omega, by omega⟩⟩
+  let f : (Fin 8 → Fin 113) →
+      ((Fin 112 × Fin 111) × Fin 104) × (Fin 109 × Fin 105) × (Fin 107 × Fin 106) × Fin 103 :=
+    fun es => if h : es ∈ tag113ValidSet then (hwit es h).choose else
+      (((⟨0, by omega⟩, ⟨0, by omega⟩), ⟨0, by omega⟩),
+       (⟨0, by omega⟩, ⟨0, by omega⟩), (⟨0, by omega⟩, ⟨0, by omega⟩), ⟨0, by omega⟩)
+  refine Finset.card_le_card_of_injOn f ?_ ?_
+  · intro es hes
+    have hes' : es ∈ tag113ValidSet := mem_coe.mp hes
+    dsimp only [f]
+    rw [dite_eq_left hes']
+    exact mem_coe.mpr (hwit es hes').choose_spec.1
+  · intro es1 h1 es2 h2 hfeq
+    have h1' : es1 ∈ tag113ValidSet := mem_coe.mp h1
+    have h2' : es2 ∈ tag113ValidSet := mem_coe.mp h2
+    dsimp only [f] at hfeq
+    rw [dite_eq_left h1', dite_eq_left h2'] at hfeq
+    obtain ⟨ts1, rest1, hd1⟩ := (hwit es1 h1').choose_spec.2
+    obtain ⟨ts2, rest2, hd2⟩ := (hwit es2 h2').choose_spec.2
+    rw [hfeq] at hd1
+    rw [hd1] at hd2
+    exact (Prod.mk.inj (Option.some.inj hd2)).1
+
+/-- Exact valid-tuple nonce numerator `tag113ValidTuples · ∏_i a_i` (times `q^8`), tightening
+`tag113RawThetaNum` by the exact combinatorial factor `50.9826%`. -/
+def tag113ValidThetaNum (D : Fin 8 → ℕ) : ℕ :=
+  tag113ValidTuples * ∏ i, 4 * (Lmax (D i - 28) - Lmax (D i - 29))
+
+theorem tag113ValidThetaNum_le_raw (D : Fin 8 → ℕ) :
+    tag113ValidThetaNum D ≤ tag113RawThetaNum D := by
+  unfold tag113ValidThetaNum tag113RawThetaNum
+  exact Nat.mul_le_mul_right _ tag113ValidTuples_value.2.2.2.2
+
+set_option maxRecDepth 100000 in
+/-- **Exact combinatorial valid-tuple per-challenge probability bracket for `tags-80`:**
+`2^(-26.822) < p_valid < 2^(-26.821)` (`≈ 8.43288 × 10⁻⁹`, `0.972` bits below raw `2^(-25.849)`). -/
+theorem tag113_valid_nonce_count_80 :
+    tag113ValidThetaNum pptD80 ^ 1000 * 2 ^ 26821 < (secpQ ^ 8) ^ 1000
+    ∧ (secpQ ^ 8) ^ 1000 < tag113ValidThetaNum pptD80 ^ 1000 * 2 ^ 26822 := by
+  decide +kernel
+
+end ExactValidCounts
+
+
 /-! ### Resource counts, sizes and fees
 
 Every figure below was recomputed from the script that `script_of` of `p2wsh_tags.py` builds at

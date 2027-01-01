@@ -24,10 +24,10 @@ import PQSB.Script.Tag87Main
        `H` and *every* key `k`, `successProb ≤ tags87RawP < tags87PMax`
        (`3579517 / (10^6 · 2^32) < 2^(-30.160)`).
     3. **Tight `EpochRatioBound` directly from `PQSB.TwoLevelParams` certificates:**
-       - at shipping width `B = 2^28`: `C = 1117 / 1000` (`< 0.160` bits, via
-         `PQSB.tags87_twoLevel_ratio_B28_le`),
-       - at comparison width `B = 2^24`: `C = 10071 / 10000` (`< 0.011` bits, via
-         `PQSB.tags87_twoLevel_ratio_B24_le`).
+       - at shipping width `B = 2^28`: `C = 10772 / 10000` (`< 0.108` bits, via
+         `PQSB.tags87_twoLevel_ratio_valid_B28_le`),
+       - at comparison width `B = 2^24`: `C = 10048 / 10000` (`< 0.007` bits, via
+         `PQSB.tags87_twoLevel_ratio_valid_B24_le`).
     4. **Forger bound (`tags87_forgerBound`):** `ForgerBoundOnKeygen` instantiating the
        **unconditional all-18-key** `OP_SIZE OP_PICK` star-topology bound
        `tags87Alpha = tag87AllKeysNum / secpQ^10 < 2^(-82.183)` (via `tag87AllKeys_target_82`
@@ -119,11 +119,29 @@ theorem tags87MatchedAlpha_bits :
   rw [← Nat.cast_pow]
   exact PQSB.ratio_pow_lt_one (pow_pos PQSB.secpQ_pos 10) PQSB.tags87_target_87.1
 
+/-- Exact RO-averaged unconditional all-18-key forgery bound for `tags-87` (ZERO `hdiff`):
+    `α_RO = tag87AllKeysRONum / secpQ^19 < 2^(-86.8543)` (`+4.671` b free over `2^(-82.183)`!). -/
+noncomputable def tags87AlphaRO : ℝ≥0∞ :=
+  (PQSB.Script.tag87AllKeysRONum : ℝ≥0∞) / ((PQSB.secpQ ^ 19 : ℕ) : ℝ≥0∞)
+
+/-- Kernel-checked bit-security certificates for `tags87AlphaRO`:
+    `< 2^(-86.854)` (`1000`-th power) and `< 2^(-86.8543)` (`10000`-th power). -/
+theorem tags87AlphaRO_bits :
+    ((PQSB.Script.tag87AllKeysRONum : ℚ) / (PQSB.secpQ : ℚ) ^ 19) ^ 1000 * 2 ^ 86854 < 1 ∧
+    ((PQSB.Script.tag87AllKeysRONum : ℚ) / (PQSB.secpQ : ℚ) ^ 19) ^ 10000 * 2 ^ 868543 < 1 :=
+  PQSB.Script.tag87AllKeysRO_ratio_lt
+
 private theorem tags87PMax_nonneg : (0 : ℚ) ≤ PQSB.tags87PMax := by
   unfold PQSB.tags87PMax; norm_num
 
 private theorem tags87PMax_lt_one : PQSB.tags87PMax < 1 := by
   unfold PQSB.tags87PMax; norm_num
+
+private theorem tags87ValidPMax_nonneg : (0 : ℚ) ≤ PQSB.tags87ValidPMax := by
+  unfold PQSB.tags87ValidPMax; norm_num
+
+private theorem tags87ValidPMax_lt_one : PQSB.tags87ValidPMax < 1 := by
+  unfold PQSB.tags87ValidPMax; norm_num
 
 /-- Each position's exact-length annulus `W_{L_i} \ W_{L'_i}` for `tags-87` is nonempty. -/
 theorem tags87_annulus_nonempty (i : Fin 9) :
@@ -557,23 +575,70 @@ theorem tags87_successProb_le_pMax (H : Tags87In → BitVec 160) (k : Tags87Key)
   (tags87_successProb_le_raw C yHub yGate H k).trans
     (ENNReal.ofReal_le_ofReal (by exact_mod_cast PQSB.tags87RawP_lt_pMax.le))
 
+/-- Exact combinatorial valid-tuple upper bound `successProb ≤ tags87ValidP` (`67.3193%` of
+    raw `(84)_9`) for **every** `(H, k)`. -/
+theorem tags87_successProb_le_valid (H : Tags87In → BitVec 160) (k : Tags87Key) :
+    successProb (tags87Construction C yHub yGate) H k ≤
+      ENNReal.ofReal (PQSB.tags87ValidP : ℝ) := by
+  have hsub : ∀ z : Tags87Chal,
+      ((tags87Construction C yHub yGate).search H k z).isSome = true →
+      ∃ es ∈ PQSB.tag87ValidSet, ∀ i : Fin 9,
+        PQSB.DistPredExact (PQSB.Lmax (PQSB.tags87D87 i - 29))
+          (PQSB.Lmax (PQSB.tags87D87 i - 28)) (starDAt9 z i) (k.1 (es i)) := by
+    intro z hz
+    simp only [tags87Construction, tags87Search] at hz
+    split_ifs at hz with hok
+    · obtain ⟨es, hes, hdist, -⟩ := hok.2
+      obtain ⟨ts, hacc, -⟩ := mem_tags87Rel.mp hes
+      exact ⟨es, PQSB.mem_tag87ValidSet.mpr ⟨ts, hacc⟩, hdist⟩
+    · simp at hz
+  have hpr := prEvent_star9_success_le_of_candSet PQSB.tags87D87 tags87_D_le_59 tags87_D_ge_29
+    PQSB.tag87ValidSet k.1
+    (fun z => ((tags87Construction C yHub yGate).search H k z).isSome = true) hsub
+  have hcard : PQSB.tag87ValidSet.card * ∏ i : Fin 9, exactPosCount PQSB.tags87D87 i ≤
+      PQSB.multiPins84ValidThetaNum PQSB.tags87D87 := by
+    unfold PQSB.multiPins84ValidThetaNum
+    exact Nat.mul_le_mul_right _ PQSB.card_tag87ValidSet_le
+  have hdiv :
+      ((PQSB.tag87ValidSet.card * ∏ i : Fin 9, exactPosCount PQSB.tags87D87 i : ℕ) : ℝ≥0∞) /
+        ((PQSB.secpQ ^ 9 : ℕ) : ℝ≥0∞) ≤
+      ((PQSB.multiPins84ValidThetaNum PQSB.tags87D87 : ℕ) : ℝ≥0∞) /
+        ((PQSB.secpQ ^ 9 : ℕ) : ℝ≥0∞) :=
+    ENNReal.div_le_div_right (Nat.cast_le.mpr hcard) _
+  have heq :
+      ((PQSB.multiPins84ValidThetaNum PQSB.tags87D87 : ℕ) : ℝ≥0∞) /
+        ((PQSB.secpQ ^ 9 : ℕ) : ℝ≥0∞) =
+      ENNReal.ofReal (PQSB.tags87ValidP : ℝ) := by
+    unfold PQSB.tags87ValidP
+    rw [← Nat.cast_pow, ofReal_rat_div _ _ (pow_pos PQSB.secpQ_pos 9)]
+  exact hpr.trans (hdiv.trans (le_of_eq heq))
+
+/-- Exact combinatorial upper bound `successProb ≤ tags87ValidPMax` for **every** `(H, k)`. -/
+theorem tags87_successProb_le_validPMax (H : Tags87In → BitVec 160) (k : Tags87Key) :
+    successProb (tags87Construction C yHub yGate) H k ≤
+      ENNReal.ofReal (PQSB.tags87ValidPMax : ℝ) :=
+  (tags87_successProb_le_valid C yHub yGate H k).trans
+    (ENNReal.ofReal_le_ofReal (by exact_mod_cast PQSB.tags87ValidP_lt_pMax.le))
+
 /-- **Tight `EpochRatioBound` for `tags-87` at shipping width `B = 2^28`:**
-    `C = 1117 / 1000` (`< 0.160` bits), transported from `PQSB.tags87_twoLevel_ratio_B28_le`. -/
+    `C = 10772 / 10000` (`< 0.108` bits), transported from
+    `PQSB.tags87_twoLevel_ratio_valid_B28_le`. -/
 theorem tags87_epochRatioBound_B28 :
-    EpochRatioBound (tags87Construction C yHub yGate) (2 ^ 28) ((1117 : ℝ≥0∞) / 1000) :=
+    EpochRatioBound (tags87Construction C yHub yGate) (2 ^ 28) ((10772 : ℝ≥0∞) / 10000) :=
   epochRatioBound_of_rat_cert (tags87Construction C yHub yGate) (by decide)
-    tags87PMax_nonneg tags87PMax_lt_one.le
-    (PQSB.tags87_twoLevel_ratio_B28_le tags87PMax_nonneg le_rfl)
-    (fun H k _ => tags87_successProb_le_pMax C yHub yGate H k)
+    tags87ValidPMax_nonneg tags87ValidPMax_lt_one.le
+    (PQSB.tags87_twoLevel_ratio_valid_B28_le tags87ValidPMax_nonneg le_rfl)
+    (fun H k _ => tags87_successProb_le_validPMax C yHub yGate H k)
 
 /-- **Tight `EpochRatioBound` for `tags-87` at comparison width `B = 2^24`:**
-    `C = 10071 / 10000` (`< 0.011` bits), transported from `PQSB.tags87_twoLevel_ratio_B24_le`. -/
+    `C = 10048 / 10000` (`< 0.007` bits), transported from
+    `PQSB.tags87_twoLevel_ratio_valid_B24_le`. -/
 theorem tags87_epochRatioBound_B24 :
-    EpochRatioBound (tags87Construction C yHub yGate) (2 ^ 24) ((10071 : ℝ≥0∞) / 10000) :=
+    EpochRatioBound (tags87Construction C yHub yGate) (2 ^ 24) ((10048 : ℝ≥0∞) / 10000) :=
   epochRatioBound_of_rat_cert (tags87Construction C yHub yGate) (by decide)
-    tags87PMax_nonneg tags87PMax_lt_one.le
-    (PQSB.tags87_twoLevel_ratio_B24_le tags87PMax_nonneg le_rfl)
-    (fun H k _ => tags87_successProb_le_pMax C yHub yGate H k)
+    tags87ValidPMax_nonneg tags87ValidPMax_lt_one.le
+    (PQSB.tags87_twoLevel_ratio_valid_B24_le tags87ValidPMax_nonneg le_rfl)
+    (fun H k _ => tags87_successProb_le_validPMax C yHub yGate H k)
 
 /-! ## 5. Forger Bound (`α < 2^(-82.183)`, Unconditional All 18 Pubkeys) -/
 
@@ -1403,8 +1468,8 @@ theorem tags87_script_soundness_bridge {M : Type}
     For High-Security Lock (`N = 84`, `h = 9` star gates, `c = 5` deferred tags, `D = tag87D87`,
     `μ = 1`), 32-bit XOR-masked locktimes, 256-bit salts, and any epoch schedule of width
     `≤ 2^28` over `E_ep` epochs, every classical adversary with budgets `(Qc, Qh)` satisfies:
-    `adv ≤ (1117/1000) · (q/(q - 18)) · baseBound(84, Qh) + baseBound(84, Qh) + saltError(Qc, E_ep, 2^256) + (Qc + 1) · α`,
-    where `1117/1000 < 2^0.160` (`PQSB.tags87_twoLevel_C_B28_bits`) and
+    `adv ≤ (10772/10000) · (q/(q - 18)) · baseBound(84, Qh) + baseBound(84, Qh) + saltError(Qc, E_ep, 2^256) + (Qc + 1) · α`,
+    where `10772/10000 < 2^0.108` (`PQSB.tags87_twoLevel_C_valid_B28_bits`) and
     `α = tags87Alpha < 2^(-82.183)` (unconditional all 18 pubkeys, `tags87Alpha_bits`). -/
 theorem unforgeable_twoLevel_tags87_B28
     {M : Type} [Fintype M] [DecidableEq M]
@@ -1418,11 +1483,11 @@ theorem unforgeable_twoLevel_tags87_B28
     (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
     advWith (tags87Construction C yHub yGate) changedMessageRule
         (twoLevelSigner (tags87Construction C yHub yGate) BitVec.xor sched) adv ≤
-      ((1117 : ℝ≥0∞) / 1000) * tags87Gamma * hashChainBaseBound 84 Qh +
+      ((10772 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
       hashChainBaseBound 84 Qh +
       saltError Qc E_ep (2 ^ 256) + (Qc + 1) * tags87Alpha := by
   have h := unforgeable_twoLevel_resources (tags87Construction C yHub yGate) BitVec.xor sched
-    (2 ^ 28) tags87Sim tags87Alpha tags87Gamma ((1117 : ℝ≥0∞) / 1000)
+    (2 ^ 28) tags87Sim tags87Alpha tags87Gamma ((10772 : ℝ≥0∞) / 10000)
     (hashChainBaseBound 84) Qc Qh 0 adv
     bitVecXor_isMaskAction hsched
     (tags87_forgerBound C yHub yGate hr hc hdiff)
@@ -1444,7 +1509,7 @@ theorem unforgeable_twoLevel_tags87_B28_cap
     advWith (tags87Construction C yHub yGate) changedMessageRule
         (twoLevelSigner (tags87Construction C yHub yGate) BitVec.xor
           (EpochSchedule.capped (by decide : 0 < 2 ^ 28) locktimeIdx28 T)) adv ≤
-      ((1117 : ℝ≥0∞) / 1000) * tags87Gamma * hashChainBaseBound 84 Qh +
+      ((10772 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
       hashChainBaseBound 84 Qh +
       saltError Qc ((T + 2 ^ 28 - 1) / 2 ^ 28) (2 ^ 256) + (Qc + 1) * tags87Alpha :=
   unforgeable_twoLevel_tags87_B28 C yHub yGate hr hc hdiff
@@ -1452,8 +1517,8 @@ theorem unforgeable_twoLevel_tags87_B28_cap
     (fun _ => Nat.min_le_left _ _) Qc Qh adv hQc hQh
 
 /-- **Comparison Corollary — `tags-87` at `B = 2^24`:**
-    replaces `1117/1000` (`< 0.160` bits) with `10071/10000` (`< 0.011` bits, via
-    `PQSB.tags87_twoLevel_ratio_B24_le`). -/
+    replaces `10772/10000` (`< 0.108` bits) with `10048/10000` (`< 0.007` bits, via
+    `PQSB.tags87_twoLevel_ratio_valid_B24_le`). -/
 theorem unforgeable_twoLevel_tags87_B24
     {M : Type} [Fintype M] [DecidableEq M]
     (hr : C.r.val = PQSB.secpR) (hc : C.c = PQSB.secpP - PQSB.secpQ)
@@ -1466,11 +1531,11 @@ theorem unforgeable_twoLevel_tags87_B24
     (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
     advWith (tags87Construction C yHub yGate) changedMessageRule
         (twoLevelSigner (tags87Construction C yHub yGate) BitVec.xor sched) adv ≤
-      ((10071 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
+      ((10048 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
       hashChainBaseBound 84 Qh +
       saltError Qc E_ep (2 ^ 256) + (Qc + 1) * tags87Alpha := by
   have h := unforgeable_twoLevel_resources (tags87Construction C yHub yGate) BitVec.xor sched
-    (2 ^ 24) tags87Sim tags87Alpha tags87Gamma ((10071 : ℝ≥0∞) / 10000)
+    (2 ^ 24) tags87Sim tags87Alpha tags87Gamma ((10048 : ℝ≥0∞) / 10000)
     (hashChainBaseBound 84) Qc Qh 0 adv
     bitVecXor_isMaskAction hsched
     (tags87_forgerBound C yHub yGate hr hc hdiff)
@@ -1492,7 +1557,7 @@ theorem unforgeable_twoLevel_tags87_B24_cap
     advWith (tags87Construction C yHub yGate) changedMessageRule
         (twoLevelSigner (tags87Construction C yHub yGate) BitVec.xor
           (EpochSchedule.capped (by decide : 0 < 2 ^ 24) locktimeIdx24 T)) adv ≤
-      ((10071 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
+      ((10048 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
       hashChainBaseBound 84 Qh +
       saltError Qc ((T + 2 ^ 24 - 1) / 2 ^ 24) (2 ^ 256) + (Qc + 1) * tags87Alpha :=
   unforgeable_twoLevel_tags87_B24 C yHub yGate hr hc hdiff
@@ -1512,21 +1577,21 @@ theorem strong_unforgeable_twoLevel_tags87_B28
     (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
     advWith (tags87Construction C yHub yGate) changedLabelRule
         (twoLevelSigner (tags87Construction C yHub yGate) BitVec.xor sched) adv ≤
-      ((1117 : ℝ≥0∞) / 1000) * tags87Gamma * hashChainBaseBound 84 Qh +
+      ((10772 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
       hashChainBaseBound 84 Qh +
       saltError (Qc + 1) E_ep (2 ^ 256) +
-      (Qc + 1) * (tags87Alpha / (1 - ENNReal.ofReal (PQSB.tags87PMax : ℝ))) := by
-  have hpMaxLt : ENNReal.ofReal (PQSB.tags87PMax : ℝ) < 1 := by
+      (Qc + 1) * (tags87Alpha / (1 - ENNReal.ofReal (PQSB.tags87ValidPMax : ℝ))) := by
+  have hpMaxLt : ENNReal.ofReal (PQSB.tags87ValidPMax : ℝ) < 1 := by
     rw [← ENNReal.ofReal_one]
-    exact (ENNReal.ofReal_lt_ofReal_iff zero_lt_one).mpr (by exact_mod_cast tags87PMax_lt_one)
+    exact (ENNReal.ofReal_lt_ofReal_iff zero_lt_one).mpr (by exact_mod_cast tags87ValidPMax_lt_one)
   have hC := strong_unforgeable_twoLevel (tags87Construction C yHub yGate) BitVec.xor sched
-    (2 ^ 28) tags87Sim tags87Alpha tags87Gamma ((1117 : ℝ≥0∞) / 1000)
-    (ENNReal.ofReal (PQSB.tags87PMax : ℝ)) Qc adv
+    (2 ^ 28) tags87Sim tags87Alpha tags87Gamma ((10772 : ℝ≥0∞) / 10000)
+    (ENNReal.ofReal (PQSB.tags87ValidPMax : ℝ)) Qc adv
     bitVecXor_isMaskAction hsched
     (tags87_forgerBound C yHub yGate hr hc hdiff)
     (tags87_simulatable C yHub yGate)
     (tags87_epochRatioBound_B28 C yHub yGate)
-    (fun H k _ => tags87_successProb_le_pMax C yHub yGate H k)
+    (fun H k _ => tags87_successProb_le_validPMax C yHub yGate H k)
     hpMaxLt hQc
   have hB1 : Malleable.advantage (tags87Construction C yHub yGate).base
       ((tags87Construction C yHub yGate).simReduction tags87Sim adv) ≤
@@ -1558,21 +1623,21 @@ theorem strong_unforgeable_twoLevel_tags87_B24
     (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
     advWith (tags87Construction C yHub yGate) changedLabelRule
         (twoLevelSigner (tags87Construction C yHub yGate) BitVec.xor sched) adv ≤
-      ((10071 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
+      ((10048 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
       hashChainBaseBound 84 Qh +
       saltError (Qc + 1) E_ep (2 ^ 256) +
-      (Qc + 1) * (tags87Alpha / (1 - ENNReal.ofReal (PQSB.tags87PMax : ℝ))) := by
-  have hpMaxLt : ENNReal.ofReal (PQSB.tags87PMax : ℝ) < 1 := by
+      (Qc + 1) * (tags87Alpha / (1 - ENNReal.ofReal (PQSB.tags87ValidPMax : ℝ))) := by
+  have hpMaxLt : ENNReal.ofReal (PQSB.tags87ValidPMax : ℝ) < 1 := by
     rw [← ENNReal.ofReal_one]
-    exact (ENNReal.ofReal_lt_ofReal_iff zero_lt_one).mpr (by exact_mod_cast tags87PMax_lt_one)
+    exact (ENNReal.ofReal_lt_ofReal_iff zero_lt_one).mpr (by exact_mod_cast tags87ValidPMax_lt_one)
   have hC := strong_unforgeable_twoLevel (tags87Construction C yHub yGate) BitVec.xor sched
-    (2 ^ 24) tags87Sim tags87Alpha tags87Gamma ((10071 : ℝ≥0∞) / 10000)
-    (ENNReal.ofReal (PQSB.tags87PMax : ℝ)) Qc adv
+    (2 ^ 24) tags87Sim tags87Alpha tags87Gamma ((10048 : ℝ≥0∞) / 10000)
+    (ENNReal.ofReal (PQSB.tags87ValidPMax : ℝ)) Qc adv
     bitVecXor_isMaskAction hsched
     (tags87_forgerBound C yHub yGate hr hc hdiff)
     (tags87_simulatable C yHub yGate)
     (tags87_epochRatioBound_B24 C yHub yGate)
-    (fun H k _ => tags87_successProb_le_pMax C yHub yGate H k)
+    (fun H k _ => tags87_successProb_le_validPMax C yHub yGate H k)
     hpMaxLt hQc
   have hB1 : Malleable.advantage (tags87Construction C yHub yGate).base
       ((tags87Construction C yHub yGate).simReduction tags87Sim adv) ≤
@@ -1807,7 +1872,7 @@ theorem unforgeable_twoLevel_tags87_sha256RO_B28
     advSha256TwoLevel (tags87BaseConstruction C) hKdfBound specOfPk hSigBound toMsg
         secp256k1ZModReduction (tags87CheckOfNonAll C) changedMessageRule
         BitVec.xor sched (kdfIdxUInt64 hE) adv ≤
-      ((1117 : ℝ≥0∞) / 1000) * tags87Gamma * hashChainBaseBound 84 qH +
+      ((10772 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 qH +
       hashChainBaseBound 84 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags87Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1815,7 +1880,7 @@ theorem unforgeable_twoLevel_tags87_sha256RO_B28
       (nSig : ℝ≥0∞) * (((2 ^ 256 - PQSB.secpQ : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ)) +
       ((nIn.choose 2 + (2 * qR + 2) * nIn : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ) :=
   unforgeable_twoLevel_tags87_sha256RO_of_ratio C hr hc hKdfBound specOfPk hht hseq hSigBound
-    toMsg hmSpk hE sched (2 ^ 28) ((1117 : ℝ≥0∞) / 1000) hsched
+    toMsg hmSpk hE sched (2 ^ 28) ((10772 : ℝ≥0∞) / 10000) hsched
     (tags87_epochRatioBound_B28 C (fun _ => 0) (fun _ _ => 0)) qH qR adv hb
 
 /-- **Public SHA-256 ROM Theorem for `tags-87` Two-Level (`2×`) at comparison width `B = 2^24`.** -/
@@ -1843,7 +1908,7 @@ theorem unforgeable_twoLevel_tags87_sha256RO_B24
     advSha256TwoLevel (tags87BaseConstruction C) hKdfBound specOfPk hSigBound toMsg
         secp256k1ZModReduction (tags87CheckOfNonAll C) changedMessageRule
         BitVec.xor sched (kdfIdxUInt64 hE) adv ≤
-      ((10071 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 qH +
+      ((10048 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 qH +
       hashChainBaseBound 84 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags87Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1851,7 +1916,7 @@ theorem unforgeable_twoLevel_tags87_sha256RO_B24
       (nSig : ℝ≥0∞) * (((2 ^ 256 - PQSB.secpQ : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ)) +
       ((nIn.choose 2 + (2 * qR + 2) * nIn : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ) :=
   unforgeable_twoLevel_tags87_sha256RO_of_ratio C hr hc hKdfBound specOfPk hht hseq hSigBound
-    toMsg hmSpk hE sched (2 ^ 24) ((10071 : ℝ≥0∞) / 10000) hsched
+    toMsg hmSpk hE sched (2 ^ 24) ((10048 : ℝ≥0∞) / 10000) hsched
     (tags87_epochRatioBound_B24 C (fun _ => 0) (fun _ _ => 0)) qH qR adv hb
 
 /-- **Headline End-to-End Bitcoin Corollary for `tags-87` Two-Level (`2×`) at `B = 2^28`:**
@@ -1883,7 +1948,7 @@ theorem unforgeable_twoLevel_tags87_bitcoin_B28
     let nSig := qR + 10 * sched.totalTries + 10
     let nIn := qR + E_ep + 10 * sched.totalTries + 256 * 10 + 4
     realForgeProb ≤
-      ((1117 : ℝ≥0∞) / 1000) * tags87Gamma * hashChainBaseBound 84 qH +
+      ((10772 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 qH +
       hashChainBaseBound 84 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags87Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1924,7 +1989,7 @@ theorem unforgeable_twoLevel_tags87_bitcoin_B24
     let nSig := qR + 10 * sched.totalTries + 10
     let nIn := qR + E_ep + 10 * sched.totalTries + 256 * 10 + 4
     realForgeProb ≤
-      ((10071 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 qH +
+      ((10048 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 qH +
       hashChainBaseBound 84 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags87Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -3444,7 +3509,7 @@ theorem unforgeable_twoLevel_tags87_concrete_of_ratio
 
 /-- **Concrete End-to-End Changed-Payment Bitcoin Theorem for `tags-87` Two-Level (`2×`) at
     shipping width `B = 2^28`:** zero free epsilons, unconditional all 18 pubkeys
-    (`α < 2^(-82.183)`), epoch loss `1117 / 1000 < 2^0.160`. -/
+    (`α < 2^(-82.183)`), epoch loss `10772 / 10000 < 2^0.108`. -/
 theorem unforgeable_twoLevel_tags87_concrete_B28
     {M : Type} [Fintype M] [DecidableEq M] {maxLen : Nat}
     (hr : C.r.val = PQSB.secpR) (hc : C.c = PQSB.secpP - PQSB.secpQ)
@@ -3484,7 +3549,7 @@ theorem unforgeable_twoLevel_tags87_concrete_B28
     let nIn := qR + E_ep + 10 * sched.totalTries + 256 * 10 + 4
     let nColl := qR + 4 * E_ep + 2 * 10 * sched.totalTries + 512 * 10 + 12
     realChangedPaymentAdv realKeygen realPk realSign coreAccepts adv ≤
-      ((1117 : ℝ≥0∞) / 1000) * tags87Gamma * hashChainBaseBound 84 qH +
+      ((10772 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 qH +
       hashChainBaseBound 84 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags87Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -3493,13 +3558,13 @@ theorem unforgeable_twoLevel_tags87_concrete_B28
       ((nIn.choose 2 + (2 * qR + 2) * nIn : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ) +
       ((2 * nColl.choose 2 : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ) :=
   unforgeable_twoLevel_tags87_concrete_of_ratio C hr hc hKdfBound specOfPk hht hseq hSigBound
-    toMsg hmSpk pubOfPk padOfPk hpub hpad hE sched (2 ^ 28) ((1117 : ℝ≥0∞) / 1000) hsched
+    toMsg hmSpk pubOfPk padOfPk hpub hpad hE sched (2 ^ 28) ((10772 : ℝ≥0∞) / 10000) hsched
     (tags87_epochRatioBound_B28 C (fun _ => 0) (fun _ _ => 0))
     realKeygen realPk realSign coreAccepts assembleWitness hcore himpl qH qR adv hb
 
 /-- **Concrete End-to-End Changed-Payment Bitcoin Theorem for `tags-87` Two-Level (`2×`) at
     comparison width `B = 2^24`:** zero free epsilons, unconditional all 18 pubkeys
-    (`α < 2^(-82.183)`), epoch loss `10071 / 10000 < 2^0.011`. -/
+    (`α < 2^(-82.183)`), epoch loss `10048 / 10000 < 2^0.007`. -/
 theorem unforgeable_twoLevel_tags87_concrete_B24
     {M : Type} [Fintype M] [DecidableEq M] {maxLen : Nat}
     (hr : C.r.val = PQSB.secpR) (hc : C.c = PQSB.secpP - PQSB.secpQ)
@@ -3539,7 +3604,7 @@ theorem unforgeable_twoLevel_tags87_concrete_B24
     let nIn := qR + E_ep + 10 * sched.totalTries + 256 * 10 + 4
     let nColl := qR + 4 * E_ep + 2 * 10 * sched.totalTries + 512 * 10 + 12
     realChangedPaymentAdv realKeygen realPk realSign coreAccepts adv ≤
-      ((10071 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 qH +
+      ((10048 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 qH +
       hashChainBaseBound 84 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags87Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -3548,7 +3613,7 @@ theorem unforgeable_twoLevel_tags87_concrete_B24
       ((nIn.choose 2 + (2 * qR + 2) * nIn : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ) +
       ((2 * nColl.choose 2 : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ) :=
   unforgeable_twoLevel_tags87_concrete_of_ratio C hr hc hKdfBound specOfPk hht hseq hSigBound
-    toMsg hmSpk pubOfPk padOfPk hpub hpad hE sched (2 ^ 24) ((10071 : ℝ≥0∞) / 10000) hsched
+    toMsg hmSpk pubOfPk padOfPk hpub hpad hE sched (2 ^ 24) ((10048 : ℝ≥0∞) / 10000) hsched
     (tags87_epochRatioBound_B24 C (fun _ => 0) (fun _ _ => 0))
     realKeygen realPk realSign coreAccepts assembleWitness hcore himpl qH qR adv hb
 
@@ -3857,5 +3922,231 @@ theorem unforgeable_fresh_tags87_concrete
   exact hsplit.trans (add_le_add hmodel le_rfl)
 
 end ConcreteBitcoin
+
+/-! ## 12. RO-Averaged Unconditional All-18-Key Bounds (`< 2^(-86.854)`, `+4.671` b Free) -/
+
+abbrev Tags87YGate := Fin 9 → Fin 256 → ZMod PQSB.secpQ
+abbrev Tags87ROChal := Tags87Chal × Tags87YGate
+
+section ROAveraged
+
+variable [Fact PQSB.secpQ.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod PQSB.secpQ) E]
+variable (C : PQSB.CurveData PQSB.secpQ E)
+variable (yHub : Fin 256 → ZMod PQSB.secpQ)
+
+noncomputable def tags87ROConstruction :
+    Construction Tags87In (BitVec 160) Tags87Key Tags87Pk Tags87Sel Tags87Val 14
+      Tags87ROChal Tags87Payload :=
+  roLiftConstruction (tags87Construction C yHub (fun _ _ => 0))
+    (fun yGate => tags87Check C yHub yGate)
+
+noncomputable def tags87ROSim :
+    Simulator Tags87In (BitVec 160) Tags87Pk Tags87Sel Tags87Val 14
+      Tags87Payload Tags87ROChal :=
+  roLiftSim Tags87YGate tags87Sim
+
+theorem tags87_ro_simBudget : SimBudget tags87ROSim 0 :=
+  roLift_simBudget Tags87YGate tags87_simBudget
+
+theorem tags87_ro_simulatable :
+    SimulatableOnKeygen (tags87ROConstruction C yHub) tags87ROSim tags87Gamma :=
+  roLift_simulatable _ _ (tags87_simulatable C yHub (fun _ _ => 0))
+
+theorem tags87_ro_epochRatioBound_B28 :
+    EpochRatioBound (tags87ROConstruction C yHub) (2 ^ 28) ((10772 : ℝ≥0∞) / 10000) :=
+  roLift_epochRatioBound _ _ (tags87_epochRatioBound_B28 C yHub (fun _ _ => 0))
+
+theorem tags87_ro_epochRatioBound_B24 :
+    EpochRatioBound (tags87ROConstruction C yHub) (2 ^ 24) ((10048 : ℝ≥0∞) / 10000) :=
+  roLift_epochRatioBound _ _ (tags87_epochRatioBound_B24 C yHub (fun _ _ => 0))
+
+/-- **RO-averaged `ForgerBoundOnKeygen` for `tags-87`** (ALL 18 pubkeys, ZERO `hdiff` hypothesis):
+    lifts `tags-87` from `< 2^(-82.183)` to `< 2^(-86.8543)` (`+4.671` b free) on the exact
+    unchanged shipped script. -/
+theorem tags87_ro_forgerBound
+    (hr : C.r.val = PQSB.secpR) (hc : C.c = PQSB.secpP - PQSB.secpQ) :
+    ForgerBoundOnKeygen (tags87ROConstruction C yHub) tags87AlphaRO := by
+  classical
+  intro H k hk g₀ ⟨w₀, hw₀⟩
+  simp only [tags87ROConstruction, roLiftConstruction, tags87Construction, tags87Search] at hw₀
+  split_ifs at hw₀ with hok
+  cases Option.some.inj hw₀
+  obtain ⟨hinjPk, hExists⟩ := hok
+  set es₀ : Fin 9 → Fin 84 := hExists.choose
+  have hes₀ : es₀ ∈ tags87Rel := hExists.choose_spec.1
+  obtain ⟨hacc₀, hA₀⟩ := tags87TagsOf_spec (mem_tags87Rel.mp hes₀)
+  set ts₀ : Fin 5 → Fin 84 := tags87TagsOf es₀
+  set G₀ : Finset (Fin 84) := univ.image es₀
+  set Tg₀ : Finset (Fin 84) := univ.image ts₀
+  have hG₀_card : G₀.card = 9 := PQSB.card_gates_of_tag87Accepts hacc₀
+  have hk_parts : k.1 ∈ support (bucketedSecrets 84) ∧ k.2 = HashChain.commit H k.1 := by
+    simp only [GeneratedKey, tags87ROConstruction, roLiftConstruction, tags87Construction,
+      tags87Base, HashChain.keygen_eq, support_bind, support_pure, Set.mem_iUnion,
+      Set.mem_singleton_iff] at hk
+    obtain ⟨x, hx, rfl⟩ := hk
+    exact ⟨hx, rfl⟩
+  have hinjCom : Function.Injective (HashChain.commit H k.1) := hk_parts.2 ▸ hinjPk
+  have hsSep : IsSeparated 84 k.1 :=
+    mem_support_bucketedSecrets_isSeparated tags87_bucketSpan_pos hk_parts.1
+  have hsDist := isSeparated_distinct hsSep
+  set τ₀ := (tags87ROConstruction C yHub).full (mkTags87Payload H k es₀ ts₀)
+  have hτ0 : ∀ j e v, τ₀ j = some ((e, 0), v) →
+      e ∈ G₀ ∧ v = HashChain.honestVal H k.1 e 0 := by
+    intro j e v hj
+    simp only [τ₀, Construction.full, tags87ROConstruction, roLiftConstruction,
+      tags87Construction, tags87BaseOf, tags87SelOf, mkTags87Payload,
+      Option.some.injEq, Prod.mk.injEq] at hj
+    split_ifs at hj with hlt
+    · obtain ⟨⟨rfl, -⟩, rfl⟩ := hj
+      exact ⟨mem_image_of_mem es₀ (mem_univ _), rfl⟩
+    · have hne : (1 : Fin 2) ≠ 0 := by decide
+      exact absurd (congrArg Prod.snd hj.1) hne
+  have hτAll : ∀ j m v, τ₀ j = some (m, v) →
+      m.1 ∈ G₀ ∪ Tg₀ ∧ v = HashChain.honestVal H k.1 m.1 m.2 := by
+    intro j m v hj
+    simp only [τ₀, Construction.full, tags87ROConstruction, roLiftConstruction,
+      tags87Construction, tags87BaseOf, tags87SelOf, mkTags87Payload,
+      Option.some.injEq, Prod.mk.injEq] at hj
+    split_ifs at hj with hlt
+    · obtain ⟨rfl, rfl⟩ := hj
+      exact ⟨mem_union_left _ (mem_image_of_mem es₀ (mem_univ _)), rfl⟩
+    · obtain ⟨rfl, rfl⟩ := hj
+      exact ⟨mem_union_right _ (mem_image_of_mem ts₀ (mem_univ _)), rfl⟩
+  have hsub : ∀ p : Tags87ROChal,
+      (∃ g : Tags87Payload,
+        (tags87ROConstruction C yHub).check ((tags87ROConstruction C yHub).base.pk k) p g = true ∧
+        (tags87ROConstruction C yHub).base.verify H ((tags87ROConstruction C yHub).base.pk k)
+          ((tags87ROConstruction C yHub).baseOf g).1
+          ((tags87ROConstruction C yHub).baseOf g).2 = true ∧
+        (tags87ROConstruction C yHub).baseOf g ∈
+          (tags87ROConstruction C yHub).base.mall H
+            ((tags87ROConstruction C yHub).base.pk k) τ₀) →
+      PQSB.Script.Star87AllKeysROEvent C PQSB.Script.tag87D87 k.1 yHub G₀ Tg₀ p := by
+    rintro ⟨z, yGate⟩ ⟨g, hchk, hver, hmall⟩
+    have hchkP : PQSB.Script.Star87AllKeysForF C PQSB.Script.tag87D87 g.sVals yHub yGate id z :=
+      (Iff.of_eq (@decide_eq_true_eq _ (Classical.propDecidable _))).mp hchk
+    have hder : ∀ i : Fin 14,
+        HashChain.Derivable' H τ₀ ((tags87BaseOf g).1 i).2 ((tags87BaseOf g).2 i) := hmall.2
+    have hvf : tags87Base.verify H (HashChain.commit H k.1)
+        (tags87BaseOf g).1 (tags87BaseOf g).2 = true := by
+      have hpk_eq : (tags87ROConstruction C yHub).base.pk k = HashChain.commit H k.1 := hk_parts.2
+      rw [← hpk_eq]; exact hver
+    obtain ⟨hadm, hopen⟩ := (HashChain.verify_iff (secrets := bucketedSecrets 84)
+      (allowed := fun _ _ _ => true) (adm := tags87Adm) (ht := by decide)
+      H (HashChain.commit H k.1) (tags87BaseOf g).1 (tags87BaseOf g).2).mp hvf
+    simp only [tags87Adm, decide_eq_true_eq] at hadm
+    have hacc : PQSB.Tag87Accepts 84 g.es g.ts := by
+      have h1 : (fun i : Fin 9 => ((tags87BaseOf g).1 ⟨i.val, by omega⟩).1) = g.es := by
+        funext i; simp [tags87BaseOf, tags87SelOf, i.isLt]
+      have h2 : (fun k : Fin 5 => ((tags87BaseOf g).1 ⟨9 + k.val, by omega⟩).1) = g.ts := by
+        funext k
+        have hnk : ¬ 9 + k.val < 9 := by omega
+        simp [tags87BaseOf, tags87SelOf, hnk]
+      rw [h1, h2] at hadm
+      exact hadm.2.2
+    have hgate : ∀ i : Fin 9, g.es i ∈ G₀ ∧ g.sVals i = k.1 (g.es i) := by
+      intro i
+      let idx : Fin 14 := ⟨i.val, by omega⟩
+      have ho := hopen idx
+      have hd := hder idx
+      have hsel : (tags87BaseOf g).1 idx = (g.es i, 0) := by
+        simp [tags87BaseOf, tags87SelOf, idx, i.isLt]
+      have hval : (tags87BaseOf g).2 idx = .inl (g.sVals i) := by
+        simp [tags87BaseOf, idx, i.isLt]
+      rw [hsel, hval] at ho hd
+      obtain ⟨heG, hsEq⟩ := mall_extract_depth0 H k.1 hinjCom τ₀ G₀ hτ0 ho hd
+      exact ⟨heG, Sum.inl.inj hsEq⟩
+    have htags : ∀ j : Fin 5, g.ts j ∈ G₀ ∪ Tg₀ := by
+      intro j
+      let idx : Fin 14 := ⟨9 + j.val, by omega⟩
+      have ho := hopen idx
+      have hd := hder idx
+      have hnlt : ¬ 9 + j.val < 9 := by omega
+      have hsel : (tags87BaseOf g).1 idx = (g.ts j, 1) := by
+        simp [tags87BaseOf, tags87SelOf, idx, hnlt]
+      have hval : (tags87BaseOf g).2 idx = .inr (g.tVals j) := by
+        simp [tags87BaseOf, idx, hnlt]
+      rw [hsel, hval] at ho hd
+      exact mall_extract_depth1 H k.1 hinjCom τ₀ G₀ Tg₀ hτAll ho hd
+    have hinj_es : Function.Injective g.es := PQSB.injective_of_tag87Accepts hacc
+    have hinj_ts : Function.Injective g.ts := PQSB.injective_tags_of_tag87Accepts hacc
+    have himg_es : univ.image g.es = G₀ := by
+      apply eq_of_subset_of_card_le
+      · intro a ha; obtain ⟨i, -, rfl⟩ := mem_image.mp ha; exact (hgate i).1
+      · rw [card_image_of_injective _ hinj_es, card_univ, Fintype.card_fin, hG₀_card]
+    have harr : PQSB.IsTag87Arrangement 84 G₀ Tg₀ g.es g.ts :=
+      (PQSB.isTag87Arrangement_iff_union g.es g.ts).mpr
+        ⟨hinj_es, himg_es, hinj_ts, htags, hacc⟩
+    exact ⟨g.es, g.ts, harr,
+      (star87AllKeysForF_comp C yHub yGate _ _ g.es g.sVals (fun i => (hgate i).2) z).mp hchkP⟩
+  refine (prEvent_mono _ _ _ hsub).trans ?_
+  rw [SampleableType.prEvent_uniformSample]
+  have hden : Fintype.card Tags87ROChal = PQSB.secpQ ^ 19 * (PQSB.secpQ ^ 255) ^ 9 := by
+    simp only [Tags87ROChal, Tags87Chal, Tags87YGate, Fintype.card_prod,
+      Fintype.card_fun, ZMod.card, Fintype.card_fin]
+    ring
+  rw [hden]
+  have hcnt := PQSB.Script.star9_allkeys_tags87_ro_secp C hr hc k.1 hsDist yHub G₀ Tg₀ hA₀
+  have hcnt' : (univ.filter (PQSB.Script.Star87AllKeysROEvent C PQSB.Script.tag87D87
+      k.1 yHub G₀ Tg₀)).card ≤ PQSB.Script.tag87AllKeysRONum * (PQSB.secpQ ^ 255) ^ 9 := by
+    convert hcnt using 2
+  have hfac_ne0 : (((PQSB.secpQ ^ 255) ^ 9 : ℕ) : ℝ≥0∞) ≠ 0 :=
+    Nat.cast_ne_zero.mpr (pow_pos (pow_pos PQSB.secpQ_pos 255) 9).ne'
+  have hfac_top : (((PQSB.secpQ ^ 255) ^ 9 : ℕ) : ℝ≥0∞) ≠ ⊤ := ENNReal.natCast_ne_top _
+  calc ((univ.filter (PQSB.Script.Star87AllKeysROEvent C PQSB.Script.tag87D87
+          k.1 yHub G₀ Tg₀)).card : ℝ≥0∞) /
+        ((PQSB.secpQ ^ 19 * (PQSB.secpQ ^ 255) ^ 9 : ℕ) : ℝ≥0∞)
+      ≤ ((PQSB.Script.tag87AllKeysRONum * (PQSB.secpQ ^ 255) ^ 9 : ℕ) : ℝ≥0∞) /
+          ((PQSB.secpQ ^ 19 * (PQSB.secpQ ^ 255) ^ 9 : ℕ) : ℝ≥0∞) :=
+        ENNReal.div_le_div_right (by exact_mod_cast hcnt') _
+    _ = tags87AlphaRO := by
+        unfold tags87AlphaRO
+        rw [Nat.cast_mul, Nat.cast_mul, ENNReal.mul_div_mul_right _ _ hfac_ne0 hfac_top]
+
+/-- **RO-Averaged Headline Layer-1 Corollary — `tags-87` at shipping width `B = 2^28`**
+    (ZERO `hdiff`, `< 2^(-86.854)` all-18-key bound — `+4.671` b free!, `C = 10772 / 10000 < 2^0.108`). -/
+theorem unforgeable_twoLevel_tags87_ro_B28
+    {M : Type} [Fintype M] [DecidableEq M]
+    (hr : C.r.val = PQSB.secpR) (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    {E_ep : Nat} (sched : EpochSchedule (BitVec 32) E_ep)
+    (hsched : ∀ e, sched.size e ≤ 2 ^ 28)
+    (Qc Qh : Nat)
+    (adv : Adversary Tags87In (BitVec 160) Tags87Pk M (BitVec 256 × BitVec 32)
+      Tags87ROChal Tags87Payload)
+    (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
+    advWith (tags87ROConstruction C yHub) changedMessageRule
+        (twoLevelSigner (tags87ROConstruction C yHub) BitVec.xor sched) adv ≤
+      ((10772 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
+      hashChainBaseBound 84 Qh +
+      saltError Qc E_ep (2 ^ 256) + (Qc + 1) * tags87AlphaRO := by
+  have h := unforgeable_twoLevel_resources (tags87ROConstruction C yHub) BitVec.xor sched
+    (2 ^ 28) tags87ROSim tags87AlphaRO tags87Gamma ((10772 : ℝ≥0∞) / 10000)
+    (hashChainBaseBound 84) Qc Qh 0 adv
+    bitVecXor_isMaskAction hsched
+    (tags87_ro_forgerBound C yHub hr hc)
+    (tags87_ro_simulatable C yHub)
+    (tags87_ro_epochRatioBound_B28 C yHub)
+    (fun q B_adv hB => hashChain_baseBound_le tags87_bucketSpan_pos _ _ (by decide) q B_adv hB)
+    hQc hQh tags87_ro_simBudget
+  simpa only [Nat.add_zero, card_bitVec256] using h
+
+theorem unforgeable_twoLevel_tags87_ro_B28_cap
+    {M : Type} [Fintype M] [DecidableEq M]
+    (hr : C.r.val = PQSB.secpR) (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (T Qc Qh : Nat)
+    (adv : Adversary Tags87In (BitVec 160) Tags87Pk M (BitVec 256 × BitVec 32)
+      Tags87ROChal Tags87Payload)
+    (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
+    advWith (tags87ROConstruction C yHub) changedMessageRule
+        (twoLevelSigner (tags87ROConstruction C yHub) BitVec.xor
+          (EpochSchedule.capped (by decide : 0 < 2 ^ 28) locktimeIdx28 T)) adv ≤
+      ((10772 : ℝ≥0∞) / 10000) * tags87Gamma * hashChainBaseBound 84 Qh +
+      hashChainBaseBound 84 Qh +
+      saltError Qc ((T + 2 ^ 28 - 1) / 2 ^ 28) (2 ^ 256) + (Qc + 1) * tags87AlphaRO :=
+  unforgeable_twoLevel_tags87_ro_B28 C yHub hr hc
+    (EpochSchedule.capped (by decide : 0 < 2 ^ 28) locktimeIdx28 T)
+    (fun _ => Nat.min_le_left _ _) Qc Qh adv hQc hQh
+
+end ROAveraged
 
 end Introspection.Script.TwoLevel.Tags87

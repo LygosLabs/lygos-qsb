@@ -1462,4 +1462,487 @@ theorem tags87H256_twoLevel_C_B24_bits :
     ∧ ((1014 : ℚ) / 1000) ^ 1000 < 2 ^ 21 :=
   tags87_twoLevel_C_B24_bits
 
+
+/-! ### 10. Exact combinatorial `p_valid` tightened `C_K` certificates (zero Monte Carlo)
+
+Replacing the raw falling-factorial tuple count by the exact kernel-proved combinatorial
+valid-tuple count (`MultiPins84.multiPins84ValidTuples`, `DualBank114.dualBank114ValidTuples`,
+`MultiPins113.tag113ValidTuples`) tightens `p_max` and `C_K` with zero script changes:
+
+| Lock                 | Valid-tuple ratio | B      | Raw `C_K` (bits)       | Valid `C_K` (bits)               |
+|----------------------|-------------------|--------|------------------------|----------------------------------|
+| `tags-79-h256-turbo` | `67.3193%`        | `2^20` | `< 1.117` (`< 0.160 b`)| `< 1.0772` (`< 0.108 b`)         |
+| `tags-79-h256-turbo` | `67.3193%`        | `2^21` | `—`                    | `< 1.1582` (`< 0.212 b < 0.25 b`)|
+| `tags-79-h256-turbo` | `67.3193%`        | `2^22` | `< 1.514` (`< 0.599 b`)| `< 1.3314` (`< 0.413 b`)         |
+| `tags-87` / `-h256`  | `67.3193%`        | `2^28` | `< 1.117` (`< 0.160 b`)| `< 1.0772` (`< 0.108 b`)         |
+| `tags-87` / `-h256`  | `67.3193%`        | `2^24` | `< 1.0071` (`< 0.011 b`)| `< 1.0048` (`< 0.007 b`)        |
+| `tags-80-v2`         | `86.6682%`        | `2^24` | `< 1.324` (`< 0.405 b`)| `< 1.2772` (`< 0.353 b < 0.354 b`)|
+| `tags-80-v2`         | `86.6682%`        | `2^28` | `< 9.4346` (`< 3.238 b`)| `< 8.179` (`< 3.032 b`)         |
+| `tags-80`            | `50.9826%`        | `2^28` | `< 4.494` (`< 2.169 b`)| `< 2.5264` (`< 1.338 b`, `-0.831 b`)|
+| `tags-80`            | `50.9826%`        | `2^30` | `< 17.761` (`< 4.151 b`)| `< 9.056` (`< 3.179 b`)         |
+| `tags-80`            | `50.9826%`        | `2^32` | `< 71.05` (`< 6.151 b`)| `< 36.22` (`< 5.179 b`)          |
+-/
+
+/-! #### 10a. `tags-79-h256-turbo` (`N = 84, H = 9, g = 5`, `67.3193%` valid) at `B = 2^20, 2^21, 2^22` -/
+
+/-- Exact combinatorial valid-tuple per-challenge probability for `tags-79-h256-turbo`. -/
+def tags79TurboValidP : ℚ := (multiPins84ValidThetaNum tags79TurboD : ℚ) / (secpQ : ℚ) ^ 9
+
+/-- Compact rational upper bound on `tags79TurboValidP`:
+`6168846 / (10^4 · 2^32) ≈ 1.43630 × 10⁻⁷`. -/
+def tags79TurboValidPMax : ℚ := (6168846 : ℚ) / ((10 ^ 4 * 2 ^ 32 : ℕ) : ℚ)
+
+theorem tags79TurboValidP_pos : 0 < tags79TurboValidP := by
+  unfold tags79TurboValidP
+  exact div_pos (Nat.cast_pos.mpr (by decide +kernel)) (pow_pos (Nat.cast_pos.mpr secpQ_pos) 9)
+
+theorem tags79TurboValidP_lt_pMax : tags79TurboValidP < tags79TurboValidPMax := by
+  unfold tags79TurboValidP tags79TurboValidPMax
+  rw [← Nat.cast_pow]
+  exact rat_div_lt_div_of_nat (pow_pos secpQ_pos 9) (by decide +kernel) (by decide +kernel)
+
+private theorem tags79Turbo_valid_B20_s_cert :
+    1162538 * (10 ^ 4 * 2 ^ 32) ^ 4
+      ≤ 10 ^ 6 * binomSumNum (2 ^ 20) 4 6168846 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags79Turbo_valid_B20_c_cert :
+    2 ^ 20 * 6168846 * 1162538 ^ 1 * 10000 + 10772 * (10 ^ 4 * 2 ^ 32) * (10 ^ 6) ^ 1
+      < 10772 * (10 ^ 4 * 2 ^ 32) * 1162538 ^ 1 := by
+  decide +kernel
+
+private theorem tags79Turbo_valid_B21_s_cert :
+    1351496 * (10 ^ 4 * 2 ^ 32) ^ 5
+      ≤ 10 ^ 6 * binomSumNum (2 ^ 21) 5 6168846 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags79Turbo_valid_B21_c_cert :
+    2 ^ 21 * 6168846 * 1351496 ^ 1 * 10000 + 11582 * (10 ^ 4 * 2 ^ 32) * (10 ^ 6) ^ 1
+      < 11582 * (10 ^ 4 * 2 ^ 32) * 1351496 ^ 1 := by
+  decide +kernel
+
+private theorem tags79Turbo_valid_B22_s_cert :
+    1826539 * (10 ^ 4 * 2 ^ 32) ^ 6
+      ≤ 10 ^ 6 * binomSumNum (2 ^ 22) 6 6168846 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags79Turbo_valid_B22_c_cert :
+    2 ^ 22 * 6168846 * 1826539 ^ 1 * 10000 + 13314 * (10 ^ 4 * 2 ^ 32) * (10 ^ 6) ^ 1
+      < 13314 * (10 ^ 4 * 2 ^ 32) * 1826539 ^ 1 := by
+  decide +kernel
+
+/-- **Tightened `C_K` certificate for `tags-79-h256-turbo` at `B = 2^20`:**
+`C_K < 1.0772` (`< 0.108` bits, down from `< 0.160` bits). -/
+theorem tags79Turbo_twoLevel_C_valid_B20_lt :
+    epochRatio (2 ^ 20) tags79TurboValidP < 10772 / 10000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 20) (r := 4) (sNum := 1162538) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags79Turbo_valid_B20_s_cert tags79Turbo_valid_B20_c_cert
+    tags79TurboValidP_pos tags79TurboValidP_lt_pMax.le
+
+theorem tags79Turbo_twoLevel_ratio_valid_B20_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags79TurboValidPMax) :
+    ((2 ^ 20 : ℕ) : ℚ) * p ≤ (10772 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 20)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 20) (r := 4) (sNum := 1162538) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags79Turbo_valid_B20_s_cert tags79Turbo_valid_B20_c_cert hp0 hple
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificate for `tags-79-h256-turbo` at `B = 2^20`: `log₂(1.0772) < 0.108` bits. -/
+theorem tags79Turbo_twoLevel_C_valid_B20_bits :
+    ((10772 : ℚ) / 10000) ^ 1000 < 2 ^ 108 :=
+  nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)
+
+/-- **Tightened `C_K` certificate for `tags-79-h256-turbo` at `B = 2^21` (`EpochWidth::Bits21`):**
+`C_K < 1.1582` (`< 0.212` bits `< 0.25` bits, halving GPU epoch switches while staying well below
+the `0.25`-bit budget!). -/
+theorem tags79Turbo_twoLevel_C_valid_B21_lt :
+    epochRatio (2 ^ 21) tags79TurboValidP < 11582 / 10000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 21) (r := 5) (sNum := 1351496) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags79Turbo_valid_B21_s_cert tags79Turbo_valid_B21_c_cert
+    tags79TurboValidP_pos tags79TurboValidP_lt_pMax.le
+
+theorem tags79Turbo_twoLevel_ratio_valid_B21_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags79TurboValidPMax) :
+    ((2 ^ 21 : ℕ) : ℚ) * p ≤ (11582 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 21)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 21) (r := 5) (sNum := 1351496) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags79Turbo_valid_B21_s_cert tags79Turbo_valid_B21_c_cert hp0 hple
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificate for `tags-79-h256-turbo` at `B = 2^21`:
+`log₂(1.1582) < 0.212` bits (`< 0.25` bits). -/
+theorem tags79Turbo_twoLevel_C_valid_B21_bits :
+    ((11582 : ℚ) / 10000) ^ 1000 < 2 ^ 212
+    ∧ ((11582 : ℚ) / 10000) ^ 100 < 2 ^ 25 :=
+  ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
+   nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-- **Tightened `C_K` certificate for `tags-79-h256-turbo` at `B = 2^22`:**
+`C_K < 1.3314` (`< 0.413` bits, down from `< 0.599` bits). -/
+theorem tags79Turbo_twoLevel_C_valid_B22_lt :
+    epochRatio (2 ^ 22) tags79TurboValidP < 13314 / 10000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 22) (r := 6) (sNum := 1826539) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags79Turbo_valid_B22_s_cert tags79Turbo_valid_B22_c_cert
+    tags79TurboValidP_pos tags79TurboValidP_lt_pMax.le
+
+theorem tags79Turbo_twoLevel_ratio_valid_B22_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags79TurboValidPMax) :
+    ((2 ^ 22 : ℕ) : ℚ) * p ≤ (13314 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 22)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 22) (r := 6) (sNum := 1826539) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags79Turbo_valid_B22_s_cert tags79Turbo_valid_B22_c_cert hp0 hple
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificate for `tags-79-h256-turbo` at `B = 2^22`: `log₂(1.3314) < 0.413` bits. -/
+theorem tags79Turbo_twoLevel_C_valid_B22_bits :
+    ((13314 : ℚ) / 10000) ^ 1000 < 2 ^ 413 :=
+  nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)
+
+/-! #### 10b. `tags-87` and `tags-87-h256` (`N = 84, H = 9, g = 5`, `67.3193%` valid) at `B = 2^28, 2^24` -/
+
+/-- Exact combinatorial valid-tuple per-challenge probability for `tags-87`. -/
+def tags87ValidP : ℚ := (multiPins84ValidThetaNum tags87D87 : ℚ) / (secpQ : ℚ) ^ 9
+
+/-- Exact combinatorial valid-tuple per-challenge probability for `tags-87-h256`. -/
+def tags87H256ValidP : ℚ := (multiPins84ValidThetaNum tags87H256D : ℚ) / (secpQ : ℚ) ^ 9
+
+/-- Compact rational upper bound on `tags87ValidP` / `tags87H256ValidP`:
+`2409706 / (10^6 · 2^32) ≈ 5.61053 × 10⁻¹⁰`. -/
+def tags87ValidPMax : ℚ := (2409706 : ℚ) / ((10 ^ 6 * 2 ^ 32 : ℕ) : ℚ)
+
+def tags87H256ValidPMax : ℚ := tags87ValidPMax
+
+theorem tags87H256ValidP_eq_tags87ValidP : tags87H256ValidP = tags87ValidP := by
+  unfold tags87H256ValidP tags87ValidP
+  rw [multiPins84ValidThetaNum_87H256_eq]
+
+theorem tags87ValidP_pos : 0 < tags87ValidP := by
+  unfold tags87ValidP
+  exact div_pos (Nat.cast_pos.mpr (by decide +kernel)) (pow_pos (Nat.cast_pos.mpr secpQ_pos) 9)
+
+theorem tags87ValidP_lt_pMax : tags87ValidP < tags87ValidPMax := by
+  unfold tags87ValidP tags87ValidPMax
+  rw [← Nat.cast_pow]
+  exact rat_div_lt_div_of_nat (pow_pos secpQ_pos 9) (by decide +kernel) (by decide +kernel)
+
+theorem tags87H256ValidP_pos : 0 < tags87H256ValidP := by
+  rw [tags87H256ValidP_eq_tags87ValidP]; exact tags87ValidP_pos
+
+theorem tags87H256ValidP_lt_pMax : tags87H256ValidP < tags87H256ValidPMax := by
+  rw [tags87H256ValidP_eq_tags87ValidP]; exact tags87ValidP_lt_pMax
+
+private theorem tags87_valid_B28_s_cert :
+    1162538 * (10 ^ 6 * 2 ^ 32) ^ 4
+      ≤ 10 ^ 6 * binomSumNum (2 ^ 28) 4 2409706 (10 ^ 6 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags87_valid_B28_c_cert :
+    2 ^ 28 * 2409706 * 1162538 ^ 1 * 10000 + 10772 * (10 ^ 6 * 2 ^ 32) * (10 ^ 6) ^ 1
+      < 10772 * (10 ^ 6 * 2 ^ 32) * 1162538 ^ 1 := by
+  decide +kernel
+
+private theorem tags87_valid_B24_s_cert :
+    10094573 * (10 ^ 6 * 2 ^ 32) ^ 3
+      ≤ 10 ^ 7 * binomSumNum (2 ^ 24) 3 2409706 (10 ^ 6 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags87_valid_B24_c_cert :
+    2 ^ 24 * 2409706 * 10094573 ^ 1 * 10000 + 10048 * (10 ^ 6 * 2 ^ 32) * (10 ^ 7) ^ 1
+      < 10048 * (10 ^ 6 * 2 ^ 32) * 10094573 ^ 1 := by
+  decide +kernel
+
+/-- **Tightened `C_K` certificate for `tags-87` at `B = 2^28`:**
+`C_K < 1.0772` (`< 0.108` bits, down from `< 0.160` bits). -/
+theorem tags87_twoLevel_C_valid_B28_lt :
+    epochRatio (2 ^ 28) tags87ValidP < 10772 / 10000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 28) (r := 4) (sNum := 1162538) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags87_valid_B28_s_cert tags87_valid_B28_c_cert
+    tags87ValidP_pos tags87ValidP_lt_pMax.le
+
+theorem tags87_twoLevel_ratio_valid_B28_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87ValidPMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (10772 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 28) (r := 4) (sNum := 1162538) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags87_valid_B28_s_cert tags87_valid_B28_c_cert hp0 hple
+
+theorem tags87_twoLevel_C_valid_B28_bits :
+    ((10772 : ℚ) / 10000) ^ 1000 < 2 ^ 108 :=
+  tags79Turbo_twoLevel_C_valid_B20_bits
+
+/-- **Tightened `C_K` certificate for `tags-87` at `B = 2^24`:**
+`C_K < 1.0048` (`< 0.007` bits, down from `< 0.011` bits). -/
+theorem tags87_twoLevel_C_valid_B24_lt :
+    epochRatio (2 ^ 24) tags87ValidP < 10048 / 10000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 24) (r := 3) (sNum := 10094573) (sDen := 10 ^ 7)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags87_valid_B24_s_cert tags87_valid_B24_c_cert
+    tags87ValidP_pos tags87ValidP_lt_pMax.le
+
+theorem tags87_twoLevel_ratio_valid_B24_le {p : ℚ} (hp0 : 0 ≤ p) (hple : p ≤ tags87ValidPMax) :
+    ((2 ^ 24 : ℕ) : ℚ) * p ≤ (10048 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 24)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 24) (r := 3) (sNum := 10094573) (sDen := 10 ^ 7)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags87_valid_B24_s_cert tags87_valid_B24_c_cert hp0 hple
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificate for `tags-87` / `tags-87-h256` at `B = 2^24`:
+`log₂(1.0048) < 0.007` bits. -/
+theorem tags87_twoLevel_C_valid_B24_bits :
+    ((10048 : ℚ) / 10000) ^ 1000 < 2 ^ 7 :=
+  nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)
+
+/-- **Tightened `C_K` certificate for `tags-87-h256` at `B = 2^28`:**
+`C_K < 1.0772` (`< 0.108` bits). -/
+theorem tags87H256_twoLevel_C_valid_B28_lt :
+    epochRatio (2 ^ 28) tags87H256ValidP < 10772 / 10000 := by
+  rw [tags87H256ValidP_eq_tags87ValidP]; exact tags87_twoLevel_C_valid_B28_lt
+
+theorem tags87H256_twoLevel_ratio_valid_B28_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags87H256ValidPMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (10772 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  tags87_twoLevel_ratio_valid_B28_le hp0 hple
+
+theorem tags87H256_twoLevel_C_valid_B28_bits :
+    ((10772 : ℚ) / 10000) ^ 1000 < 2 ^ 108 :=
+  tags87_twoLevel_C_valid_B28_bits
+
+/-- **Tightened `C_K` certificate for `tags-87-h256` at `B = 2^24`:**
+`C_K < 1.0048` (`< 0.007` bits). -/
+theorem tags87H256_twoLevel_C_valid_B24_lt :
+    epochRatio (2 ^ 24) tags87H256ValidP < 10048 / 10000 := by
+  rw [tags87H256ValidP_eq_tags87ValidP]; exact tags87_twoLevel_C_valid_B24_lt
+
+theorem tags87H256_twoLevel_ratio_valid_B24_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags87H256ValidPMax) :
+    ((2 ^ 24 : ℕ) : ℚ) * p ≤ (10048 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 24)) :=
+  tags87_twoLevel_ratio_valid_B24_le hp0 hple
+
+theorem tags87H256_twoLevel_C_valid_B24_bits :
+    ((10048 : ℚ) / 10000) ^ 1000 < 2 ^ 7 :=
+  tags87_twoLevel_C_valid_B24_bits
+
+/-! #### 10c. `tags-80-v2` (`DualBank114`, `86.6682%` valid excluding `valid_73`) at `B = 2^24, 2^28` -/
+
+/-- Exact combinatorial valid-tuple per-challenge probability for `tags-80-v2` (excluding
+all-shared `valid_73`). -/
+def tags80V2ValidP : ℚ := (dualBank114ValidThetaNum tagsV2D80 : ℚ) / (secpQ : ℚ) ^ 8
+
+/-- Compact rational upper bound on `tags80V2ValidP`:
+`1308177 / (10^4 · 2^32) ≈ 3.04584 × 10⁻⁸`. -/
+def tags80V2ValidPMax : ℚ := (1308177 : ℚ) / ((10 ^ 4 * 2 ^ 32 : ℕ) : ℚ)
+
+theorem tags80V2ValidP_pos : 0 < tags80V2ValidP := by
+  unfold tags80V2ValidP
+  exact div_pos (Nat.cast_pos.mpr (by decide +kernel)) (pow_pos (Nat.cast_pos.mpr secpQ_pos) 8)
+
+theorem tags80V2ValidP_lt_pMax : tags80V2ValidP < tags80V2ValidPMax := by
+  unfold tags80V2ValidP tags80V2ValidPMax
+  rw [← Nat.cast_pow]
+  exact rat_div_lt_div_of_nat (pow_pos secpQ_pos 8) (by decide +kernel) (by decide +kernel)
+
+private theorem tags80V2_valid_B24_s_cert :
+    1666966 * (10 ^ 4 * 2 ^ 32) ^ 6
+      ≤ 10 ^ 6 * binomSumNum (2 ^ 24) 6 1308177 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags80V2_valid_B24_c_cert :
+    2 ^ 24 * 1308177 * 1666966 ^ 1 * 10000 + 12772 * (10 ^ 4 * 2 ^ 32) * (10 ^ 6) ^ 1
+      < 12772 * (10 ^ 4 * 2 ^ 32) * 1666966 ^ 1 := by
+  decide +kernel
+
+private theorem tags80V2_valid_B28_s_cert :
+    27769 * (10 ^ 4 * 2 ^ 32) ^ 5
+      ≤ 10 ^ 4 * binomSumNum (2 ^ 25) 5 1308177 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags80V2_valid_B28_c_cert :
+    2 ^ 28 * 1308177 * 27769 ^ 8 * 1000 + 8179 * (10 ^ 4 * 2 ^ 32) * (10 ^ 4) ^ 8
+      < 8179 * (10 ^ 4 * 2 ^ 32) * 27769 ^ 8 := by
+  decide +kernel
+
+/-- **Tightened `C_K` certificate for `tags-80-v2` at `B = 2^24`:**
+`C_K < 1.2772` (`< 0.353` bits `< 0.354` bits, down from `< 0.405` bits). -/
+theorem tags80V2_twoLevel_C_valid_B24_lt :
+    epochRatio (2 ^ 24) tags80V2ValidP < 12772 / 10000 :=
+  epochRatio_lt_of_cert (m := 1) (q := 2 ^ 24) (r := 6) (sNum := 1666966) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags80V2_valid_B24_s_cert tags80V2_valid_B24_c_cert
+    tags80V2ValidP_pos tags80V2ValidP_lt_pMax.le
+
+theorem tags80V2_twoLevel_ratio_valid_B24_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags80V2ValidPMax) :
+    ((2 ^ 24 : ℕ) : ℚ) * p ≤ (12772 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 24)) :=
+  epoch_ratio_le_of_cert (m := 1) (q := 2 ^ 24) (r := 6) (sNum := 1666966) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags80V2_valid_B24_s_cert tags80V2_valid_B24_c_cert hp0 hple
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificate for `tags-80-v2` at `B = 2^24`:
+`log₂(1.2772) < 0.353` bits (`< 0.354` bits). -/
+theorem tags80V2_twoLevel_C_valid_B24_bits :
+    ((12772 : ℚ) / 10000) ^ 1000 < 2 ^ 353
+    ∧ ((12772 : ℚ) / 10000) ^ 1000 < 2 ^ 354 :=
+  ⟨nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel),
+   nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)⟩
+
+/-- **Tightened `C_K` certificate for `tags-80-v2` at `B = 2^28`:**
+`C_K < 8.179` (`< 3.032` bits, down from `< 3.238` bits). -/
+theorem tags80V2_twoLevel_C_valid_B28_lt :
+    epochRatio (2 ^ 28) tags80V2ValidP < 8179 / 1000 :=
+  epochRatio_lt_of_cert (m := 8) (q := 2 ^ 25) (r := 5) (sNum := 27769) (sDen := 10 ^ 4)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags80V2_valid_B28_s_cert tags80V2_valid_B28_c_cert
+    tags80V2ValidP_pos tags80V2ValidP_lt_pMax.le
+
+theorem tags80V2_twoLevel_ratio_valid_B28_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags80V2ValidPMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (8179 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  epoch_ratio_le_of_cert (m := 8) (q := 2 ^ 25) (r := 5) (sNum := 27769) (sDen := 10 ^ 4)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags80V2_valid_B28_s_cert tags80V2_valid_B28_c_cert hp0 hple
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificate for `tags-80-v2` at `B = 2^28`: `log₂(8.179) < 3.032` bits. -/
+theorem tags80V2_twoLevel_C_valid_B28_bits :
+    ((8179 : ℚ) / 1000) ^ 1000 < 2 ^ 3032 :=
+  nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)
+
+/-! #### 10d. `tags-80` (`AllBlCllllf`, `50.9826%` valid) at `B = 2^28, 2^30, 2^32` -/
+
+/-- Exact combinatorial valid-tuple per-challenge probability for `tags-80`. -/
+def tags80ValidP : ℚ := (tag113ValidThetaNum pptD80 : ℚ) / (secpQ : ℚ) ^ 8
+
+/-- Compact rational upper bound on `tags80ValidP`:
+`362190 / (10^4 · 2^32) ≈ 8.43289 × 10⁻⁹`. -/
+def tags80ValidPMax : ℚ := (362190 : ℚ) / ((10 ^ 4 * 2 ^ 32 : ℕ) : ℚ)
+
+theorem tags80ValidP_pos : 0 < tags80ValidP := by
+  unfold tags80ValidP
+  exact div_pos (Nat.cast_pos.mpr (by decide +kernel)) (pow_pos (Nat.cast_pos.mpr secpQ_pos) 8)
+
+theorem tags80ValidP_lt_pMax : tags80ValidP < tags80ValidPMax := by
+  unfold tags80ValidP tags80ValidPMax
+  rw [← Nat.cast_pow]
+  exact rat_div_lt_div_of_nat (pow_pos secpQ_pos 8) (by decide +kernel) (by decide +kernel)
+
+private theorem tags80_valid_B28_s_cert :
+    3101293 * (10 ^ 4 * 2 ^ 32) ^ 7
+      ≤ 10 ^ 6 * binomSumNum (2 ^ 27) 7 362190 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags80_valid_B28_c_cert :
+    2 ^ 28 * 362190 * 3101293 ^ 2 * 10000 + 25264 * (10 ^ 4 * 2 ^ 32) * (10 ^ 6) ^ 2
+      < 25264 * (10 ^ 4 * 2 ^ 32) * 3101293 ^ 2 := by
+  decide +kernel
+
+private theorem tags80_valid_B30_s_cert :
+    30979 * (10 ^ 4 * 2 ^ 32) ^ 5
+      ≤ 10 ^ 4 * binomSumNum (2 ^ 27) 5 362190 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags80_valid_B30_c_cert :
+    2 ^ 30 * 362190 * 30979 ^ 8 * 1000 + 9056 * (10 ^ 4 * 2 ^ 32) * (10 ^ 4) ^ 8
+      < 9056 * (10 ^ 4 * 2 ^ 32) * 30979 ^ 8 := by
+  decide +kernel
+
+private theorem tags80_valid_B32_s_cert :
+    5825 * (10 ^ 4 * 2 ^ 32) ^ 2
+      ≤ 10 ^ 3 * binomSumNum (2 ^ 28) 2 362190 (10 ^ 4 * 2 ^ 32) := by
+  decide +kernel
+
+private theorem tags80_valid_B32_c_cert :
+    2 ^ 32 * 362190 * 5825 ^ 16 * 100 + 3622 * (10 ^ 4 * 2 ^ 32) * (10 ^ 3) ^ 16
+      < 3622 * (10 ^ 4 * 2 ^ 32) * 5825 ^ 16 := by
+  decide +kernel
+
+/-- **Tightened `C_K` certificate for `tags-80` at `B = 2^28`:**
+`C_K < 2.5264` (`< 1.338` bits, saving `0.831` bits vs raw `< 2.169` bits!). -/
+theorem tags80_twoLevel_C_valid_B28_lt :
+    epochRatio (2 ^ 28) tags80ValidP < 25264 / 10000 :=
+  epochRatio_lt_of_cert (m := 2) (q := 2 ^ 27) (r := 7) (sNum := 3101293) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags80_valid_B28_s_cert tags80_valid_B28_c_cert
+    tags80ValidP_pos tags80ValidP_lt_pMax.le
+
+theorem tags80_twoLevel_ratio_valid_B28_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags80ValidPMax) :
+    ((2 ^ 28 : ℕ) : ℚ) * p ≤ (25264 / 10000 : ℚ) * (1 - (1 - p) ^ (2 ^ 28)) :=
+  epoch_ratio_le_of_cert (m := 2) (q := 2 ^ 27) (r := 7) (sNum := 3101293) (sDen := 10 ^ 6)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags80_valid_B28_s_cert tags80_valid_B28_c_cert hp0 hple
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificate for `tags-80` at `B = 2^28`: `log₂(2.5264) < 1.338` bits. -/
+theorem tags80_twoLevel_C_valid_B28_bits :
+    ((25264 : ℚ) / 10000) ^ 1000 < 2 ^ 1338 :=
+  nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)
+
+/-- **Tightened `C_K` certificate for `tags-80` at `B = 2^30`:**
+`C_K < 9.056` (`< 3.179` bits, down from `< 4.151` bits). -/
+theorem tags80_twoLevel_C_valid_B30_lt :
+    epochRatio (2 ^ 30) tags80ValidP < 9056 / 1000 :=
+  epochRatio_lt_of_cert (m := 8) (q := 2 ^ 27) (r := 5) (sNum := 30979) (sDen := 10 ^ 4)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags80_valid_B30_s_cert tags80_valid_B30_c_cert
+    tags80ValidP_pos tags80ValidP_lt_pMax.le
+
+theorem tags80_twoLevel_ratio_valid_B30_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags80ValidPMax) :
+    ((2 ^ 30 : ℕ) : ℚ) * p ≤ (9056 / 1000 : ℚ) * (1 - (1 - p) ^ (2 ^ 30)) :=
+  epoch_ratio_le_of_cert (m := 8) (q := 2 ^ 27) (r := 5) (sNum := 30979) (sDen := 10 ^ 4)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags80_valid_B30_s_cert tags80_valid_B30_c_cert hp0 hple
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificate for `tags-80` at `B = 2^30`: `log₂(9.056) < 3.179` bits. -/
+theorem tags80_twoLevel_C_valid_B30_bits :
+    ((9056 : ℚ) / 1000) ^ 1000 < 2 ^ 3179 :=
+  nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)
+
+/-- **Tightened `C_K` certificate for `tags-80` at `B = 2^32`:**
+`C_K < 36.22` (`< 5.179` bits, down from `< 6.151` bits). -/
+theorem tags80_twoLevel_C_valid_B32_lt :
+    epochRatio (2 ^ 32) tags80ValidP < 3622 / 100 :=
+  epochRatio_lt_of_cert (m := 16) (q := 2 ^ 28) (r := 2) (sNum := 5825) (sDen := 10 ^ 3)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tags80_valid_B32_s_cert tags80_valid_B32_c_cert
+    tags80ValidP_pos tags80ValidP_lt_pMax.le
+
+theorem tags80_twoLevel_ratio_valid_B32_le {p : ℚ} (hp0 : 0 ≤ p)
+    (hple : p ≤ tags80ValidPMax) :
+    ((2 ^ 32 : ℕ) : ℚ) * p ≤ (3622 / 100 : ℚ) * (1 - (1 - p) ^ (2 ^ 32)) :=
+  epoch_ratio_le_of_cert (m := 16) (q := 2 ^ 28) (r := 2) (sNum := 5825) (sDen := 10 ^ 3)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    tags80_valid_B32_s_cert tags80_valid_B32_c_cert hp0 hple
+
+set_option maxRecDepth 100000 in
+/-- Bit-loss certificate for `tags-80` at `B = 2^32`: `log₂(36.22) < 5.179` bits. -/
+theorem tags80_twoLevel_C_valid_B32_bits :
+    ((3622 : ℚ) / 100) ^ 1000 < 2 ^ 5179 :=
+  nat_ratio_pow_lt_two_pow (by decide +kernel) (by decide +kernel)
+
 end PQSB

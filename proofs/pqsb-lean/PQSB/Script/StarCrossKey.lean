@@ -1676,5 +1676,1252 @@ theorem star_allkeys_tags80v2_secp
 
 end AllKeysSecp80
 
+/-! ### Section 5: RO-Averaged `v ≠ 1` Tightening (Zero Script Byte Changes)
+
+In the random-oracle model, non-`SIGHASH_ALL` gate digests `yGate : Fin H → Fin 256 → ZMod q`
+are uniformly random alongside `z : Fin (H + 1) → ZMod q` (for any fixed `yHub`).
+Conditioning on `v ≠ 1` eliminates the `256×` sighash-type multiplier on exceptional sets:
+1. For matched (`B_i`) and cross-`B_j` (`j ≠ i`) gates at `v ≠ 1`, the two eliminated ECDSA
+   equations jointly pin BOTH `z_i` AND `yGate i v`, leaving `q^255` free coordinates and
+   moving `v ≠ 1` from the pair set `E` into the uniform-per-`z_hub` set `U_RO`.
+2. Hub/gate non-`0x01` collisions (`∃ v ≠ 1, yGate i v = yHub v`) occupy at most `255 · q · q^255`
+   out of `q^257` per gate (`badHubGateEq`), removing the external `hdiff` assumption completely.
+3. Splitting the 3-variable cross-`A_j` (`j ≠ i`) event on gate `g0 = π 0` pushes the triple
+   term below `2^(-104)` (8-spoke) and `2^(-105)`/`2^(-113)` (9-spoke). -/
+
+section StarCrossKeyRO
+
+variable {q : ℕ} [Fact q.Prime]
+
+/-- Functions `y : Fin 256 → ZMod q` pinned to `val` at coordinate `v`. -/
+noncomputable def pinCoord (v : Fin 256) (val : ZMod q) : Finset (Fin 256 → ZMod q) :=
+  Fintype.piFinset fun w : Fin 256 => if w = v then {val} else univ
+
+theorem mem_pinCoord {v : Fin 256} {val : ZMod q} {y : Fin 256 → ZMod q} :
+    y ∈ pinCoord v val ↔ y v = val := by
+  simp only [pinCoord, Fintype.mem_piFinset]
+  constructor
+  · intro h; simpa using h v
+  · intro h w; split_ifs with hw
+    · subst hw; exact mem_singleton.mpr h
+    · exact mem_univ _
+
+theorem card_pinCoord (v : Fin 256) (val : ZMod q) :
+    (pinCoord v val).card = q ^ 255 := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  unfold pinCoord
+  rw [Fintype.card_piFinset]
+  have hcard : ∀ w : Fin 256,
+      (if w = v then ({val} : Finset (ZMod q)) else univ).card = if w ≠ v then q else 1 := by
+    intro w
+    by_cases hw : w = v
+    · simp [hw]
+    · simp [hw, ZMod.card]
+  simp_rw [hcard, ← Finset.prod_filter, Finset.prod_const]
+  congr 1
+  have : (univ.filter fun w : Fin 256 => w ≠ v) = univ.erase v := by
+    ext w; simp [mem_erase]
+  rw [this, card_erase_of_mem (mem_univ v), card_univ, Fintype.card_fin]
+
+/-- Per-gate set of `(z_i, yGate_i)` where some non-`0x01` gate digest collides with `yHub`. -/
+noncomputable def badHubGateEq (yHub : Fin 256 → ZMod q) :
+    Finset (ZMod q × (Fin 256 → ZMod q)) :=
+  ((univ : Finset (Fin 256)).erase 1).biUnion fun v =>
+    (univ : Finset (ZMod q)) ×ˢ pinCoord v (yHub v)
+
+theorem card_badHubGateEq_le (yHub : Fin 256 → ZMod q) :
+    (badHubGateEq yHub).card ≤ 255 * q * q ^ 255 := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  unfold badHubGateEq
+  calc _ ≤ ∑ v ∈ (univ : Finset (Fin 256)).erase 1,
+          ((univ : Finset (ZMod q)) ×ˢ pinCoord v (yHub v)).card := card_biUnion_le
+    _ = ∑ _v ∈ (univ : Finset (Fin 256)).erase 1, (q * q ^ 255) := by
+        refine sum_congr rfl fun v _ => ?_
+        rw [card_product, card_univ, ZMod.card, card_pinCoord]
+    _ = 255 * q * q ^ 255 := by
+        rw [sum_const, card_erase_of_mem (mem_univ _), card_univ, Fintype.card_fin, smul_eq_mul]
+        ring
+
+theorem hdiff_of_not_mem_badHubGateEq {yHub yG : Fin 256 → ZMod q} {zi : ZMod q}
+    (h : (zi, yG) ∉ badHubGateEq yHub) :
+    ∀ v : Fin 256, v ≠ 1 → yHub v ≠ yG v := by
+  intro v hv heq
+  apply h
+  unfold badHubGateEq
+  rw [mem_biUnion]
+  exact ⟨v, mem_erase.mpr ⟨hv, mem_univ _⟩,
+    mem_product.mpr ⟨mem_univ _, mem_pinCoord.mpr heq.symm⟩⟩
+
+section CurveRO
+
+variable {E : Type*} [AddCommGroup E] [Module (ZMod q) E]
+variable (C : CurveData q E)
+
+/-- Non-uniform pair set for `CrossKeyBAccepts` restricted to `v = 1, x ∉ {±r}` (`256×` smaller
+than `crossBE`). -/
+noncomputable def crossBE_v1 (D : ℕ) (si sj : ZMod q) : Finset (ZMod q × ZMod q) :=
+  (pairsD q D).biUnion fun p => (idx C (p.1 : ZMod q)).image fun idx4 =>
+    ((C.r * cval C si p.1 p.2 idx4.1 idx4.2.2.1 + (p.1 : ZMod q) * cval C sj p.1 p.2 idx4.2.1 idx4.2.2.2)
+        / (C.r ^ 2 - (p.1 : ZMod q) ^ 2),
+     ((p.1 : ZMod q) * cval C si p.1 p.2 idx4.1 idx4.2.2.1 + C.r * cval C sj p.1 p.2 idx4.2.1 idx4.2.2.2)
+        / (C.r ^ 2 - (p.1 : ZMod q) ^ 2))
+
+theorem card_crossBE_v1_le (D : ℕ) (si sj : ZMod q) :
+    (crossBE_v1 C D si sj).card ≤ 16 * KD q D + 48 * JD q C.c D :=
+  card_image_idx_le C _ D
+
+/-- RO-averaged `v ≠ 1` gate set for fixed `z_hub`: for both matched (`si = sj`) and cross-`B_j`
+(`si ≠ ±sj`) predicates, each `(v ≠ 1, x, t, e, f, U, V)` pins BOTH `z_i` and `yGate v`,
+leaving `q^255` free coordinates. -/
+noncomputable def pairVne1RO (D : ℕ) (si sj : ZMod q) (yHub : Fin 256 → ZMod q)
+    (z8 : ZMod q) : Finset (ZMod q × (Fin 256 → ZMod q)) :=
+  ((univ : Finset (Fin 256)).erase 1).biUnion fun v =>
+    (pairsD q D).biUnion fun p => (idx C (p.1 : ZMod q)).biUnion fun idx4 =>
+      ({(C.r * yHub v - cval C si p.1 p.2 idx4.1 idx4.2.2.1) / (p.1 : ZMod q)} : Finset (ZMod q)) ×ˢ
+        pinCoord v (((p.1 : ZMod q) * z8 + cval C sj p.1 p.2 idx4.2.1 idx4.2.2.2) / C.r)
+
+theorem card_pairVne1RO_le (D : ℕ) (si sj : ZMod q) (yHub : Fin 256 → ZMod q) (z8 : ZMod q) :
+    (pairVne1RO C D si sj yHub z8).card ≤
+      255 * (16 * KD q D + 48 * JD q C.c D) * q ^ 255 := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  unfold pairVne1RO
+  have hinner : ∀ v : Fin 256,
+      ((pairsD q D).biUnion fun p => (idx C (p.1 : ZMod q)).biUnion fun idx4 =>
+        ({(C.r * yHub v - cval C si p.1 p.2 idx4.1 idx4.2.2.1) / (p.1 : ZMod q)} : Finset (ZMod q)) ×ˢ
+          pinCoord v (((p.1 : ZMod q) * z8 + cval C sj p.1 p.2 idx4.2.1 idx4.2.2.2) / C.r)).card
+      ≤ (16 * KD q D + 48 * JD q C.c D) * q ^ 255 := by
+    intro v
+    calc _ ≤ ∑ p ∈ pairsD q D, ((idx C (p.1 : ZMod q)).biUnion fun idx4 =>
+              ({(C.r * yHub v - cval C si p.1 p.2 idx4.1 idx4.2.2.1) / (p.1 : ZMod q)} : Finset (ZMod q)) ×ˢ
+                pinCoord v (((p.1 : ZMod q) * z8 + cval C sj p.1 p.2 idx4.2.1 idx4.2.2.2) / C.r)).card :=
+          card_biUnion_le
+      _ ≤ ∑ p ∈ pairsD q D, ((if p.1 < C.c then 64 else 16) * q ^ 255) := by
+          refine sum_le_sum fun p hp => ?_
+          have hlt : p.1 < q := (mem_pairsD.mp hp).1.2
+          have hidx := card_idx_le C (p.1 : ZMod q)
+          rw [ZMod.val_cast_of_lt hlt] at hidx
+          calc _ ≤ ∑ idx4 ∈ idx C (p.1 : ZMod q),
+                (({(C.r * yHub v - cval C si p.1 p.2 idx4.1 idx4.2.2.1) / (p.1 : ZMod q)} : Finset (ZMod q)) ×ˢ
+                  pinCoord v (((p.1 : ZMod q) * z8 + cval C sj p.1 p.2 idx4.2.1 idx4.2.2.2) / C.r)).card :=
+              card_biUnion_le
+            _ = ∑ _idx4 ∈ idx C (p.1 : ZMod q), q ^ 255 := by
+                refine sum_congr rfl fun idx4 _ => ?_
+                rw [card_product, card_singleton, one_mul, card_pinCoord]
+            _ = (idx C (p.1 : ZMod q)).card * q ^ 255 := by rw [sum_const, smul_eq_mul]
+            _ ≤ (if p.1 < C.c then 64 else 16) * q ^ 255 := Nat.mul_le_mul_right _ hidx
+      _ = (∑ p ∈ pairsD q D, if p.1 < C.c then 64 else 16) * q ^ 255 := by
+          rw [← Finset.sum_mul]
+      _ = (16 * KD q D + 48 * JD q C.c D) * q ^ 255 := by rw [sum_weights_pairsD]
+  calc _ ≤ ∑ v ∈ (univ : Finset (Fin 256)).erase 1,
+          ((pairsD q D).biUnion fun p => (idx C (p.1 : ZMod q)).biUnion fun idx4 =>
+            ({(C.r * yHub v - cval C si p.1 p.2 idx4.1 idx4.2.2.1) / (p.1 : ZMod q)} : Finset (ZMod q)) ×ˢ
+              pinCoord v (((p.1 : ZMod q) * z8 + cval C sj p.1 p.2 idx4.2.1 idx4.2.2.2) / C.r)).card :=
+        card_biUnion_le
+    _ ≤ ∑ _v ∈ (univ : Finset (Fin 256)).erase 1, ((16 * KD q D + 48 * JD q C.c D) * q ^ 255) :=
+        sum_le_sum fun v _ => hinner v
+    _ = 255 * (16 * KD q D + 48 * JD q C.c D) * q ^ 255 := by
+        rw [sum_const, card_erase_of_mem (mem_univ _), card_univ, Fintype.card_fin, smul_eq_mul]
+        ring
+
+open scoped Classical in
+/-- Fiber-lifted `crossAiU` over `(z_i, yGate_i)` for fixed `(yHub, z_hub)`. -/
+noncomputable def crossAiURO (D : ℕ) (si : ZMod q) (yHub : Fin 256 → ZMod q)
+    (z8 : ZMod q) : Finset (ZMod q × (Fin 256 → ZMod q)) :=
+  (univ : Finset (Fin 256 → ZMod q)).biUnion fun yG =>
+    (crossAiU C D si yHub yG z8).image fun zi => (zi, yG)
+
+open scoped Classical in
+theorem mem_crossAiURO_of_mem {D : ℕ} {si : ZMod q} {yHub yG : Fin 256 → ZMod q} {z8 zi : ZMod q}
+    (h : zi ∈ crossAiU C D si yHub yG z8) :
+    (zi, yG) ∈ crossAiURO C D si yHub z8 :=
+  mem_biUnion.mpr ⟨yG, mem_univ _, mem_image.mpr ⟨zi, h, rfl⟩⟩
+
+open scoped Classical in
+theorem card_crossAiURO_le (hneg : C.c ≤ (-C.r).val) (D : ℕ) (si : ZMod q)
+    (yHub : Fin 256 → ZMod q) (z8 : ZMod q) :
+    (crossAiURO C D si yHub z8).card ≤
+      (3 + 4 * Lmax (D - 7 - derLen (-C.r).val) +
+        255 * 2 * (16 * C.c + 3 * Lmax ((D - 7) / 2))) * q * q ^ 255 := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  unfold crossAiURO
+  calc _ ≤ ∑ yG : Fin 256 → ZMod q, ((crossAiU C D si yHub yG z8).image fun zi => (zi, yG)).card :=
+        card_biUnion_le
+    _ ≤ ∑ _yG : Fin 256 → ZMod q,
+          (3 + 4 * Lmax (D - 7 - derLen (-C.r).val) +
+            255 * 2 * (16 * C.c + 3 * Lmax ((D - 7) / 2))) :=
+        sum_le_sum fun yG _ => card_image_le.trans (card_crossAiU_le C hneg D si yHub yG z8)
+    _ = q ^ 256 * (3 + 4 * Lmax (D - 7 - derLen (-C.r).val) +
+          255 * 2 * (16 * C.c + 3 * Lmax ((D - 7) / 2))) := by
+        rw [sum_const, card_univ, Fintype.card_fun, ZMod.card, Fintype.card_fin, smul_eq_mul]
+    _ = (3 + 4 * Lmax (D - 7 - derLen (-C.r).val) +
+          255 * 2 * (16 * C.c + 3 * Lmax ((D - 7) / 2))) * q * q ^ 255 := by
+        have hpow : q ^ 256 = q * q ^ 255 := by ring
+        rw [hpow]; ring
+
+/-- **RO-averaged matched-gate classification:** separates `v ≠ 1` into `pairVne1RO` (uniform
+per `z_hub`, losing a factor `1/q` on `yGate v`) leaving only `v = 1, x ∉ {±r}` (`excGen`) in
+the non-uniform pair set. -/
+theorem relaxed_imp_ro (hq : q ≠ 2)
+    (hfr : ∀ U : E, U ≠ 0 → C.xc U = C.r → U = C.R ∨ U = -C.R)
+    {D : ℕ} (hL : 2 * Lmax (D - 7 - derLen C.r.val) < q)
+    {s : ZMod q} {yHub yGate : Fin 256 → ZMod q} {z8 zi : ZMod q}
+    (h : RelaxedAccepts C D s yHub yGate z8 zi) :
+    zi ∈ starMatchedU (Lmax (D - 7 - derLen C.r.val)) s z8 ∨
+    zi ∈ ((sumsNeg C D s).image fun sm => sm - z8) ∨
+    (zi, yGate) ∈ pairVne1RO C D s s yHub z8 ∨
+    (z8, zi) ∈ excGen C D s := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  obtain ⟨A, B, x, t, v, hx0, hxq, ht0, htq, hlen, h1, h2, h3, h4⟩ := h
+  have hr_ne : C.r ≠ 0 := h2.2.1
+  obtain ⟨e, he, h1'⟩ := opening_eq C hfr h1
+  obtain ⟨f, hf, h2'⟩ := opening_eq C hfr h2
+  obtain ⟨U, hU, hxU, h4'⟩ := h4.exists_point
+  obtain ⟨V, hV, hxV, h3'⟩ := h3.exists_point
+  have hUfib : U ∈ C.fib (x : ZMod q) := hxU ▸ C.mem_fib U hU
+  have hVfib : V ∈ C.fib (x : ZMod q) := hxV ▸ C.mem_fib V hV
+  have hp : (x, t) ∈ pairsD q D := mem_pairsD.mpr ⟨⟨hx0, hxq⟩, ⟨ht0, htq⟩, hlen⟩
+  have hsign : ∀ g : ZMod q, (g = 1 ∨ g = -1) → g ∈ signs q := fun g hg => by
+    simp only [signs, mem_insert, mem_singleton]; exact hg
+  have hi : (e, f, U, V) ∈ idx C (x : ZMod q) := by
+    simp only [idx, mem_product]
+    exact ⟨hsign e he, hsign f hf, hUfib, hVfib⟩
+  have hx0' : (x : ZMod q) ≠ 0 := by
+    intro h0; have := ZMod.val_cast_of_lt hxq; rw [h0, ZMod.val_zero] at this; omega
+  by_cases hv : v = 1
+  · subst hv
+    rw [dig, ite_eq_left rfl] at h3' h4'
+    by_cases hxr : (x : ZMod q) = C.r
+    · left
+      have hxval : x = C.r.val := by rw [← hxr, ZMod.val_cast_of_lt hxq]
+      have htL : t ≤ Lmax (D - 7 - derLen C.r.val) := by
+        rw [← hxval]; exact le_Lmax_of_len ht0 hlen
+      rw [hxr] at h4' hxU
+      obtain ⟨a, ha, hUa⟩ : ∃ a : ZMod q, (a = 1 ∨ a = -1) ∧ U = a • C.R := by
+        rcases hfr U hU hxU with rfl | rfl
+        · exact ⟨1, Or.inl rfl, (one_smul _ _).symm⟩
+        · exact ⟨-1, Or.inr rfl, (neg_one_smul _ _).symm⟩
+      have h4'' : z8 • C.G + C.r • A = (a * (t : ZMod q)) • C.R := by
+        rw [h4', hUa, smul_smul, mul_comm]
+      exact mem_starMatchedU_of_distPred hq hL
+        (distPred_of_relation hL he ha ht0 htL (fixed_r_relation C hq h1' h4''))
+    · by_cases hxnr : (x : ZMod q) = -C.r
+      · right; left
+        have hxval : x = (-C.r).val := by rw [← hxnr, ZMod.val_cast_of_lt hxq]
+        have htL : t ≤ Lmax (D - 7 - derLen (-C.r).val) := by
+          rw [← hxval]; exact le_Lmax_of_len ht0 hlen
+        rw [hxnr] at h4' hUfib
+        have hsum : (z8 + zi) • C.G = (t : ZMod q) • U + (e * s) • C.R := by
+          linear_combination (norm := module) h4' + h1'
+        have hsum' : z8 + zi = C.coord ((t : ZMod q) • U + (e * s) • C.R) := by
+          rw [← hsum, C.coord_smul]
+        have hmem : z8 + zi ∈ sumsNeg C D s := by
+          unfold sumsNeg; rw [mem_image]
+          exact ⟨(t, U, e), by simp only [mem_product, mem_Icc]; exact ⟨⟨ht0, htL⟩, hUfib, hsign e he⟩,
+            hsum'.symm⟩
+        exact mem_image.mpr ⟨z8 + zi, hmem, by ring⟩
+      · right; right; right
+        have c1 := cval_eq C h1' h4'
+        have c2 := cval_eq C h2' h3'
+        have hdet : C.r ^ 2 - (x : ZMod q) ^ 2 ≠ 0 := by
+          have hfac : C.r ^ 2 - (x : ZMod q) ^ 2 = (C.r - x) * (C.r + x) := by ring
+          rw [hfac]
+          refine mul_ne_zero (sub_ne_zero.mpr (Ne.symm hxr)) ?_
+          intro h0; exact hxnr (by linear_combination h0)
+        unfold excGen
+        rw [mem_biUnion]
+        refine ⟨(x, t), hp, mem_image.mpr ⟨(e, f, U, V), hi, ?_⟩⟩
+        unfold sol1
+        simp only [Prod.mk.injEq]
+        rw [← c1, ← c2]
+        constructor
+        · rw [div_eq_iff hdet]; ring
+        · rw [div_eq_iff hdet]; ring
+  · right; right; left
+    rw [dig, ite_eq_right hv] at h3' h4'
+    have c1 := cval_eq C h1' h4'
+    have c2 := cval_eq C h2' h3'
+    unfold pairVne1RO
+    rw [mem_biUnion]
+    refine ⟨v, mem_erase.mpr ⟨hv, mem_univ _⟩, mem_biUnion.mpr ⟨(x, t), hp,
+      mem_biUnion.mpr ⟨(e, f, U, V), hi, mem_product.mpr ⟨mem_singleton.mpr ?_,
+        mem_pinCoord.mpr ?_⟩⟩⟩⟩
+    · symm; rw [← c1, div_eq_iff hx0']; ring
+    · symm; rw [← c2, div_eq_iff hr_ne]; ring
+
+/-- **RO-averaged Cross-Key Lemma 1 (`B_j`, `j ≠ i`):** separates `v ≠ 1` into `pairVne1RO`
+leaving only `v = 1, x ∉ {±r}` (`crossBE_v1`) in the non-uniform pair set. -/
+theorem crossB_imp_ro (hq : q ≠ 2)
+    (hfr : ∀ U : E, U ≠ 0 → C.xc U = C.r → U = C.R ∨ U = -C.R)
+    {D : ℕ} {si sj : ZMod q} (hne1 : si ≠ sj) (hne2 : si ≠ -sj)
+    {yHub yGate : Fin 256 → ZMod q} {z8 zi : ZMod q}
+    (h : CrossKeyBAccepts C D si sj yHub yGate z8 zi) :
+    zi ∈ crossBU C D si sj z8 ∨
+    (zi, yGate) ∈ pairVne1RO C D si sj yHub z8 ∨
+    (z8, zi) ∈ crossBE_v1 C D si sj := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  obtain ⟨Ai, Bj, x, t, v, hx0, hxq, ht0, htq, hlen, hA1, hB0, hBT, hAT⟩ := h
+  have hr_ne : C.r ≠ 0 := hB0.2.1
+  obtain ⟨e, he, h1⟩ := opening_eq C hfr hA1
+  obtain ⟨f, hf, h2⟩ := opening_eq C hfr hB0
+  obtain ⟨U, hU, hxU, h4⟩ := hAT.exists_point
+  obtain ⟨V, hV, hxV, h3⟩ := hBT.exists_point
+  have hUfib : U ∈ C.fib (x : ZMod q) := hxU ▸ C.mem_fib U hU
+  have hVfib : V ∈ C.fib (x : ZMod q) := hxV ▸ C.mem_fib V hV
+  have hp : (x, t) ∈ pairsD q D := mem_pairsD.mpr ⟨⟨hx0, hxq⟩, ⟨ht0, htq⟩, hlen⟩
+  have hsign : ∀ g : ZMod q, (g = 1 ∨ g = -1) → g ∈ signs q := fun g hg => by
+    simp only [signs, mem_insert, mem_singleton]; exact hg
+  have hi : (e, f, U, V) ∈ idx C (x : ZMod q) := by
+    simp only [idx, mem_product]
+    exact ⟨hsign e he, hsign f hf, hUfib, hVfib⟩
+  have hx0' : (x : ZMod q) ≠ 0 := by
+    intro h0; have := ZMod.val_cast_of_lt hxq; rw [h0, ZMod.val_zero] at this; omega
+  by_cases hv : v = 1
+  · subst hv
+    rw [dig, ite_eq_left rfl] at h3 h4
+    by_cases hxr : (x : ZMod q) = C.r
+    · left
+      rw [hxr] at h3 h4 hxU hxV
+      obtain ⟨a, ha, hUa⟩ : ∃ a : ZMod q, (a = 1 ∨ a = -1) ∧ U = a • C.R := by
+        rcases hfr U hU hxU with rfl | rfl
+        · exact ⟨1, Or.inl rfl, (one_smul _ _).symm⟩
+        · exact ⟨-1, Or.inr rfl, (neg_one_smul _ _).symm⟩
+      obtain ⟨b, hb, hVb⟩ : ∃ b : ZMod q, (b = 1 ∨ b = -1) ∧ V = b • C.R := by
+        rcases hfr V hV hxV with rfl | rfl
+        · exact ⟨1, Or.inl rfl, (one_smul _ _).symm⟩
+        · exact ⟨-1, Or.inr rfl, (neg_one_smul _ _).symm⟩
+      have h4' : z8 • C.G + C.r • Ai = (a * (t : ZMod q)) • C.R := by
+        rw [h4, hUa, smul_smul, mul_comm]
+      have h3' : zi • C.G + C.r • Bj = (b * (t : ZMod q)) • C.R := by
+        rw [h3, hVb, smul_smul, mul_comm]
+      have eqA : 2 * (z8 - zi) + e * si = a * (t : ZMod q) := fixed_r_relation C hq h1 h4'
+      have eqB : 2 * (z8 - zi) + b * (t : ZMod q) = f * sj := by
+        have h' := fixed_r_relation C hq h3' h2
+        linear_combination h'
+      have h2ne := two_ne_zero_zmod hq
+      have h4ne : (4 : ZMod q) ≠ 0 := by
+        have : (4 : ZMod q) = 2 * 2 := by norm_num
+        rw [this]; exact mul_ne_zero h2ne h2ne
+      rcases ha with rfl | rfl <;> rcases hb with rfl | rfl
+      · have h4z : 4 * (z8 - zi) = f * sj - e * si := by linear_combination eqA + eqB
+        have hzi : zi = z8 - (4⁻¹ : ZMod q) * (f * sj - e * si) := by
+          rw [← h4z]
+          have : (4⁻¹ : ZMod q) * (4 * (z8 - zi)) = z8 - zi := by
+            rw [← mul_assoc, inv_mul_cancel₀ h4ne, one_mul]
+          rw [this]; ring
+        rw [crossBU, mem_union]
+        exact Or.inl (mem_image.mpr ⟨(e, f), mem_product.mpr ⟨hsign e he, hsign f hf⟩, hzi.symm⟩)
+      · exfalso
+        have h0 : e * si + f * sj = 0 := by linear_combination eqA - eqB
+        rcases he with rfl | rfl <;> rcases hf with rfl | rfl
+        · exact hne2 (by linear_combination h0)
+        · exact hne1 (by linear_combination h0)
+        · exact hne1 (by linear_combination -h0)
+        · exact hne2 (by linear_combination -h0)
+      · exfalso
+        have h0 : e * si + f * sj = 0 := by linear_combination eqA - eqB
+        rcases he with rfl | rfl <;> rcases hf with rfl | rfl
+        · exact hne2 (by linear_combination h0)
+        · exact hne1 (by linear_combination h0)
+        · exact hne1 (by linear_combination -h0)
+        · exact hne2 (by linear_combination -h0)
+      · have h4z : 4 * (z8 - zi) = f * sj - e * si := by linear_combination eqA + eqB
+        have hzi : zi = z8 - (4⁻¹ : ZMod q) * (f * sj - e * si) := by
+          rw [← h4z]
+          have : (4⁻¹ : ZMod q) * (4 * (z8 - zi)) = z8 - zi := by
+            rw [← mul_assoc, inv_mul_cancel₀ h4ne, one_mul]
+          rw [this]; ring
+        rw [crossBU, mem_union]
+        exact Or.inl (mem_image.mpr ⟨(e, f), mem_product.mpr ⟨hsign e he, hsign f hf⟩, hzi.symm⟩)
+    · by_cases hxnr : (x : ZMod q) = -C.r
+      · left
+        have hxval : x = (-C.r).val := by rw [← hxnr, ZMod.val_cast_of_lt hxq]
+        have htL : t ≤ Lmax (D - 7 - derLen (-C.r).val) := by
+          rw [← hxval]; exact le_Lmax_of_len ht0 hlen
+        rw [hxnr] at h4 hUfib
+        have hsum : (z8 + zi) • C.G = (t : ZMod q) • U + (e * si) • C.R := by
+          linear_combination (norm := module) h4 + h1
+        have hsum' : z8 + zi = C.coord ((t : ZMod q) • U + (e * si) • C.R) := by
+          rw [← hsum, C.coord_smul]
+        have hmem : z8 + zi ∈ sumsNeg C D si := by
+          unfold sumsNeg; rw [mem_image]
+          exact ⟨(t, U, e), by simp only [mem_product, mem_Icc]; exact ⟨⟨ht0, htL⟩, hUfib, hsign e he⟩,
+            hsum'.symm⟩
+        rw [crossBU, mem_union]
+        exact Or.inr (mem_image.mpr ⟨z8 + zi, hmem, by ring⟩)
+      · right; right
+        have c1 := cval_eq C h1 h4
+        have c2 := cval_eq C h2 h3
+        have hdet : C.r ^ 2 - (x : ZMod q) ^ 2 ≠ 0 := by
+          have hfac : C.r ^ 2 - (x : ZMod q) ^ 2 = (C.r - x) * (C.r + x) := by ring
+          rw [hfac]
+          refine mul_ne_zero (sub_ne_zero.mpr (Ne.symm hxr)) ?_
+          intro h0; exact hxnr (by linear_combination h0)
+        unfold crossBE_v1
+        rw [mem_biUnion]
+        refine ⟨(x, t), hp, mem_image.mpr ⟨(e, f, U, V), hi, ?_⟩⟩
+        simp only [Prod.mk.injEq]
+        rw [← c1, ← c2]
+        constructor
+        · rw [div_eq_iff hdet]; ring
+        · rw [div_eq_iff hdet]; ring
+  · right; left
+    rw [dig, ite_eq_right hv] at h3 h4
+    have c1 := cval_eq C h1 h4
+    have c2 := cval_eq C h2 h3
+    unfold pairVne1RO
+    rw [mem_biUnion]
+    refine ⟨v, mem_erase.mpr ⟨hv, mem_univ _⟩, mem_biUnion.mpr ⟨(x, t), hp,
+      mem_biUnion.mpr ⟨(e, f, U, V), hi, mem_product.mpr ⟨mem_singleton.mpr ?_,
+        mem_pinCoord.mpr ?_⟩⟩⟩⟩
+    · symm; rw [← c1, div_eq_iff hx0']; ring
+    · symm; rw [← c2, div_eq_iff hr_ne]; ring
+
+end CurveRO
+
+/-! ### Section 5a: 8-Spoke RO-Averaged Peeling & Gate-`g0` Triple Lift -/
+
+private def unsplitStarRO (z8 : ZMod q) (spokes : Fin 8 → ZMod q × (Fin 256 → ZMod q)) :
+    (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) :=
+  (unsplitStar z8 (fun i => (spokes i).1), fun i => (spokes i).2)
+
+omit [Fact q.Prime] in
+private theorem unsplitStarRO_eq (p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q)) :
+    unsplitStarRO (p.1 (Fin.last 8)) (fun i : Fin 8 => (p.1 i.castSucc, p.2 i)) = p :=
+  Prod.ext (unsplitStar_eq p.1) rfl
+
+open scoped Classical in
+theorem card_star_main_ro
+    (U : Fin 8 → ZMod q → Finset (ZMod q × (Fin 256 → ZMod q))) (u : Fin 8 → ℕ)
+    (hU : ∀ i z8, (U i z8).card ≤ u i * q ^ 255) :
+    (univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+      ∀ i : Fin 8, (p.1 i.castSucc, p.2 i) ∈ U i (p.1 (Fin.last 8))).card
+      ≤ (q * ∏ i : Fin 8, u i) * (q ^ 255) ^ 8 := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  set S := univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+    ∀ i : Fin 8, (p.1 i.castSucc, p.2 i) ∈ U i (p.1 (Fin.last 8))
+  have hsub : S ⊆ (univ : Finset (ZMod q)).biUnion fun z8 =>
+      (Fintype.piFinset fun i : Fin 8 => U i z8).image (unsplitStarRO z8) := by
+    intro p hp
+    have hmem := (mem_filter.mp hp).2
+    rw [mem_biUnion]
+    refine ⟨p.1 (Fin.last 8), mem_univ _,
+      mem_image.mpr ⟨fun i => (p.1 i.castSucc, p.2 i), Fintype.mem_piFinset.mpr hmem,
+        unsplitStarRO_eq p⟩⟩
+  calc S.card
+      ≤ ∑ z8 : ZMod q, ((Fintype.piFinset fun i : Fin 8 => U i z8).image (unsplitStarRO z8)).card :=
+        (card_le_card hsub).trans card_biUnion_le
+    _ ≤ ∑ _z8 : ZMod q, (∏ i : Fin 8, (u i * q ^ 255)) := by
+        refine sum_le_sum fun z8 _ => card_image_le.trans ?_
+        rw [Fintype.card_piFinset]
+        exact Finset.prod_le_prod fun i _ => hU i z8
+    _ = q * ((∏ i : Fin 8, u i) * (q ^ 255) ^ 8) := by
+        rw [Finset.prod_mul_distrib, Finset.prod_const, card_univ, Fintype.card_fin,
+          sum_const, card_univ, ZMod.card, smul_eq_mul]
+    _ = (q * ∏ i : Fin 8, u i) * (q ^ 255) ^ 8 := by ring
+
+open scoped Classical in
+theorem card_star_exc_step_ro (π : Fin 8 ≃ Fin 8)
+    (U : Fin 8 → ZMod q → Finset (ZMod q × (Fin 256 → ZMod q)))
+    (E : Fin 8 → Finset (ZMod q × ZMod q))
+    (u : Fin 8 → ℕ) (e : Fin 8 → ℕ)
+    (hU : ∀ i z8, (U i z8).card ≤ u i * q ^ 255) (hE : ∀ i, (E i).card ≤ e i) (k : Fin 8) :
+    (univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+      (∀ m : Fin 8, m < k → (p.1 (π m).castSucc, p.2 (π m)) ∈ U (π m) (p.1 (Fin.last 8))) ∧
+      (p.1 (Fin.last 8), p.1 (π k).castSucc) ∈ E (π k)).card
+      ≤ ((∏ m : Fin 8, if m < k then u (π m) else 1) * e (π k) * q ^ (15 - 2 * k.val)) *
+          (q ^ 255) ^ 8 := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  set S := univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+    (∀ m : Fin 8, m < k → (p.1 (π m).castSucc, p.2 (π m)) ∈ U (π m) (p.1 (Fin.last 8))) ∧
+    (p.1 (Fin.last 8), p.1 (π k).castSucc) ∈ E (π k)
+  let box : (ZMod q × ZMod q) → Fin 8 → Finset (ZMod q × (Fin 256 → ZMod q)) := fun pr m =>
+    if m < k then U (π m) pr.1
+    else if m = k then ({pr.2} : Finset (ZMod q)) ×ˢ univ
+    else univ
+  let recon : (ZMod q × ZMod q) → (Fin 8 → ZMod q × (Fin 256 → ZMod q)) →
+      (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) :=
+    fun pr v => unsplitStarRO pr.1 (fun i => v (π.symm i))
+  have hsub : S ⊆ (E (π k)).biUnion fun pr => (Fintype.piFinset (box pr)).image (recon pr) := by
+    intro p hp
+    obtain ⟨hprev, hEk⟩ := (mem_filter.mp hp).2
+    rw [mem_biUnion]
+    refine ⟨(p.1 (Fin.last 8), p.1 (π k).castSucc), hEk,
+      mem_image.mpr ⟨fun m => (p.1 (π m).castSucc, p.2 (π m)), ?_, ?_⟩⟩
+    · rw [Fintype.mem_piFinset]
+      intro m; dsimp only [box]
+      split_ifs with hlt heq
+      · exact hprev m hlt
+      · subst heq; exact mem_product.mpr ⟨mem_singleton_self _, mem_univ _⟩
+      · exact mem_univ _
+    · dsimp only [recon]
+      have hsp : (fun i : Fin 8 => (p.1 (π (π.symm i)).castSucc, p.2 (π (π.symm i)))) =
+          fun i : Fin 8 => (p.1 i.castSucc, p.2 i) := by funext i; simp
+      rw [hsp, unsplitStarRO_eq]
+  have hbox_card : ∀ pr : ZMod q × ZMod q,
+      (Fintype.piFinset (box pr)).card ≤
+        ((∏ m : Fin 8, if m < k then u (π m) else 1) * q ^ (15 - 2 * k.val)) * (q ^ 255) ^ 8 := by
+    intro pr
+    rw [Fintype.card_piFinset]
+    have hle : ∀ m : Fin 8, (box pr m).card ≤
+        ((if m < k then u (π m) else 1) * (if m = k then q else if k < m then q ^ 2 else 1)) *
+          q ^ 255 := by
+      intro m; dsimp only [box]
+      by_cases hlt : m < k
+      · have hne : m ≠ k := ne_of_lt hlt
+        have hnot : ¬ k < m := not_lt.mpr (le_of_lt hlt)
+        simp only [hlt, hne, hnot, ↓reduceIte, mul_one]
+        exact hU (π m) pr.1
+      · by_cases heq : m = k
+        · subst heq
+          simp only [lt_irrefl, ↓reduceIte, one_mul, card_product, card_singleton, card_univ,
+            Fintype.card_fun, ZMod.card, Fintype.card_fin]
+          have : q ^ 256 = q * q ^ 255 := by ring
+          omega
+        · have hgt : k < m := lt_of_le_of_ne (not_lt.mp hlt) (Ne.symm heq)
+          simp only [hlt, heq, hgt, ↓reduceIte, one_mul, card_univ, Fintype.card_prod,
+            Fintype.card_fun, ZMod.card, Fintype.card_fin]
+          have : q * q ^ 256 = q ^ 2 * q ^ 255 := by ring
+          omega
+    have hqpow : (∏ m : Fin 8, if m = k then q else if k < m then q ^ 2 else 1) =
+        q ^ (15 - 2 * k.val) := by
+      have hsplit : ∀ m : Fin 8,
+          (if m = k then q else if k < m then q ^ 2 else 1) =
+          (if m = k then q else 1) * (if k < m then q ^ 2 else 1) := by
+        intro m; by_cases h1 : m = k
+        · subst h1; simp
+        · by_cases h2 : k < m <;> simp [h1, h2]
+      simp_rw [hsplit, Finset.prod_mul_distrib, ← Finset.prod_filter, Finset.prod_const]
+      have h1 : (univ.filter fun m : Fin 8 => m = k).card = 1 := by
+        rw [Finset.filter_eq', ite_eq_left (mem_univ k), card_singleton]
+      have h2 : (univ.filter fun m : Fin 8 => k < m).card = 7 - k.val := by
+        fin_cases k <;> decide
+      rw [h1, h2, ← pow_mul, ← pow_add]
+      congr 1; omega
+    calc ∏ m : Fin 8, (box pr m).card
+        ≤ ∏ m : Fin 8,
+            (((if m < k then u (π m) else 1) * (if m = k then q else if k < m then q ^ 2 else 1)) *
+              q ^ 255) := Finset.prod_le_prod fun m _ => hle m
+      _ = ((∏ m : Fin 8, if m < k then u (π m) else 1) *
+            (∏ m : Fin 8, if m = k then q else if k < m then q ^ 2 else 1)) * (q ^ 255) ^ 8 := by
+          rw [Finset.prod_mul_distrib, Finset.prod_mul_distrib, Finset.prod_const, card_univ,
+            Fintype.card_fin]
+      _ = ((∏ m : Fin 8, if m < k then u (π m) else 1) * q ^ (15 - 2 * k.val)) * (q ^ 255) ^ 8 := by
+          rw [hqpow]
+  calc S.card
+      ≤ ∑ pr ∈ E (π k), ((Fintype.piFinset (box pr)).image (recon pr)).card :=
+        (card_le_card hsub).trans card_biUnion_le
+    _ ≤ ∑ _pr ∈ E (π k),
+          (((∏ m : Fin 8, if m < k then u (π m) else 1) * q ^ (15 - 2 * k.val)) * (q ^ 255) ^ 8) :=
+        sum_le_sum fun pr _ => card_image_le.trans (hbox_card pr)
+    _ = (E (π k)).card *
+          (((∏ m : Fin 8, if m < k then u (π m) else 1) * q ^ (15 - 2 * k.val)) * (q ^ 255) ^ 8) := by
+        rw [sum_const, smul_eq_mul]
+    _ ≤ e (π k) *
+          (((∏ m : Fin 8, if m < k then u (π m) else 1) * q ^ (15 - 2 * k.val)) * (q ^ 255) ^ 8) :=
+        Nat.mul_le_mul_right _ (hE (π k))
+    _ = ((∏ m : Fin 8, if m < k then u (π m) else 1) * e (π k) * q ^ (15 - 2 * k.val)) *
+          (q ^ 255) ^ 8 := by ring
+
+open scoped Classical in
+/-- Lifting a 3-variable triple set `T (yG i)` on coordinates `(8, i, j)` (`j ≠ i`) to
+`(z, yG)` with no extra gate constraint (`i = g0 ∨ j = g0` case). -/
+theorem card_star_triple_lift_plain_ro {i j : Fin 8} (hij : j ≠ i)
+    (T : (Fin 256 → ZMod q) → Finset (ZMod q × ZMod q × ZMod q)) (B : ℕ)
+    (hT : ∀ yGi, (T yGi).card ≤ B * q) :
+    (univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+      (p.1 (Fin.last 8), p.1 i.castSucc, p.1 j.castSucc) ∈ T (p.2 i)).card
+      ≤ (B * q ^ 15) * (q ^ 255) ^ 8 := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  set S := univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+    (p.1 (Fin.last 8), p.1 i.castSucc, p.1 j.castSucc) ∈ T (p.2 i)
+  have hsub : S ⊆ (univ : Finset (Fin 8 → Fin 256 → ZMod q)).biUnion fun yG =>
+      (univ.filter fun z : Fin 9 → ZMod q =>
+        (z (Fin.last 8), z i.castSucc, z j.castSucc) ∈ T (yG i)).image fun z => (z, yG) := by
+    intro p hp
+    rw [mem_biUnion]
+    exact ⟨p.2, mem_univ _, mem_image.mpr ⟨p.1, mem_filter.mpr ⟨mem_univ _, (mem_filter.mp hp).2⟩, rfl⟩⟩
+  calc S.card
+      ≤ ∑ yG : Fin 8 → Fin 256 → ZMod q,
+          ((univ.filter fun z : Fin 9 → ZMod q =>
+            (z (Fin.last 8), z i.castSucc, z j.castSucc) ∈ T (yG i)).image fun z => (z, yG)).card :=
+        (card_le_card hsub).trans card_biUnion_le
+    _ ≤ ∑ _yG : Fin 8 → Fin 256 → ZMod q, (B * q * q ^ 6) :=
+        sum_le_sum fun yG _ => card_image_le.trans
+          ((card_star_triple_lift hij (T (yG i))).trans (Nat.mul_le_mul_right _ (hT (yG i))))
+    _ = (q ^ 256) ^ 8 * (B * q * q ^ 6) := by
+        rw [sum_const, card_univ, Fintype.card_fun, Fintype.card_fun, ZMod.card, Fintype.card_fin,
+          Fintype.card_fin, smul_eq_mul]
+    _ = (B * q ^ 15) * (q ^ 255) ^ 8 := by
+        have : (q ^ 256) ^ 8 = q ^ 8 * (q ^ 255) ^ 8 := by
+          rw [show q ^ 256 = q * q ^ 255 by ring, mul_pow]
+        rw [this]; ring
+
+open scoped Classical in
+/-- Lifting a 3-variable triple set `T (yG i)` on `(8, i, j)` together with the independent
+gate-`g0` uniform constraint `(z g0, yG g0) ∈ U0 (z 8)` (`g0 ≠ i`, `g0 ≠ j`, `j ≠ i`). -/
+theorem card_star_triple_lift_peel_ro {i j g0 : Fin 8} (hij : j ≠ i) (hgi : g0 ≠ i) (hgj : g0 ≠ j)
+    (T : (Fin 256 → ZMod q) → Finset (ZMod q × ZMod q × ZMod q)) (B : ℕ)
+    (hT : ∀ yGi, (T yGi).card ≤ B * q)
+    (U0 : ZMod q → Finset (ZMod q × (Fin 256 → ZMod q))) (u0 : ℕ)
+    (hU0 : ∀ z8, (U0 z8).card ≤ u0 * q ^ 255) :
+    (univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+      (p.1 (Fin.last 8), p.1 i.castSucc, p.1 j.castSucc) ∈ T (p.2 i) ∧
+      (p.1 g0.castSucc, p.2 g0) ∈ U0 (p.1 (Fin.last 8))).card
+      ≤ (B * u0 * q ^ 13) * (q ^ 255) ^ 8 := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  set S := univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+    (p.1 (Fin.last 8), p.1 i.castSucc, p.1 j.castSucc) ∈ T (p.2 i) ∧
+    (p.1 g0.castSucc, p.2 g0) ∈ U0 (p.1 (Fin.last 8))
+  let YOther := {m : Fin 8 // m ≠ g0} → Fin 256 → ZMod q
+  let boxZ : (ZMod q × ZMod q × ZMod q) → ZMod q → Fin 8 → Finset (ZMod q) := fun t zg0 m =>
+    if m = i then {t.2.1} else if m = j then {t.2.2} else if m = g0 then {zg0} else univ
+  let recon : YOther → (ZMod q × ZMod q × ZMod q) → (ZMod q × (Fin 256 → ZMod q)) →
+      (Fin 8 → ZMod q) → (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) :=
+    fun yO t ug sp =>
+      (unsplitStar t.1 sp, fun m => if hm : m = g0 then ug.2 else yO ⟨m, hm⟩)
+  have hsub : S ⊆ (univ : Finset YOther).biUnion fun yO =>
+      (T (yO ⟨i, hgi.symm⟩)).biUnion fun t =>
+        (U0 t.1).biUnion fun ug =>
+          (Fintype.piFinset (boxZ t ug.1)).image (recon yO t ug) := by
+    intro p hp
+    obtain ⟨hTm, hU0m⟩ := (mem_filter.mp hp).2
+    let yO : YOther := fun m => p.2 m.1
+    rw [mem_biUnion]
+    refine ⟨yO, mem_univ _, mem_biUnion.mpr ⟨(p.1 (Fin.last 8), p.1 i.castSucc, p.1 j.castSucc),
+      hTm, mem_biUnion.mpr ⟨(p.1 g0.castSucc, p.2 g0), hU0m,
+        mem_image.mpr ⟨fun m => p.1 m.castSucc, ?_, ?_⟩⟩⟩⟩
+    · rw [Fintype.mem_piFinset]
+      intro m; dsimp only [boxZ]
+      split_ifs with h1 h2 h3
+      · subst h1; exact mem_singleton_self _
+      · subst h2; exact mem_singleton_self _
+      · subst h3; exact mem_singleton_self _
+      · exact mem_univ _
+    · dsimp only [recon]
+      refine Prod.ext (unsplitStar_eq p.1) (funext fun m => ?_)
+      dsimp only
+      split_ifs with hm
+      · subst hm; rfl
+      · rfl
+  have hbox : ∀ t ug, (Fintype.piFinset (boxZ t ug)).card = q ^ 5 := by
+    intro t ug
+    rw [Fintype.card_piFinset]
+    have hcard_m : ∀ m : Fin 8, (boxZ t ug m).card =
+        if m ≠ i ∧ m ≠ j ∧ m ≠ g0 then q else 1 := by
+      intro m; dsimp only [boxZ]
+      by_cases h1 : m = i
+      · subst h1; simp
+      · by_cases h2 : m = j
+        · subst h2; simp [h1]
+        · by_cases h3 : m = g0
+          · subst h3; simp [h1, h2]
+          · simp [h1, h2, h3]
+    simp_rw [hcard_m, ← Finset.prod_filter, Finset.prod_const]
+    congr 1
+    have hfc : (univ.filter fun m : Fin 8 => m ≠ i ∧ m ≠ j ∧ m ≠ g0).card = 5 := by
+      fin_cases i <;> fin_cases j <;> fin_cases g0 <;>
+        first | exact absurd rfl hij | exact absurd rfl hgi | exact absurd rfl hgj | decide
+    exact hfc
+  have hcardY : Fintype.card YOther = (q ^ 256) ^ 7 := by
+    dsimp only [YOther]
+    rw [Fintype.card_fun, Fintype.card_fun, ZMod.card, Fintype.card_fin]
+    congr 1
+    have hsub8 : Fintype.card {m : Fin 8 // m ≠ g0} = 7 := by
+      rw [Fintype.card_subtype]
+      have hfilt : (univ.filter fun m : Fin 8 => m ≠ g0) = univ.erase g0 := by
+        ext m; simp [mem_erase]
+      rw [hfilt, card_erase_of_mem (mem_univ _), card_univ, Fintype.card_fin]
+    exact hsub8
+  calc S.card
+      ≤ ∑ yO : YOther,
+          ((T (yO ⟨i, hgi.symm⟩)).biUnion fun t =>
+            (U0 t.1).biUnion fun ug =>
+              (Fintype.piFinset (boxZ t ug.1)).image (recon yO t ug)).card :=
+        (card_le_card hsub).trans card_biUnion_le
+    _ ≤ ∑ _yO : YOther, (B * q * (u0 * q ^ 255 * q ^ 5)) := by
+        refine sum_le_sum fun yO _ => ?_
+        calc _ ≤ ∑ t ∈ T (yO ⟨i, hgi.symm⟩),
+                ((U0 t.1).biUnion fun ug =>
+                  (Fintype.piFinset (boxZ t ug.1)).image (recon yO t ug)).card := card_biUnion_le
+          _ ≤ ∑ _t ∈ T (yO ⟨i, hgi.symm⟩), (u0 * q ^ 255 * q ^ 5) := by
+              refine sum_le_sum fun t _ => ?_
+              calc _ ≤ ∑ ug ∈ U0 t.1,
+                      ((Fintype.piFinset (boxZ t ug.1)).image (recon yO t ug)).card :=
+                    card_biUnion_le
+                _ ≤ ∑ _ug ∈ U0 t.1, q ^ 5 :=
+                    sum_le_sum fun ug _ => card_image_le.trans (le_of_eq (hbox t ug.1))
+                _ = (U0 t.1).card * q ^ 5 := by rw [sum_const, smul_eq_mul]
+                _ ≤ (u0 * q ^ 255) * q ^ 5 := Nat.mul_le_mul_right _ (hU0 t.1)
+          _ = (T (yO ⟨i, hgi.symm⟩)).card * (u0 * q ^ 255 * q ^ 5) := by
+              rw [sum_const, smul_eq_mul]
+          _ ≤ (B * q) * (u0 * q ^ 255 * q ^ 5) := Nat.mul_le_mul_right _ (hT _)
+    _ = (q ^ 256) ^ 7 * (B * q * (u0 * q ^ 255 * q ^ 5)) := by
+        rw [sum_const, card_univ, hcardY, smul_eq_mul]
+    _ = (B * u0 * q ^ 13) * (q ^ 255) ^ 8 := by
+        have : (q ^ 256) ^ 7 = q ^ 7 * (q ^ 255) ^ 7 := by
+          rw [show q ^ 256 = q * q ^ 255 by ring, mul_pow]
+        rw [this]; ring
+
+/-! ### Section 5b: Polymorphic 8-Spoke RO-Averaged All-16-Key Bound -/
+
+/-- RO-averaged all-16-key acceptance event on `(z, yGate)` for fixed `yHub` (NO `hdiff`
+hypothesis needed). -/
+def StarAllKeysROEvent {q N : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod q) E]
+    (C : CurveData q E) (limits : Fin 8 → ℕ) (s : Fin N → ZMod q)
+    (yHub : Fin 256 → ZMod q) (G Tg : Finset (Fin N))
+    (p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q)) : Prop :=
+  StarAllKeysEvent C limits s yHub p.2 G Tg p.1
+
+/-- Polymorphic RO-averaged per-gate uniform upper bound `u_ro(i)` (`|U_RO(i, z_8)| ≤ u_ro(i) · q^255`). -/
+def starAllKeysUROGen {q : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod q) E]
+    (C : CurveData q E) (limits : Fin 8 → ℕ) (i : Fin 8) : ℕ :=
+  let diA := tagV2SlotDepth limits i (.a i)
+  let uBase :=
+    4 * PQSB.Lmax (limits i - 7 - derLen C.r.val) +
+    4 * PQSB.Lmax (limits i - 7 - derLen (-C.r).val) +
+    (3 + 4 * PQSB.Lmax (diA - 7 - derLen (-C.r).val) +
+      255 * 2 * (16 * C.c + 3 * PQSB.Lmax ((diA - 7) / 2))) +
+    255 +
+    ∑ j : Fin 8,
+      if j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63 then
+        8 + 4 * PQSB.Lmax (tagV2SlotDepth limits i (.b j) - 7 - derLen (-C.r).val)
+      else 0
+  let eVne1 :=
+    (16 * PQSB.KD q (limits i) + 48 * PQSB.JD q C.c (limits i)) +
+    ∑ j : Fin 8,
+      if j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63 then
+        16 * PQSB.KD q (tagV2SlotDepth limits i (.b j)) +
+          48 * PQSB.JD q C.c (tagV2SlotDepth limits i (.b j))
+      else 0
+  uBase * q + 255 * eVne1
+
+/-- Polymorphic RO-averaged per-gate `v = 1, x ∉ {±r}` non-uniform pair upper bound `e_ro(i)`. -/
+def starAllKeysEROGen {q : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod q) E]
+    (C : CurveData q E) (limits : Fin 8 → ℕ) (i : Fin 8) : ℕ :=
+  let diA := tagV2SlotDepth limits i (.a i)
+  (16 * PQSB.KD q (limits i) + 48 * PQSB.JD q C.c (limits i)) +
+  (16 * PQSB.KD q diA + 48 * PQSB.JD q C.c diA) +
+  ∑ j : Fin 8,
+    if j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63 then
+      16 * PQSB.KD q (tagV2SlotDepth limits i (.b j)) +
+        48 * PQSB.JD q C.c (tagV2SlotDepth limits i (.b j))
+    else 0
+
+/-- Polymorphic RO-averaged 3-variable cross-key `A_j` (`j ≠ i`) numerator peeled on gate `g0 = π 0`. -/
+def starAllKeysTROGen {q : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod q) E]
+    (C : CurveData q E) (limits : Fin 8 → ℕ) (g0 : Fin 8) : ℕ :=
+  ∑ i : Fin 8, ∑ j : Fin 8,
+    if j ≠ i then
+      let d := tagV2SlotDepth limits i (.a j)
+      let base := 16 * PQSB.Lmax (d - 7 - derLen C.r.val) +
+        16 * PQSB.Lmax (d - 7 - derLen (-C.r).val) +
+        256 * (16 * PQSB.KD q d + 48 * PQSB.JD q C.c d)
+      if i = g0 ∨ j = g0 then base * q ^ 15
+      else base * starAllKeysUROGen C limits g0 * q ^ 13
+    else 0
+
+open scoped Classical in
+/-- Polymorphic union bound over valid `Opt2212f` opening orders on `(z, yGate)`. -/
+theorem card_star_ro_validF_biUnion {N q : ℕ} [Fact q.Prime]
+    (G Tg : Finset (Fin N))
+    (Ev : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) → Prop) [DecidablePred Ev]
+    (P : (Fin 8 → Fin N) → (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) → Prop)
+    [∀ f, DecidablePred (P f)]
+    (hEv : ∀ p, Ev p → ∃ f : Fin 8 → Fin N, ∃ g : Fin 4 → Fin N,
+      PQSB.IsTagV2Arrangement N G Tg f g ∧ P f p)
+    (B : ℕ)
+    (hB : ∀ f : Fin 8 → Fin N, (∃ g : Fin 4 → Fin N, PQSB.IsTagV2Arrangement N G Tg f g) →
+      (univ.filter (P f)).card ≤ B) :
+    (univ.filter Ev).card ≤ PQSB.tagV2ArrangementCount N G Tg * B := by
+  let validF : Finset (Fin 8 → Fin N) :=
+    univ.filter fun f : Fin 8 → Fin N => ∃ g : Fin 4 → Fin N, PQSB.IsTagV2Arrangement N G Tg f g
+  have hsub : univ.filter Ev ⊆ validF.biUnion fun f => univ.filter (P f) := by
+    intro p hp
+    obtain ⟨f, g, hfg, hpf⟩ := hEv p (mem_filter.mp hp).2
+    rw [mem_biUnion]
+    exact ⟨f, mem_filter.mpr ⟨mem_univ _, g, hfg⟩, mem_filter.mpr ⟨mem_univ _, hpf⟩⟩
+  have hcard : validF.card = PQSB.tagV2ArrangementCount N G Tg := by
+    rw [← PQSB.tagV2OrderCount_eq G Tg]; rfl
+  calc _ ≤ ∑ f ∈ validF, (univ.filter (P f)).card :=
+        (card_le_card hsub).trans card_biUnion_le
+    _ ≤ ∑ _f ∈ validF, B := sum_le_sum fun f hf => hB f (mem_filter.mp hf).2
+    _ = PQSB.tagV2ArrangementCount N G Tg * B := by rw [sum_const, smul_eq_mul, hcard]
+
+open scoped Classical in
+private noncomputable def starROU {q N : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E]
+    [Module (ZMod q) E] (C : CurveData q E) (limits : Fin 8 → ℕ) (s : Fin N → ZMod q)
+    (yHub : Fin 256 → ZMod q) (f : Fin 8 → Fin N) (i : Fin 8) (z8 : ZMod q) :
+    Finset (ZMod q × (Fin 256 → ZMod q)) :=
+  ((starMatchedU (PQSB.Lmax (limits i - 7 - derLen C.r.val)) (s (f i)) z8 ×ˢ univ) ∪
+   (((sumsNeg C (limits i) (s (f i))).image fun sm => sm - z8) ×ˢ univ) ∪
+   crossAiURO C (tagV2SlotDepth limits i (.a i)) (s (f i)) yHub z8 ∪
+   badHubGateEq yHub ∪
+   ((univ.filter fun j : Fin 8 => j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63).biUnion
+     fun j => crossBU C (tagV2SlotDepth limits i (.b j)) (s (f i)) (s (f j)) z8 ×ˢ univ)) ∪
+  (pairVne1RO C (limits i) (s (f i)) (s (f i)) yHub z8 ∪
+   ((univ.filter fun j : Fin 8 => j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63).biUnion
+     fun j => pairVne1RO C (tagV2SlotDepth limits i (.b j)) (s (f i)) (s (f j)) yHub z8))
+
+open scoped Classical in
+private noncomputable def starROE2 {q N : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E]
+    [Module (ZMod q) E] (C : CurveData q E) (limits : Fin 8 → ℕ) (s : Fin N → ZMod q)
+    (f : Fin 8 → Fin N) (i : Fin 8) : Finset (ZMod q × ZMod q) :=
+  excGen C (limits i) (s (f i)) ∪
+  crossAiE C (tagV2SlotDepth limits i (.a i)) (s (f i)) ∪
+  ((univ.filter fun j : Fin 8 => j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63).biUnion
+    fun j => crossBE_v1 C (tagV2SlotDepth limits i (.b j)) (s (f i)) (s (f j)))
+
+open scoped Classical in
+private theorem card_starROU_le {q N : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E]
+    [Module (ZMod q) E] (C : CurveData q E) (hneg : C.c ≤ (-C.r).val) (limits : Fin 8 → ℕ)
+    (s : Fin N → ZMod q) (yHub : Fin 256 → ZMod q) (f : Fin 8 → Fin N) (i : Fin 8) (z8 : ZMod q) :
+    (starROU C limits s yHub f i z8).card ≤ starAllKeysUROGen C limits i * q ^ 255 := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  have hpow256 : (univ : Finset (Fin 256 → ZMod q)).card = q * q ^ 255 := by
+    rw [card_univ, Fintype.card_fun, ZMod.card, Fintype.card_fin]; ring
+  have h1 : (starMatchedU (PQSB.Lmax (limits i - 7 - derLen C.r.val)) (s (f i)) z8 ×ˢ
+        (univ : Finset (Fin 256 → ZMod q))).card
+      ≤ 4 * PQSB.Lmax (limits i - 7 - derLen C.r.val) * q * q ^ 255 := by
+    rw [card_product, hpow256, ← mul_assoc]
+    exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ (card_starMatchedU_le _ _ _))
+  have h2 : (((sumsNeg C (limits i) (s (f i))).image fun sm => sm - z8) ×ˢ
+        (univ : Finset (Fin 256 → ZMod q))).card
+      ≤ 4 * PQSB.Lmax (limits i - 7 - derLen (-C.r).val) * q * q ^ 255 := by
+    have hfib_nr : (C.fib (-C.r)).card ≤ 2 := by
+      have := C.card_fib (-C.r); rwa [ite_eq_right (by omega)] at this
+    have hsn : (((sumsNeg C (limits i) (s (f i))).image fun sm => sm - z8)).card
+        ≤ 4 * PQSB.Lmax (limits i - 7 - derLen (-C.r).val) := by
+      refine card_image_le.trans (card_image_le.trans ?_)
+      rw [card_product, card_product, Nat.card_Icc, Nat.add_sub_cancel]
+      calc PQSB.Lmax (limits i - 7 - derLen (-C.r).val) * ((C.fib (-C.r)).card * (signs q).card)
+          ≤ PQSB.Lmax (limits i - 7 - derLen (-C.r).val) * (2 * 2) :=
+            Nat.mul_le_mul_left _ (Nat.mul_le_mul hfib_nr (card_signs_le _))
+        _ = 4 * PQSB.Lmax (limits i - 7 - derLen (-C.r).val) := by ring
+    rw [card_product, hpow256, ← mul_assoc]
+    exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hsn)
+  have h3 := card_crossAiURO_le C hneg (tagV2SlotDepth limits i (.a i)) (s (f i)) yHub z8
+  have h4 := card_badHubGateEq_le yHub
+  have h5 : ((univ.filter fun j : Fin 8 => j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63).biUnion
+        fun j => crossBU C (tagV2SlotDepth limits i (.b j)) (s (f i)) (s (f j)) z8 ×ˢ
+          (univ : Finset (Fin 256 → ZMod q))).card
+      ≤ (∑ j : Fin 8,
+          if j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63 then
+            8 + 4 * PQSB.Lmax (tagV2SlotDepth limits i (.b j) - 7 - derLen (-C.r).val)
+          else 0) * q * q ^ 255 := by
+    rw [← Finset.sum_filter, Finset.sum_mul, Finset.sum_mul]
+    refine card_biUnion_le.trans (sum_le_sum fun j _ => ?_)
+    rw [card_product, hpow256, ← mul_assoc]
+    exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _
+      (card_crossBU_le C hneg (tagV2SlotDepth limits i (.b j)) (s (f i)) (s (f j)) z8))
+  have h6 := card_pairVne1RO_le C (limits i) (s (f i)) (s (f i)) yHub z8
+  have h7 : ((univ.filter fun j : Fin 8 => j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63).biUnion
+        fun j => pairVne1RO C (tagV2SlotDepth limits i (.b j)) (s (f i)) (s (f j)) yHub z8).card
+      ≤ 255 * (∑ j : Fin 8,
+          if j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63 then
+            16 * PQSB.KD q (tagV2SlotDepth limits i (.b j)) +
+              48 * PQSB.JD q C.c (tagV2SlotDepth limits i (.b j))
+          else 0) * q ^ 255 := by
+    rw [← Finset.sum_filter, Finset.mul_sum, Finset.sum_mul]
+    exact card_biUnion_le.trans (sum_le_sum fun j _ =>
+      card_pairVne1RO_le C (tagV2SlotDepth limits i (.b j)) (s (f i)) (s (f j)) yHub z8)
+  unfold starROU starAllKeysUROGen
+  dsimp only
+  have huA := (card_union_le _ _).trans (Nat.add_le_add
+    ((card_union_le _ _).trans (Nat.add_le_add
+      ((card_union_le _ _).trans (Nat.add_le_add
+        ((card_union_le _ _).trans (Nat.add_le_add h1 h2)) h3)) h4)) h5)
+  have huB := (card_union_le _ _).trans (Nat.add_le_add h6 h7)
+  have huAll := (card_union_le _ _).trans (Nat.add_le_add huA huB)
+  refine huAll.trans (le_of_eq ?_)
+  ring
+
+open scoped Classical in
+private theorem card_starROE2_le {q N : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E]
+    [Module (ZMod q) E] (C : CurveData q E) (limits : Fin 8 → ℕ)
+    (s : Fin N → ZMod q) (f : Fin 8 → Fin N) (i : Fin 8) :
+    (starROE2 C limits s f i).card ≤ starAllKeysEROGen C limits i := by
+  unfold starROE2 starAllKeysEROGen
+  have h1 := card_excGen_le C (limits i) (s (f i))
+  have h2 := card_crossAiE_le C (tagV2SlotDepth limits i (.a i)) (s (f i))
+  have h3 : ((univ.filter fun j : Fin 8 => j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63).biUnion
+        fun j => crossBE_v1 C (tagV2SlotDepth limits i (.b j)) (s (f i)) (s (f j))).card
+      ≤ ∑ j : Fin 8,
+          if j ≠ i ∧ tagV2SlotDepth limits i (.b j) ≤ 63 then
+            16 * PQSB.KD q (tagV2SlotDepth limits i (.b j)) +
+              48 * PQSB.JD q C.c (tagV2SlotDepth limits i (.b j))
+          else 0 := by
+    rw [← Finset.sum_filter]
+    exact card_biUnion_le.trans (sum_le_sum fun j _ =>
+      card_crossBE_v1_le C (tagV2SlotDepth limits i (.b j)) (s (f i)) (s (f j)))
+  exact (card_union_le _ _).trans
+    (Nat.add_le_add ((card_union_le _ _).trans (Nat.add_le_add h1 h2)) h3)
+
+open scoped Classical in
+/-- **Polymorphic RO-averaged all-16-key star bound** over any prime `q`, pool size `N`, and
+fixed `yHub` (averaging over `(z, yGate)`, ZERO `hdiff` hypothesis needed). -/
+theorem star_allkeys_ro_gen {q N : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod q) E]
+    (C : CurveData q E) (hq : q ≠ 2)
+    (hfr : ∀ U : E, U ≠ 0 → C.xc U = C.r → U = C.R ∨ U = -C.R)
+    (hneg : C.c ≤ (-C.r).val) (limits : Fin 8 → ℕ)
+    (hL : ∀ i : Fin 8, 2 * PQSB.Lmax (limits i - 7 - derLen C.r.val) < q)
+    (π : Fin 8 ≃ Fin 8)
+    (s : Fin N → ZMod q)
+    (hs_dist : ∀ a b : Fin N, a ≠ b → s a ≠ s b ∧ s a ≠ -s b)
+    (yHub : Fin 256 → ZMod q)
+    (G Tg : Finset (Fin N)) :
+    (univ.filter (StarAllKeysROEvent C limits s yHub G Tg)).card
+      ≤ PQSB.tagV2ArrangementCount N G Tg *
+        ((q * (∏ i : Fin 8, starAllKeysUROGen C limits i) +
+          (∑ k : Fin 8,
+            (∏ m : Fin 8, if m < k then starAllKeysUROGen C limits (π m) else 1) *
+            starAllKeysEROGen C limits (π k) * q ^ (15 - 2 * k.val)) +
+          starAllKeysTROGen C limits (π 0)) * (q ^ 255) ^ 8) := by
+  have : NeZero q := ⟨(Fact.out : q.Prime).ne_zero⟩
+  let g0 : Fin 8 := π 0
+  have hperF : ∀ f : Fin 8 → Fin N,
+      (∃ g : Fin 4 → Fin N, PQSB.IsTagV2Arrangement N G Tg f g) →
+      (univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+          StarAllKeysForF C limits s yHub p.2 f p.1).card ≤
+        (q * (∏ i : Fin 8, starAllKeysUROGen C limits i) +
+          (∑ k : Fin 8,
+            (∏ m : Fin 8, if m < k then starAllKeysUROGen C limits (π m) else 1) *
+            starAllKeysEROGen C limits (π k) * q ^ (15 - 2 * k.val)) +
+          starAllKeysTROGen C limits g0) * (q ^ 255) ^ 8 := by
+    intro f hf
+    obtain ⟨g, hinj, -⟩ := hf
+    have hgate_mem : ∀ (p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q)) (i : Fin 8)
+        (slot : TagV2PkSlot),
+        (∀ j : Fin 8, j ≠ i → slot ≠ .a j) →
+        StarGateAllKeysAccepts C limits s yHub p.2 f i slot p.1 →
+        (p.1 i.castSucc, p.2 i) ∈ starROU C limits s yHub f i (p.1 (Fin.last 8)) ∨
+          (p.1 (Fin.last 8), p.1 i.castSucc) ∈ starROE2 C limits s f i := by
+      intro p i slot hnoAj ⟨hdep, hpred⟩
+      cases slot with
+      | a j =>
+        have hji : j = i := by by_contra hne; exact hnoAj j hne rfl
+        subst j; dsimp only at hpred; rw [ite_eq_left rfl] at hpred
+        by_cases hbad : (p.1 i.castSucc, p.2 i) ∈ badHubGateEq yHub
+        · left; unfold starROU
+          rw [mem_union, mem_union, mem_union]; exact Or.inl (Or.inl (Or.inr hbad))
+        · rcases crossAi_imp C hq hfr (hdiff_of_not_mem_badHubGateEq hbad) hpred with hu | he'
+          · left; unfold starROU
+            rw [mem_union, mem_union, mem_union, mem_union]
+            exact Or.inl (Or.inl (Or.inl (Or.inr (mem_crossAiURO_of_mem C hu))))
+          · right; unfold starROE2
+            rw [mem_union, mem_union]; exact Or.inl (Or.inr he')
+      | b j =>
+        dsimp only at hpred
+        by_cases hji : j = i
+        · subst j; rw [ite_eq_left rfl] at hpred
+          rcases relaxed_imp_ro C hq hfr (hL i) hpred with hm | hneg_m | hvne | hgen
+          · left; unfold starROU
+            rw [mem_union, mem_union, mem_union, mem_union, mem_union]
+            exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (mem_product.mpr ⟨hm, mem_univ _⟩)))))
+          · left; unfold starROU
+            rw [mem_union, mem_union, mem_union, mem_union, mem_union]
+            exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inr (mem_product.mpr ⟨hneg_m, mem_univ _⟩)))))
+          · left; unfold starROU
+            rw [mem_union]; right; rw [mem_union]; exact Or.inl hvne
+          · right; unfold starROE2
+            rw [mem_union, mem_union]; exact Or.inl (Or.inl hgen)
+        · rw [ite_eq_right hji] at hpred
+          have hne_f : f i ≠ f j := fun heq => hji (hinj heq).symm
+          obtain ⟨hne1, hne2⟩ := hs_dist (f i) (f j) hne_f
+          rcases crossB_imp_ro C hq hfr hne1 hne2 hpred with hu | hvne | he'
+          · left; unfold starROU
+            rw [mem_union, mem_union]
+            exact Or.inl (Or.inr (mem_biUnion.mpr ⟨j, mem_filter.mpr ⟨mem_univ _, hji, hdep⟩,
+              mem_product.mpr ⟨hu, mem_univ _⟩⟩))
+          · left; unfold starROU
+            rw [mem_union]; right; rw [mem_union]
+            exact Or.inr (mem_biUnion.mpr ⟨j, mem_filter.mpr ⟨mem_univ _, hji, hdep⟩, hvne⟩)
+          · right; unfold starROE2
+            rw [mem_union]
+            exact Or.inr (mem_biUnion.mpr ⟨j, mem_filter.mpr ⟨mem_univ _, hji, hdep⟩, he'⟩)
+    let SMain := univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+      ∀ i : Fin 8, (p.1 i.castSucc, p.2 i) ∈ starROU C limits s yHub f i (p.1 (Fin.last 8))
+    let SExc : Fin 8 → Finset ((Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q)) := fun k =>
+      univ.filter fun p =>
+        (∀ m : Fin 8, m < k →
+          (p.1 (π m).castSucc, p.2 (π m)) ∈ starROU C limits s yHub f (π m) (p.1 (Fin.last 8))) ∧
+        (p.1 (Fin.last 8), p.1 (π k).castSucc) ∈ starROE2 C limits s f (π k)
+    let SAj : Finset ((Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q)) :=
+      (univ : Finset (Fin 8)).biUnion fun i =>
+        (univ.filter fun j : Fin 8 => j ≠ i).biUnion fun j =>
+          if i = g0 ∨ j = g0 then
+            univ.filter fun p =>
+              (p.1 (Fin.last 8), p.1 i.castSucc, p.1 j.castSucc) ∈
+                crossAjT C (tagV2SlotDepth limits i (.a j)) (s (f i)) (s (f j)) yHub (p.2 i)
+          else
+            univ.filter fun p =>
+              (p.1 (Fin.last 8), p.1 i.castSucc, p.1 j.castSucc) ∈
+                crossAjT C (tagV2SlotDepth limits i (.a j)) (s (f i)) (s (f j)) yHub (p.2 i) ∧
+              (p.1 g0.castSucc, p.2 g0) ∈ starROU C limits s yHub f g0 (p.1 (Fin.last 8))
+    have hsplit : (univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+        StarAllKeysForF C limits s yHub p.2 f p.1) ⊆ SMain ∪ univ.biUnion SExc ∪ SAj := by
+      intro p hp
+      obtain ⟨pkSlot, hacc⟩ := (mem_filter.mp hp).2
+      by_cases hAj : ∃ i j : Fin 8, j ≠ i ∧ pkSlot i = .a j
+      · obtain ⟨i, j, hij, hslot⟩ := hAj
+        by_cases h0 : i = g0 ∨ j = g0
+        · rw [mem_union]; right
+          have hi := hacc i; rw [hslot] at hi
+          dsimp only [StarGateAllKeysAccepts] at hi; rw [ite_eq_right hij] at hi
+          rw [mem_biUnion]
+          refine ⟨i, mem_univ _, mem_biUnion.mpr ⟨j, mem_filter.mpr ⟨mem_univ _, hij⟩, ?_⟩⟩
+          rw [ite_eq_left h0]
+          exact mem_filter.mpr ⟨mem_univ _, crossAj_imp C hq hfr hi.2⟩
+        · by_cases hg0Aj : ∃ m : Fin 8, m ≠ g0 ∧ pkSlot g0 = .a m
+          · obtain ⟨m, hmg0, hslot0⟩ := hg0Aj
+            rw [mem_union]; right
+            have hg0 := hacc g0; rw [hslot0] at hg0
+            dsimp only [StarGateAllKeysAccepts] at hg0; rw [ite_eq_right hmg0] at hg0
+            rw [mem_biUnion]
+            refine ⟨g0, mem_univ _, mem_biUnion.mpr ⟨m, mem_filter.mpr ⟨mem_univ _, hmg0⟩, ?_⟩⟩
+            rw [ite_eq_left (Or.inl rfl)]
+            exact mem_filter.mpr ⟨mem_univ _, crossAj_imp C hq hfr hg0.2⟩
+          · push Not at hg0Aj
+            rcases hgate_mem p g0 (pkSlot g0) hg0Aj (hacc g0) with hu0 | he0
+            · rw [mem_union]; right
+              have hi := hacc i; rw [hslot] at hi
+              dsimp only [StarGateAllKeysAccepts] at hi; rw [ite_eq_right hij] at hi
+              rw [mem_biUnion]
+              refine ⟨i, mem_univ _, mem_biUnion.mpr ⟨j, mem_filter.mpr ⟨mem_univ _, hij⟩, ?_⟩⟩
+              rw [ite_eq_right h0]
+              exact mem_filter.mpr ⟨mem_univ _, crossAj_imp C hq hfr hi.2, hu0⟩
+            · rw [mem_union, mem_union]; left; right
+              rw [mem_biUnion]
+              exact ⟨0, mem_univ _, mem_filter.mpr ⟨mem_univ _, fun m hm => absurd hm (by omega), he0⟩⟩
+      · push Not at hAj
+        have hall : ∀ i : Fin 8,
+            (p.1 i.castSucc, p.2 i) ∈ starROU C limits s yHub f i (p.1 (Fin.last 8)) ∨
+            (p.1 (Fin.last 8), p.1 i.castSucc) ∈ starROE2 C limits s f i :=
+          fun i => hgate_mem p i (pkSlot i) (fun j hj => hAj i j hj) (hacc i)
+        rw [mem_union, mem_union]; left
+        by_cases hm : ∀ k : Fin 8,
+            (p.1 (π k).castSucc, p.2 (π k)) ∈ starROU C limits s yHub f (π k) (p.1 (Fin.last 8))
+        · left
+          refine mem_filter.mpr ⟨mem_univ _, fun i => ?_⟩
+          have hmi := hm (π.symm i)
+          rwa [Equiv.apply_symm_apply] at hmi
+        · right
+          push Not at hm
+          set bad := univ.filter fun k : Fin 8 =>
+            (p.1 (π k).castSucc, p.2 (π k)) ∉ starROU C limits s yHub f (π k) (p.1 (Fin.last 8))
+          have hne : bad.Nonempty := by
+            obtain ⟨k, hk⟩ := hm; exact ⟨k, mem_filter.mpr ⟨mem_univ _, hk⟩⟩
+          let k0 := bad.min' hne
+          have hk0_notU :
+              (p.1 (π k0).castSucc, p.2 (π k0)) ∉ starROU C limits s yHub f (π k0) (p.1 (Fin.last 8)) :=
+            (mem_filter.mp (min'_mem bad hne)).2
+          have hk0_E : (p.1 (Fin.last 8), p.1 (π k0).castSucc) ∈ starROE2 C limits s f (π k0) :=
+            (hall (π k0)).resolve_left hk0_notU
+          have hprev : ∀ m : Fin 8, m < k0 →
+              (p.1 (π m).castSucc, p.2 (π m)) ∈ starROU C limits s yHub f (π m) (p.1 (Fin.last 8)) := by
+            intro m hm'; by_contra hnot
+            exact not_le_of_gt hm' (min'_le bad m (mem_filter.mpr ⟨mem_univ _, hnot⟩))
+          rw [mem_biUnion]
+          exact ⟨k0, mem_univ _, mem_filter.mpr ⟨mem_univ _, hprev, hk0_E⟩⟩
+    have hU_card : ∀ i z8,
+        (starROU C limits s yHub f i z8).card ≤ starAllKeysUROGen C limits i * q ^ 255 :=
+      fun i z8 => card_starROU_le C hneg limits s yHub f i z8
+    have hE_card : ∀ i, (starROE2 C limits s f i).card ≤ starAllKeysEROGen C limits i :=
+      fun i => card_starROE2_le C limits s f i
+    have hSAj_card : SAj.card ≤ starAllKeysTROGen C limits g0 * (q ^ 255) ^ 8 := by
+      unfold SAj starAllKeysTROGen
+      rw [Finset.sum_mul]
+      refine card_biUnion_le.trans (sum_le_sum fun i _ => ?_)
+      rw [← Finset.sum_filter, Finset.sum_mul]
+      refine card_biUnion_le.trans (sum_le_sum fun j hj => ?_)
+      have hij : j ≠ i := (mem_filter.mp hj).2
+      split_ifs with h0
+      · exact card_star_triple_lift_plain_ro hij
+          (fun yGi => crossAjT C (tagV2SlotDepth limits i (.a j)) (s (f i)) (s (f j)) yHub yGi)
+          _ (fun yGi => card_crossAjT_le C hneg (tagV2SlotDepth limits i (.a j))
+              (s (f i)) (s (f j)) yHub yGi)
+      · push Not at h0
+        exact card_star_triple_lift_peel_ro hij (Ne.symm h0.1) (Ne.symm h0.2)
+          (fun yGi => crossAjT C (tagV2SlotDepth limits i (.a j)) (s (f i)) (s (f j)) yHub yGi)
+          _ (fun yGi => card_crossAjT_le C hneg (tagV2SlotDepth limits i (.a j))
+              (s (f i)) (s (f j)) yHub yGi)
+          (starROU C limits s yHub f g0) (starAllKeysUROGen C limits g0) (hU_card g0)
+    have hSMain_card := card_star_main_ro (starROU C limits s yHub f) (starAllKeysUROGen C limits) hU_card
+    have hSExc_card : (univ.biUnion SExc).card ≤
+        (∑ k : Fin 8,
+          (∏ m : Fin 8, if m < k then starAllKeysUROGen C limits (π m) else 1) *
+          starAllKeysEROGen C limits (π k) * q ^ (15 - 2 * k.val)) * (q ^ 255) ^ 8 := by
+      rw [Finset.sum_mul]
+      exact card_biUnion_le.trans (sum_le_sum fun k _ =>
+        card_star_exc_step_ro π (starROU C limits s yHub f) (starROE2 C limits s f)
+          (starAllKeysUROGen C limits) (starAllKeysEROGen C limits) hU_card hE_card k)
+    calc (univ.filter fun p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q) =>
+            StarAllKeysForF C limits s yHub p.2 f p.1).card
+        ≤ (SMain ∪ univ.biUnion SExc ∪ SAj).card := card_le_card hsplit
+      _ ≤ SMain.card + (univ.biUnion SExc).card + SAj.card :=
+          (card_union_le _ _).trans (Nat.add_le_add_right (card_union_le _ _) _)
+      _ ≤ (q * (∏ i : Fin 8, starAllKeysUROGen C limits i)) * (q ^ 255) ^ 8 +
+          (∑ k : Fin 8,
+            (∏ m : Fin 8, if m < k then starAllKeysUROGen C limits (π m) else 1) *
+            starAllKeysEROGen C limits (π k) * q ^ (15 - 2 * k.val)) * (q ^ 255) ^ 8 +
+          starAllKeysTROGen C limits g0 * (q ^ 255) ^ 8 :=
+          Nat.add_le_add (Nat.add_le_add hSMain_card hSExc_card) hSAj_card
+      _ = _ := by ring
+  exact card_star_ro_validF_biUnion G Tg (StarAllKeysROEvent C limits s yHub G Tg)
+    (fun f p => StarAllKeysForF C limits s yHub p.2 f p.1) (fun _ h => h) _ hperF
+
+end StarCrossKeyRO
+
+/-! ### Section 5c: Secp256k1 RO-Averaged All-16-Key Bound for `tags-80-v2` (`< 2^(-79.9988)`) -/
+
+section AllKeysROSecp80
+
+/-- Single-sighash (`v = 1`) exceptional count `16 K_D + 48 J_D` on secp256k1. -/
+def exc1Secp (D : ℕ) : ℕ :=
+  16 * PQSB.KDc PQSB.secpQ D + 48 * PQSB.JDc PQSB.secpQ (PQSB.secpP - PQSB.secpQ) D
+
+/-- Smith-optimal RO-averaged peeling permutation `π = ![7, 4, 6, 3, 5, 2, 1, 0]` for
+`tags-80-v2`. -/
+def tagV2AllKeysROPerm : Fin 8 ≃ Fin 8 where
+  toFun := ![7, 4, 6, 3, 5, 2, 1, 0]
+  invFun := ![7, 6, 5, 3, 1, 4, 2, 0]
+  left_inv := by decide
+  right_inv := by decide
+
+/-- RO-averaged per-gate uniform upper bound `u_ro(i)` for `tags-80-v2`. -/
+def tagV2AllKeysURO (i : Fin 8) : ℕ :=
+  let diA := tagV2SlotDepth tagV2D80 i (.a i)
+  let uBase :=
+    4 * PQSB.Lmax (tagV2D80 i - 28) +
+    4 * PQSB.Lmax (tagV2D80 i - 40) +
+    (3 + 4 * PQSB.Lmax (diA - 40) +
+      255 * 2 * (16 * (PQSB.secpP - PQSB.secpQ) + 3 * PQSB.Lmax ((diA - 7) / 2))) +
+    255 +
+    ∑ j : Fin 8,
+      if j ≠ i ∧ tagV2SlotDepth tagV2D80 i (.b j) ≤ 63 then
+        8 + 4 * PQSB.Lmax (tagV2SlotDepth tagV2D80 i (.b j) - 40)
+      else 0
+  let eVne1 :=
+    exc1Secp (tagV2D80 i) +
+    ∑ j : Fin 8,
+      if j ≠ i ∧ tagV2SlotDepth tagV2D80 i (.b j) ≤ 63 then
+        exc1Secp (tagV2SlotDepth tagV2D80 i (.b j))
+      else 0
+  uBase * PQSB.secpQ + 255 * eVne1
+
+/-- RO-averaged per-gate `v = 1, x ∉ {±r}` pair upper bound `e_ro(i)` for `tags-80-v2`. -/
+def tagV2AllKeysERO (i : Fin 8) : ℕ :=
+  let diA := tagV2SlotDepth tagV2D80 i (.a i)
+  exc1Secp (tagV2D80 i) + exc1Secp diA +
+  ∑ j : Fin 8,
+    if j ≠ i ∧ tagV2SlotDepth tagV2D80 i (.b j) ≤ 63 then
+      exc1Secp (tagV2SlotDepth tagV2D80 i (.b j))
+    else 0
+
+/-- RO-averaged 3-variable cross-key `A_j` (`j ≠ i`) numerator peeled on gate `g0 = 7`. -/
+def tagV2AllKeysTRO : ℕ :=
+  ∑ i : Fin 8, ∑ j : Fin 8,
+    if j ≠ i then
+      let d := tagV2SlotDepth tagV2D80 i (.a j)
+      let base := 16 * PQSB.Lmax (d - 28) + 16 * PQSB.Lmax (d - 40) + genOtherSecp d
+      if i = tagV2AllKeysROPerm 0 ∨ j = tagV2AllKeysROPerm 0 then base * PQSB.secpQ ^ 15
+      else base * tagV2AllKeysURO (tagV2AllKeysROPerm 0) * PQSB.secpQ ^ 13
+    else 0
+
+/-- Total RO-averaged unconditional all-16-key numerator for `tags-80-v2` (divided by `secpQ^17`
+after cancelling `(secpQ^255)^8`). -/
+def tagV2AllKeysRONum : ℕ :=
+  PQSB.secpQ * (∏ i : Fin 8, tagV2AllKeysURO i) +
+  (∑ k : Fin 8,
+    (∏ m : Fin 8, if m < k then tagV2AllKeysURO (tagV2AllKeysROPerm m) else 1) *
+    tagV2AllKeysERO (tagV2AllKeysROPerm k) * PQSB.secpQ ^ (15 - 2 * k.val)) +
+  tagV2AllKeysTRO
+
+/-- Scaled rational certificate helper: `N * 2^S < R * D` and `R^k * 2^e < (2^S)^k` imply
+`(N / D)^k * 2^e < 1` without raising `D` to the `k`-th power in kernel reduction. -/
+theorem ratio_pow_lt_one_of_scaled {N D R S k e : ℕ} (hD : 0 < D) (hk : 0 < k)
+    (h1 : N * 2 ^ S < R * D) (h2 : R ^ k * 2 ^ e < (2 ^ S) ^ k) :
+    ((N : ℚ) / (D : ℚ)) ^ k * (2 : ℚ) ^ e < 1 := by
+  have hDpos : (0 : ℚ) < (D : ℚ) := Nat.cast_pos.mpr hD
+  have h2Spos : (0 : ℚ) < (2 ^ S : ℕ) := by positivity
+  have hlt1 : (N : ℚ) / (D : ℚ) < (R : ℚ) / ((2 ^ S : ℕ) : ℚ) := by
+    rw [div_lt_div_iff₀ hDpos h2Spos]
+    exact_mod_cast h1
+  have hpow : ((N : ℚ) / (D : ℚ)) ^ k < ((R : ℚ) / ((2 ^ S : ℕ) : ℚ)) ^ k :=
+    pow_lt_pow_left₀ hlt1 (div_nonneg (Nat.cast_nonneg N) hDpos.le) hk.ne'
+  have hlt2 : ((R : ℚ) / ((2 ^ S : ℕ) : ℚ)) ^ k * (2 : ℚ) ^ e < 1 := by
+    have h2' := PQSB.ratio_pow_lt_one (a := R) (b := 2 ^ S) (k := k) (e := e) (by positivity) h2
+    exact h2'
+  have h2epos : (0 : ℚ) < (2 : ℚ) ^ e := by positivity
+  exact lt_trans (mul_lt_mul_of_pos_right hpow h2epos) hlt2
+
+set_option maxRecDepth 200000 in
+/-- Kernel-checked scaled bound for `tags-80-v2` RO-averaged all-16-key numerator:
+`tagV2AllKeysRONum / secpQ^17 < 1074610225 / 2^110 ≈ 2^(-79.998834)`. -/
+theorem tagV2AllKeysRO_scaled :
+    tagV2AllKeysRONum * 2 ^ 110 < 1074610225 * PQSB.secpQ ^ 17 := by decide +kernel
+
+set_option maxRecDepth 200000 in
+/-- Kernel-checked bit-security certificates for `tags-80-v2` RO-averaged bound:
+`< 2^(-79.998)` (`α^1000 * 2^79998 < 1`) and `< 2^(-79.9988)` (`α^10000 * 2^799988 < 1`). -/
+theorem tagV2AllKeysRO_target_79 :
+    1074610225 ^ 1000 * 2 ^ 79998 < (2 ^ 110) ^ 1000 ∧
+    1074610225 ^ 10000 * 2 ^ 799988 < (2 ^ 110) ^ 10000 := by decide +kernel
+
+theorem tagV2AllKeysRO_ratio_lt :
+    ((tagV2AllKeysRONum : ℚ) / (PQSB.secpQ : ℚ) ^ 17) ^ 1000 * 2 ^ 79998 < 1 ∧
+    ((tagV2AllKeysRONum : ℚ) / (PQSB.secpQ : ℚ) ^ 17) ^ 10000 * 2 ^ 799988 < 1 := by
+  have hD : 0 < PQSB.secpQ ^ 17 := pow_pos PQSB.secpQ_pos 17
+  have hcast : ((PQSB.secpQ ^ 17 : ℕ) : ℚ) = (PQSB.secpQ : ℚ) ^ 17 := by push_cast; rfl
+  rw [← hcast]
+  exact ⟨ratio_pow_lt_one_of_scaled hD (by decide) tagV2AllKeysRO_scaled tagV2AllKeysRO_target_79.1,
+         ratio_pow_lt_one_of_scaled hD (by decide) tagV2AllKeysRO_scaled tagV2AllKeysRO_target_79.2⟩
+
+variable [Fact PQSB.secpQ.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod PQSB.secpQ) E]
+
+open scoped Classical in
+/-- **RO-averaged unconditional all-16-key secp256k1 density bound for `tags-80-v2`** (NO `hdiff`
+hypothesis): for any `μ ≤ 1` disclosure `(G, Tg)` on a 114-commitment bank, distinct low-S
+scalars, and any fixed `yHub`, the `(z, yGate)` pairs admitting ANY slot assignment have
+cardinality at most `tagV2AllKeysRONum * (secpQ^255)^8`, hence density `< 2^(-79.9988)`. -/
+theorem star_allkeys_tags80v2_ro_secp
+    (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
+    (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (s : Fin 114 → ZMod PQSB.secpQ)
+    (hs_dist : ∀ a b : Fin 114, a ≠ b → s a ≠ s b ∧ s a ≠ -s b)
+    (yHub : Fin 256 → ZMod PQSB.secpQ)
+    (G Tg : Finset (Fin 114)) (hA : PQSB.tagV2ArrangementCount 114 G Tg ≤ 1) :
+    (univ.filter (StarAllKeysROEvent C tagV2D80 s yHub G Tg)).card
+      ≤ tagV2AllKeysRONum * (PQSB.secpQ ^ 255) ^ 8 := by
+  have hfr := C.fiber_r PQSB.secpQ_ne_two (by rw [hc, hr]; exact PQSB.secpR_ge.1)
+  have hneg : C.c ≤ (-C.r).val := by rw [hc, PQSB.neg_r_val C hr]; exact PQSB.secpR_ge.2
+  have hqle : PQSB.secpQ ≤ 2 ^ 256 := PQSB.secpQ_range.2.le
+  have hcq : PQSB.secpP - PQSB.secpQ ≤ PQSB.secpQ := by decide +kernel
+  have he28 : ∀ d : ℕ, d - 7 - derLen C.r.val = d - 28 := fun d => by
+    rw [hr, PQSB.derLen_secpR]; omega
+  have he40 : ∀ d : ℕ, d - 7 - derLen (-C.r).val = d - 40 := fun d => by
+    rw [PQSB.neg_r_val C hr, PQSB.derLen_secpQ_sub_secpR]; omega
+  have hKD : ∀ d : ℕ, PQSB.KD PQSB.secpQ d = PQSB.KDc PQSB.secpQ d := fun d =>
+    PQSB.KD_eq_KDc hqle d
+  have hJD : ∀ d : ℕ, PQSB.JD PQSB.secpQ (PQSB.secpP - PQSB.secpQ) d =
+      PQSB.JDc PQSB.secpQ (PQSB.secpP - PQSB.secpQ) d :=
+    fun d => PQSB.JD_eq_JDc hqle hcq d
+  have hD59 : ∀ i : Fin 8, tagV2D80 i ≤ 59 := by intro i; fin_cases i <;> decide
+  have hL : ∀ i : Fin 8, 2 * PQSB.Lmax (tagV2D80 i - 7 - derLen C.r.val) < PQSB.secpQ := by
+    intro i; rw [he28]; exact PQSB.two_Lmax_lt_secpQ (hD59 i)
+  have h1 := star_allkeys_ro_gen C PQSB.secpQ_ne_two hfr hneg tagV2D80 hL tagV2AllKeysROPerm
+    s hs_dist yHub G Tg
+  have hU_eq : ∀ i, starAllKeysUROGen C tagV2D80 i = tagV2AllKeysURO i := fun i => by
+    simp only [starAllKeysUROGen, tagV2AllKeysURO, exc1Secp, he28, he40, hc, hKD, hJD]
+  have hE_eq : ∀ i, starAllKeysEROGen C tagV2D80 i = tagV2AllKeysERO i := fun i => by
+    simp only [starAllKeysEROGen, tagV2AllKeysERO, exc1Secp, hc, hKD, hJD]
+  have hT_eq : starAllKeysTROGen C tagV2D80 (tagV2AllKeysROPerm 0) = tagV2AllKeysTRO := by
+    simp only [starAllKeysTROGen, tagV2AllKeysTRO, genOtherSecp, he28, he40, hc, hKD, hJD, hU_eq]
+  simp only [hU_eq, hE_eq, hT_eq] at h1
+  calc _ ≤ PQSB.tagV2ArrangementCount 114 G Tg * (tagV2AllKeysRONum * (PQSB.secpQ ^ 255) ^ 8) := h1
+    _ ≤ 1 * (tagV2AllKeysRONum * (PQSB.secpQ ^ 255) ^ 8) := Nat.mul_le_mul_right _ hA
+    _ = tagV2AllKeysRONum * (PQSB.secpQ ^ 255) ^ 8 := one_mul _
+
+end AllKeysROSecp80
+
 end PQSB.Script
 

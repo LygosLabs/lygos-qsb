@@ -1569,4 +1569,134 @@ structure BitcoinRefinementAssumptions (realForgeProb singleROAdv : ℝ≥0∞) 
   /-- Refinement inequality from the real Bitcoin Core / Rust experiment to the single-RO game. -/
   refines : realForgeProb ≤ singleROAdv + epsCore + epsImpl
 
+/-! ## 10. Generic RO-Averaging Lift (`W` → `W × Y`) for `Construction` and `Simulator` -/
+
+section ROLift
+
+variable {X V K P N S_sig W Y G : Type} {t : Nat}
+
+/-- Map the leaf output of a `SimTree` without touching its query or request structure. -/
+def simTreeMap {α β : Type} (f : α → β) :
+    SimTree X V N S_sig t α → SimTree X V N S_sig t β
+  | .done out => .done (f out)
+  | .query x next => .query x fun v => simTreeMap f (next v)
+  | .request i n next => .request i n fun s => simTreeMap f (next s)
+
+theorem simTreeMap_run {α β : Type} (sch : Scheme X V K P N S_sig t) (H : X → V) (k : K)
+    (f : α → β) (s : SimTree X V N S_sig t α) (τ : Requests N S_sig t) :
+    (simTreeMap f s).run sch H k τ = (s.run sch H k τ).map (fun p => (f p.1, p.2)) := by
+  induction s generalizing τ with
+  | done out => rfl
+  | query x next ih => exact ih (H x) τ
+  | request i n next ih =>
+    simp only [simTreeMap, SimTree.run]
+    split_ifs
+    · exact ih _ _
+    · rfl
+
+theorem simTreeMap_within {α β : Type} {f : α → β} {s : SimTree X V N S_sig t α} {q : Nat}
+    (hw : s.Within q) : (simTreeMap f s).Within q := by
+  induction hw with
+  | done out q => exact .done _ _
+  | query x next q _ ih => exact .query _ _ _ ih
+  | request i n next q _ ih => exact .request _ _ _ _ ih
+
+/-- Lift a `Construction` on challenge space `W` to `W × Y` where `search` ignores the auxiliary
+    random-oracle component `y : Y` and `check` uses `checkY y`. -/
+def roLiftConstruction (c : Construction X V K P N S_sig t W G)
+    (checkY : Y → P → W → G → Bool) :
+    Construction X V K P N S_sig t (W × Y) G where
+  base := c.base
+  search H k p := c.search H k p.1
+  baseOf := c.baseOf
+  check pk p g := checkY p.2 pk p.1 g
+  search_sign H k p g hg := c.search_sign H k p.1 g hg
+
+/-- Lift a simulator on `W` to `W × Y` by drawing `y ← $ᵗ Y` independently of the simulator tree
+    and pairing `y` onto the leaf challenge. -/
+noncomputable def roLiftSim (Y : Type) [SampleableType Y]
+    (sim : Simulator X V P N S_sig t G W) :
+    Simulator X V P N S_sig t G (W × Y) :=
+  fun pk => do
+    let y ← $ᵗ Y
+    let s ← sim pk
+    pure (simTreeMap (fun o => (o.1, (o.2, y))) s)
+
+theorem roLift_simBudget (Y : Type) [SampleableType Y]
+    {sim : Simulator X V P N S_sig t G W} {Qs : Nat} (hB : SimBudget sim Qs) :
+    SimBudget (roLiftSim Y sim) Qs := by
+  intro pk s hs
+  simp only [roLiftSim, support_bind, support_pure, Set.mem_iUnion, Set.mem_singleton_iff] at hs
+  obtain ⟨y, -, s0, hs0, rfl⟩ := hs
+  exact simTreeMap_within (hB pk s0 hs0)
+
+theorem roLift_successProb [SampleableType W] [SampleableType Y]
+    (c : Construction X V K P N S_sig t W G) (checkY : Y → P → W → G → Bool)
+    (H : X → V) (k : K) :
+    successProb (roLiftConstruction c checkY) H k = successProb c H k := by
+  unfold successProb roLiftConstruction
+  simp only [SampleableType.uniformSample_prod_eq_bind, prEvent_norm]
+  have h := prEvent_bind_bind_and ($ᵗ W) ($ᵗ Y)
+    (fun w => (c.search H k w).isSome = true) (fun _ => True)
+  have h1 : Pr{let _ ← $ᵗ Y}[True] = 1 := by simp
+  simpa only [and_true, h1, mul_one] using h
+
+theorem roLift_epochRatioBound [SampleableType W] [SampleableType Y]
+    (c : Construction X V K P N S_sig t W G) (checkY : Y → P → W → G → Bool)
+    {B : Nat} {CK : ℝ≥0∞} (h : EpochRatioBound c B CK) :
+    EpochRatioBound (roLiftConstruction c checkY) B CK := by
+  intro H k hk
+  rw [roLift_successProb]
+  exact h H k hk
+
+theorem roLift_simulatable [SampleableType W] [SampleableType Y]
+    (c : Construction X V K P N S_sig t W G) (checkY : Y → P → W → G → Bool)
+    {sim : Simulator X V P N S_sig t G W} {Γ : ℝ≥0∞}
+    (hsim : SimulatableOnKeygen c sim Γ) :
+    SimulatableOnKeygen (roLiftConstruction c checkY) (roLiftSim Y sim) Γ := by
+  refine ⟨?_, ?_⟩
+  · intro H k hk s hs
+    simp only [roLiftSim, roLiftConstruction, support_bind, support_pure,
+      Set.mem_iUnion, Set.mem_singleton_iff] at hs
+    obtain ⟨y, -, s0, hs0, rfl⟩ := hs
+    obtain ⟨g, w, hrun⟩ := hsim.1 H k hk s0 hs0
+    refine ⟨g, (w, y), ?_⟩
+    dsimp only [roLiftConstruction, Construction.full]
+    rw [simTreeMap_run, hrun]
+    rfl
+  · intro H k hk E
+    rw [roLift_successProb]
+    have hL :
+        Pr{let p ← $ᵗ (W × Y)}[
+            ∃ g, (roLiftConstruction c checkY).search H k p = some g ∧ (g, p) ∈ E] =
+        Pr{let y ← $ᵗ Y; let w ← $ᵗ W}[
+            ∃ g, c.search H k w = some g ∧ (g, (w, y)) ∈ E] := by
+      simp only [roLiftConstruction, SampleableType.uniformSample_prod_eq_bind, prEvent_norm]
+      exact pr_swap ($ᵗ W) ($ᵗ Y) (fun w y => ∃ g, c.search H k w = some g ∧ (g, (w, y)) ∈ E)
+    have hR :
+        Pr{let s ← roLiftSim Y sim ((roLiftConstruction c checkY).base.pk k)}[
+            ∃ o ∈ (roLiftConstruction c checkY).simOut H k s, o ∈ E] =
+        Pr{let y ← $ᵗ Y; let s0 ← sim (c.base.pk k)}[
+            ∃ o ∈ c.simOut H k s0, (o.1, (o.2, y)) ∈ E] := by
+      simp only [roLiftSim, roLiftConstruction, Construction.simOut, prEvent_norm]
+      refine prEvent_bind_congr' ($ᵗ Y) _ _ fun y => ?_
+      have hiff : ∀ s0 : SimTree X V N S_sig t (G × W),
+          (∃ o ∈ ((simTreeMap (fun o : G × W => (o.1, (o.2, y))) s0).run c.base H k
+              Requests.empty).map Prod.fst, o ∈ E) ↔
+          (∃ o ∈ (s0.run c.base H k Requests.empty).map Prod.fst, (o.1, (o.2, y)) ∈ E) := by
+        intro s0
+        rw [simTreeMap_run]
+        cases h : s0.run c.base H k Requests.empty <;> simp
+      simp only [hiff]
+    rw [hL, hR]
+    simpa only [prEvent_norm] using prEvent_bind_le_const_mul ($ᵗ Y)
+      (fun y => do let w ← $ᵗ W; pure (∃ g, c.search H k w = some g ∧ (g, (w, y)) ∈ E))
+      (fun y => do let s0 ← sim (c.base.pk k); pure (∃ o ∈ c.simOut H k s0, (o.1, (o.2, y)) ∈ E))
+      (Γ * successProb c H k)
+      (fun y _ => by
+        simpa only [prEvent_norm, Set.mem_ofPred_eq] using
+          hsim.2 H k hk {o : G × W | (o.1, (o.2, y)) ∈ E})
+
+end ROLift
+
 end Introspection.Script.TwoLevel.Locks

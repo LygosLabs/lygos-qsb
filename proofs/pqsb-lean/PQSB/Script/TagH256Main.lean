@@ -310,6 +310,48 @@ theorem tags87H256_forgery_87_of_context
     hcoms hpub hpad G Tg hGcard hA sPool hs_dist yHub yGate hdiff
     opsOf digOf decOf hspec hz hyHub hyGate Bad hbad
 
+open scoped Classical in
+/-- **RO-averaged top-level script security theorem for `tags-79-h256-turbo`** (ALL 18 pubkeys,
+ALL 256 sighash bytes, ZERO `hdiff` hypothesis): `α < 2^(-78.9994)` (`α^1000 * 2^78999 < 1`
+and `α^10000 * 2^789994 < 1`). -/
+theorem tags79H256Turbo_forgery_ro_script
+    (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
+    (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (coms : Fin 84 → ByteArray) (pub pad : ByteArray)
+    (hcoms : ∀ j, (coms j).size = 32) (hpub : pub.size ≤ MAX_PUSH) (hpad : pad.size ≤ MAX_PUSH)
+    (G Tg : Finset (Fin 84)) (hGcard : G.card = 9)
+    (hA : PQSB.tag87ArrangementCount 84 G Tg ≤ 1)
+    (sPool : Fin 84 → ZMod PQSB.secpQ)
+    (hs_dist : ∀ a b : Fin 84, a ≠ b → sPool a ≠ sPool b ∧ sPool a ≠ -sPool b)
+    (yHub : Fin 256 → ZMod PQSB.secpQ) :
+    let α : ℚ := ((Finset.univ.filter (TagH256ROBindingRun C coms pub pad tag79TurboD
+        G Tg sPool yHub)).card : ℚ) /
+      ((PQSB.secpQ : ℚ) ^ 10 * ((PQSB.secpQ : ℚ) ^ 256) ^ 9)
+    α ^ 1000 * 2 ^ 78999 < 1 ∧ α ^ 10000 * 2 ^ 789994 < 1 :=
+  tags79H256Turbo_forgery_ro_of_pick tagH256_pick_sound C hr hc coms pub pad
+    hcoms hpub hpad G Tg hGcard hA sPool hs_dist yHub
+
+open scoped Classical in
+/-- **RO-averaged top-level script security theorem for `tags-87-h256`** (ALL 18 pubkeys,
+ALL 256 sighash bytes, ZERO `hdiff` hypothesis): `α < 2^(-86.9993)` (`α^1000 * 2^86999 < 1`
+and `α^10000 * 2^869993 < 1`). -/
+theorem tags87H256_forgery_87_ro_script
+    (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
+    (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (coms : Fin 84 → ByteArray) (pub pad : ByteArray)
+    (hcoms : ∀ j, (coms j).size = 32) (hpub : pub.size ≤ MAX_PUSH) (hpad : pad.size ≤ MAX_PUSH)
+    (G Tg : Finset (Fin 84)) (hGcard : G.card = 9)
+    (hA : PQSB.tag87ArrangementCount 84 G Tg ≤ 1)
+    (sPool : Fin 84 → ZMod PQSB.secpQ)
+    (hs_dist : ∀ a b : Fin 84, a ≠ b → sPool a ≠ sPool b ∧ sPool a ≠ -sPool b)
+    (yHub : Fin 256 → ZMod PQSB.secpQ) :
+    let α : ℚ := ((Finset.univ.filter (TagH256ROBindingRun C coms pub pad tag87H256D
+        G Tg sPool yHub)).card : ℚ) /
+      ((PQSB.secpQ : ℚ) ^ 10 * ((PQSB.secpQ : ℚ) ^ 256) ^ 9)
+    α ^ 1000 * 2 ^ 86999 < 1 ∧ α ^ 10000 * 2 ^ 869993 < 1 :=
+  tags87H256_forgery_87_ro_of_pick tagH256_pick_sound C hr hc coms pub pad
+    hcoms hpub hpad G Tg hGcard hA sPool hs_dist yHub
+
 end SecpH256Main
 
 /-! ## Wire-Witness Completeness (`54` wire items, `3,111 B` script, zero RIPEMD-160) -/

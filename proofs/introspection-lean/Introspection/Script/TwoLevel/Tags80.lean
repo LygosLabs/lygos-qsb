@@ -24,9 +24,9 @@ import PQSB.Script.Tag113Main
        `H` and *every* key `k` (no exceptional keys), `successProb ≤ tags80RawP < tags80PMax`
        (`710419 / (10^4 · 2^32) < 2^(-25.849)`).
     3. **Tight `EpochRatioBound` directly from `PQSB.TwoLevelParams` certificates:**
-       - at `B = 2^32`: `C = 7105 / 100` (`< 6.151` bits, via `PQSB.tags80_twoLevel_ratio_le`),
-       - at `B = 2^30`: `C = 17761 / 1000` (`< 4.151` bits, via `PQSB.tags80_twoLevel_ratio_B30_le`),
-       - at `B = 2^28`: `C = 4494 / 1000` (`< 2.169` bits, via `PQSB.tags80_twoLevel_ratio_B28_le`).
+       - at `B = 2^32`: `C = 3622 / 100` (`< 5.179` bits, via `PQSB.tags80_twoLevel_ratio_valid_B32_le`),
+       - at `B = 2^30`: `C = 9056 / 1000` (`< 3.179` bits, via `PQSB.tags80_twoLevel_ratio_valid_B30_le`),
+       - at `B = 2^28`: `C = 25264 / 10000` (`< 1.338` bits, via `PQSB.tags80_twoLevel_ratio_valid_B28_le`).
     4. **Forger bound (`tags80_forgerBound`):** `ForgerBoundOnKeygen` with
        `α = arrNum 1 pptD80 / secpQ^9` (`< 2^(-79.999)` via `PQSB.ppt_target_80`).
     5. **Search simulator (`tags80_simulatable`, `tags80_simBudget`):** `SimulatableOnKeygen` with
@@ -89,6 +89,12 @@ private theorem tags80PMax_nonneg : (0 : ℚ) ≤ PQSB.tags80PMax := by
 
 private theorem tags80PMax_lt_one : PQSB.tags80PMax < 1 := by
   unfold PQSB.tags80PMax; norm_num
+
+private theorem tags80ValidPMax_nonneg : (0 : ℚ) ≤ PQSB.tags80ValidPMax := by
+  unfold PQSB.tags80ValidPMax; norm_num
+
+private theorem tags80ValidPMax_lt_one : PQSB.tags80ValidPMax < 1 := by
+  unfold PQSB.tags80ValidPMax; norm_num
 
 /-- Each position's exact-length annulus `W_{L_i} \ W_{L'_i}` is nonempty. -/
 theorem tags80_annulus_nonempty (i : Fin 8) :
@@ -321,32 +327,74 @@ theorem tags80_successProb_le_pMax (H : Tags80In → BitVec 160) (k : Tags80Key)
   (tags80_successProb_le_raw C y0 y1 H k).trans
     (ENNReal.ofReal_le_ofReal (by exact_mod_cast PQSB.tags80RawP_lt_pMax.le))
 
-/-- **Tight `EpochRatioBound` for `tags-80` at `B = 2^32`:** `C = 7105 / 100` (`< 6.151` bits),
-    transported directly from `PQSB.tags80_twoLevel_ratio_le`. -/
+/-- Exact combinatorial valid-tuple upper bound `successProb ≤ tags80ValidP` (`50.9826%` of
+    raw `(113)_8`) for **every** `(H, k)`. -/
+theorem tags80_successProb_le_valid (H : Tags80In → BitVec 160) (k : Tags80Key) :
+    successProb (tags80Construction C y0 y1) H k ≤
+      ENNReal.ofReal (PQSB.tags80ValidP : ℝ) := by
+  have hsub : ∀ z : Tags80Chal, ((tags80Construction C y0 y1).search H k z).isSome = true →
+      ∃ es ∈ PQSB.tag113ValidSet, ∀ i : Fin 8,
+        PQSB.DistPredExact (PQSB.Lmax (PQSB.pptD80 i - 29))
+          (PQSB.Lmax (PQSB.pptD80 i - 28)) (PQSB.dAt z i) (k.1 (es i)) := by
+    intro z hz
+    simp only [tags80Construction, tags80Search] at hz
+    split_ifs at hz with hok
+    · obtain ⟨es, hes, hdist, -⟩ := hok.2
+      obtain ⟨ts, hacc, -⟩ := mem_tags80Rel.mp hes
+      exact ⟨es, PQSB.mem_tag113ValidSet.mpr ⟨ts, hacc⟩, hdist⟩
+    · simp at hz
+  have hpr := prEvent_success_le_of_candSet PQSB.pptD80 tags80_D_le_59 tags80_D_ge_29
+    PQSB.tag113ValidSet k.1
+    (fun z => ((tags80Construction C y0 y1).search H k z).isSome = true) hsub
+  have hcard : PQSB.tag113ValidSet.card * ∏ i : Fin 8, exactPosCount PQSB.pptD80 i ≤
+      PQSB.tag113ValidThetaNum PQSB.pptD80 := by
+    unfold PQSB.tag113ValidThetaNum exactPosCount
+    exact Nat.mul_le_mul_right _ PQSB.card_tag113ValidSet_le
+  have hdiv :
+      ((PQSB.tag113ValidSet.card * ∏ i : Fin 8, exactPosCount PQSB.pptD80 i : ℕ) : ℝ≥0∞) /
+        ((PQSB.secpQ ^ 8 : ℕ) : ℝ≥0∞) ≤
+      ((PQSB.tag113ValidThetaNum PQSB.pptD80 : ℕ) : ℝ≥0∞) / ((PQSB.secpQ ^ 8 : ℕ) : ℝ≥0∞) :=
+    ENNReal.div_le_div_right (Nat.cast_le.mpr hcard) _
+  have heq :
+      ((PQSB.tag113ValidThetaNum PQSB.pptD80 : ℕ) : ℝ≥0∞) / ((PQSB.secpQ ^ 8 : ℕ) : ℝ≥0∞) =
+      ENNReal.ofReal (PQSB.tags80ValidP : ℝ) := by
+    unfold PQSB.tags80ValidP
+    rw [← Nat.cast_pow, ofReal_rat_div _ _ (pow_pos PQSB.secpQ_pos 8)]
+  exact hpr.trans (hdiv.trans (le_of_eq heq))
+
+/-- Exact combinatorial upper bound `successProb ≤ tags80ValidPMax` for **every** `(H, k)`. -/
+theorem tags80_successProb_le_validPMax (H : Tags80In → BitVec 160) (k : Tags80Key) :
+    successProb (tags80Construction C y0 y1) H k ≤
+      ENNReal.ofReal (PQSB.tags80ValidPMax : ℝ) :=
+  (tags80_successProb_le_valid C y0 y1 H k).trans
+    (ENNReal.ofReal_le_ofReal (by exact_mod_cast PQSB.tags80ValidP_lt_pMax.le))
+
+/-- **Tight `EpochRatioBound` for `tags-80` at `B = 2^32`:** `C = 3622 / 100` (`< 5.179` bits),
+    transported directly from `PQSB.tags80_twoLevel_ratio_valid_B32_le`. -/
 theorem tags80_epochRatioBound_B32 :
-    EpochRatioBound (tags80Construction C y0 y1) (2 ^ 32) ((7105 : ℝ≥0∞) / 100) :=
+    EpochRatioBound (tags80Construction C y0 y1) (2 ^ 32) ((3622 : ℝ≥0∞) / 100) :=
   epochRatioBound_of_rat_cert (tags80Construction C y0 y1) (by decide)
-    tags80PMax_nonneg tags80PMax_lt_one.le
-    (PQSB.tags80_twoLevel_ratio_le tags80PMax_nonneg le_rfl)
-    (fun H k _ => tags80_successProb_le_pMax C y0 y1 H k)
+    tags80ValidPMax_nonneg tags80ValidPMax_lt_one.le
+    (PQSB.tags80_twoLevel_ratio_valid_B32_le tags80ValidPMax_nonneg le_rfl)
+    (fun H k _ => tags80_successProb_le_validPMax C y0 y1 H k)
 
-/-- **Tight `EpochRatioBound` for `tags-80` at `B = 2^30`:** `C = 17761 / 1000` (`< 4.151` bits),
-    transported directly from `PQSB.tags80_twoLevel_ratio_B30_le`. -/
+/-- **Tight `EpochRatioBound` for `tags-80` at `B = 2^30`:** `C = 9056 / 1000` (`< 3.179` bits),
+    transported directly from `PQSB.tags80_twoLevel_ratio_valid_B30_le`. -/
 theorem tags80_epochRatioBound_B30 :
-    EpochRatioBound (tags80Construction C y0 y1) (2 ^ 30) ((17761 : ℝ≥0∞) / 1000) :=
+    EpochRatioBound (tags80Construction C y0 y1) (2 ^ 30) ((9056 : ℝ≥0∞) / 1000) :=
   epochRatioBound_of_rat_cert (tags80Construction C y0 y1) (by decide)
-    tags80PMax_nonneg tags80PMax_lt_one.le
-    (PQSB.tags80_twoLevel_ratio_B30_le tags80PMax_nonneg le_rfl)
-    (fun H k _ => tags80_successProb_le_pMax C y0 y1 H k)
+    tags80ValidPMax_nonneg tags80ValidPMax_lt_one.le
+    (PQSB.tags80_twoLevel_ratio_valid_B30_le tags80ValidPMax_nonneg le_rfl)
+    (fun H k _ => tags80_successProb_le_validPMax C y0 y1 H k)
 
-/-- **Tight `EpochRatioBound` for `tags-80` at `B = 2^28`:** `C = 4494 / 1000` (`< 2.169` bits),
-    transported directly from `PQSB.tags80_twoLevel_ratio_B28_le`. -/
+/-- **Tight `EpochRatioBound` for `tags-80` at `B = 2^28`:** `C = 25264 / 10000` (`< 1.338` bits),
+    transported directly from `PQSB.tags80_twoLevel_ratio_valid_B28_le`. -/
 theorem tags80_epochRatioBound_B28 :
-    EpochRatioBound (tags80Construction C y0 y1) (2 ^ 28) ((4494 : ℝ≥0∞) / 1000) :=
+    EpochRatioBound (tags80Construction C y0 y1) (2 ^ 28) ((25264 : ℝ≥0∞) / 10000) :=
   epochRatioBound_of_rat_cert (tags80Construction C y0 y1) (by decide)
-    tags80PMax_nonneg tags80PMax_lt_one.le
-    (PQSB.tags80_twoLevel_ratio_B28_le tags80PMax_nonneg le_rfl)
-    (fun H k _ => tags80_successProb_le_pMax C y0 y1 H k)
+    tags80ValidPMax_nonneg tags80ValidPMax_lt_one.le
+    (PQSB.tags80_twoLevel_ratio_valid_B28_le tags80ValidPMax_nonneg le_rfl)
+    (fun H k _ => tags80_successProb_le_validPMax C y0 y1 H k)
 
 /-! ## 5. Forger Bound (`α < 2^(-79.999)`) -/
 
@@ -704,8 +752,8 @@ theorem tags80_script_soundness_bridge
     For the Fast `tags-80` lock (`N = 113, h = 8, c = 3, D = pptD80 = tag113D80, μ = 1`),
     32-bit XOR-masked locktimes, 256-bit salts, and any epoch schedule of width `≤ 2^32` over
     `E_ep` epochs, every classical adversary with budgets `(Qc, Qh)` satisfies
-    `adv ≤ (7105/100) · (q / (q - 16)) · baseBound(Qh) + baseBound(Qh) + saltError(Qc, E_ep, 2^256) + (Qc + 1) · α`,
-    where `7105/100 < 2^6.151` (from `PQSB.tags80_twoLevel_ratio_le`), `α < 2^(-79.999)`
+    `adv ≤ (3622/100) · (q / (q - 16)) · baseBound(Qh) + baseBound(Qh) + saltError(Qc, E_ep, 2^256) + (Qc + 1) · α`,
+    where `3622/100 < 2^5.179` (from `PQSB.tags80_twoLevel_ratio_valid_B32_le`), `α < 2^(-79.999)`
     (from `PQSB.ppt_target_80`), and `baseBound(q) = (q + 1)·226·(2/2^160 + 1/bucketSpan 113) + choose(226, 2)/2^160`. -/
 theorem unforgeable_twoLevel_tags80
     {M : Type} [Fintype M] [DecidableEq M]
@@ -718,11 +766,11 @@ theorem unforgeable_twoLevel_tags80
     (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
     advWith (tags80Construction C y0 y1) changedMessageRule
         (twoLevelSigner (tags80Construction C y0 y1) BitVec.xor sched) adv ≤
-      ((7105 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 Qh +
+      ((3622 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 Qh +
       hashChainBaseBound 113 Qh +
       saltError Qc E_ep (2 ^ 256) + (Qc + 1) * tags80Alpha := by
   have h := unforgeable_twoLevel_resources (tags80Construction C y0 y1) BitVec.xor sched (2 ^ 32)
-    tags80Sim tags80Alpha tags80Gamma ((7105 : ℝ≥0∞) / 100) (hashChainBaseBound 113) Qc Qh 0 adv
+    tags80Sim tags80Alpha tags80Gamma ((3622 : ℝ≥0∞) / 100) (hashChainBaseBound 113) Qc Qh 0 adv
     bitVecXor_isMaskAction hsched
     (tags80_forgerBound C y0 y1 hr hc)
     (tags80_simulatable C y0 y1)
@@ -743,7 +791,7 @@ theorem unforgeable_twoLevel_tags80_cap
     advWith (tags80Construction C y0 y1) changedMessageRule
         (twoLevelSigner (tags80Construction C y0 y1) BitVec.xor
           (EpochSchedule.capped (by decide : 0 < 2 ^ 32) locktimeIdx32 T)) adv ≤
-      ((7105 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 Qh +
+      ((3622 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 Qh +
       hashChainBaseBound 113 Qh +
       saltError Qc ((T + 2 ^ 32 - 1) / 2 ^ 32) (2 ^ 256) + (Qc + 1) * tags80Alpha :=
   unforgeable_twoLevel_tags80 C y0 y1 hr hc
@@ -751,8 +799,8 @@ theorem unforgeable_twoLevel_tags80_cap
     (fun _ => Nat.min_le_left _ _) Qc Qh adv hQc hQh
 
 /-- **Second Corollary — `tags-80` at `B = 2^28` (Tight Alternative Width):**
-    replaces `7105/100` (`< 6.151` bits) with `4494/1000` (`< 2.169` bits, via
-    `PQSB.tags80_twoLevel_ratio_B28_le`). -/
+    replaces `3622/100` (`< 5.179` bits) with `25264/10000` (`< 1.338` bits, via
+    `PQSB.tags80_twoLevel_ratio_valid_B28_le`). -/
 theorem unforgeable_twoLevel_tags80_B28
     {M : Type} [Fintype M] [DecidableEq M]
     (hr : C.r.val = PQSB.secpR) (hc : C.c = PQSB.secpP - PQSB.secpQ)
@@ -764,11 +812,11 @@ theorem unforgeable_twoLevel_tags80_B28
     (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
     advWith (tags80Construction C y0 y1) changedMessageRule
         (twoLevelSigner (tags80Construction C y0 y1) BitVec.xor sched) adv ≤
-      ((4494 : ℝ≥0∞) / 1000) * tags80Gamma * hashChainBaseBound 113 Qh +
+      ((25264 : ℝ≥0∞) / 10000) * tags80Gamma * hashChainBaseBound 113 Qh +
       hashChainBaseBound 113 Qh +
       saltError Qc E_ep (2 ^ 256) + (Qc + 1) * tags80Alpha := by
   have h := unforgeable_twoLevel_resources (tags80Construction C y0 y1) BitVec.xor sched (2 ^ 28)
-    tags80Sim tags80Alpha tags80Gamma ((4494 : ℝ≥0∞) / 1000) (hashChainBaseBound 113) Qc Qh 0 adv
+    tags80Sim tags80Alpha tags80Gamma ((25264 : ℝ≥0∞) / 10000) (hashChainBaseBound 113) Qc Qh 0 adv
     bitVecXor_isMaskAction hsched
     (tags80_forgerBound C y0 y1 hr hc)
     (tags80_simulatable C y0 y1)
@@ -788,7 +836,7 @@ theorem unforgeable_twoLevel_tags80_B28_cap
     advWith (tags80Construction C y0 y1) changedMessageRule
         (twoLevelSigner (tags80Construction C y0 y1) BitVec.xor
           (EpochSchedule.capped (by decide : 0 < 2 ^ 28) locktimeIdx28 T)) adv ≤
-      ((4494 : ℝ≥0∞) / 1000) * tags80Gamma * hashChainBaseBound 113 Qh +
+      ((25264 : ℝ≥0∞) / 10000) * tags80Gamma * hashChainBaseBound 113 Qh +
       hashChainBaseBound 113 Qh +
       saltError Qc ((T + 2 ^ 28 - 1) / 2 ^ 28) (2 ^ 256) + (Qc + 1) * tags80Alpha :=
   unforgeable_twoLevel_tags80_B28 C y0 y1 hr hc
@@ -809,21 +857,21 @@ theorem strong_unforgeable_twoLevel_tags80
     (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
     advWith (tags80Construction C y0 y1) changedLabelRule
         (twoLevelSigner (tags80Construction C y0 y1) BitVec.xor sched) adv ≤
-      ((7105 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 Qh +
+      ((3622 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 Qh +
       hashChainBaseBound 113 Qh +
       saltError (Qc + 1) E_ep (2 ^ 256) +
-      (Qc + 1) * (tags80Alpha / (1 - ENNReal.ofReal (PQSB.tags80PMax : ℝ))) := by
-  have hpMaxLt : ENNReal.ofReal (PQSB.tags80PMax : ℝ) < 1 := by
+      (Qc + 1) * (tags80Alpha / (1 - ENNReal.ofReal (PQSB.tags80ValidPMax : ℝ))) := by
+  have hpMaxLt : ENNReal.ofReal (PQSB.tags80ValidPMax : ℝ) < 1 := by
     rw [← ENNReal.ofReal_one]
-    exact (ENNReal.ofReal_lt_ofReal_iff zero_lt_one).mpr (by exact_mod_cast tags80PMax_lt_one)
+    exact (ENNReal.ofReal_lt_ofReal_iff zero_lt_one).mpr (by exact_mod_cast tags80ValidPMax_lt_one)
   have hC := strong_unforgeable_twoLevel (tags80Construction C y0 y1) BitVec.xor sched (2 ^ 32)
-    tags80Sim tags80Alpha tags80Gamma ((7105 : ℝ≥0∞) / 100)
-    (ENNReal.ofReal (PQSB.tags80PMax : ℝ)) Qc adv
+    tags80Sim tags80Alpha tags80Gamma ((3622 : ℝ≥0∞) / 100)
+    (ENNReal.ofReal (PQSB.tags80ValidPMax : ℝ)) Qc adv
     bitVecXor_isMaskAction hsched
     (tags80_forgerBound C y0 y1 hr hc)
     (tags80_simulatable C y0 y1)
     (tags80_epochRatioBound_B32 C y0 y1)
-    (fun H k _ => tags80_successProb_le_pMax C y0 y1 H k)
+    (fun H k _ => tags80_successProb_le_validPMax C y0 y1 H k)
     hpMaxLt hQc
   have hB1 : Malleable.advantage (tags80Construction C y0 y1).base
       ((tags80Construction C y0 y1).simReduction tags80Sim adv) ≤ hashChainBaseBound 113 Qh := by
@@ -852,21 +900,21 @@ theorem strong_unforgeable_twoLevel_tags80_B28
     (hQc : ChalBudget adv Qc) (hQh : HashBudget adv Qh) :
     advWith (tags80Construction C y0 y1) changedLabelRule
         (twoLevelSigner (tags80Construction C y0 y1) BitVec.xor sched) adv ≤
-      ((4494 : ℝ≥0∞) / 1000) * tags80Gamma * hashChainBaseBound 113 Qh +
+      ((25264 : ℝ≥0∞) / 10000) * tags80Gamma * hashChainBaseBound 113 Qh +
       hashChainBaseBound 113 Qh +
       saltError (Qc + 1) E_ep (2 ^ 256) +
-      (Qc + 1) * (tags80Alpha / (1 - ENNReal.ofReal (PQSB.tags80PMax : ℝ))) := by
-  have hpMaxLt : ENNReal.ofReal (PQSB.tags80PMax : ℝ) < 1 := by
+      (Qc + 1) * (tags80Alpha / (1 - ENNReal.ofReal (PQSB.tags80ValidPMax : ℝ))) := by
+  have hpMaxLt : ENNReal.ofReal (PQSB.tags80ValidPMax : ℝ) < 1 := by
     rw [← ENNReal.ofReal_one]
-    exact (ENNReal.ofReal_lt_ofReal_iff zero_lt_one).mpr (by exact_mod_cast tags80PMax_lt_one)
+    exact (ENNReal.ofReal_lt_ofReal_iff zero_lt_one).mpr (by exact_mod_cast tags80ValidPMax_lt_one)
   have hC := strong_unforgeable_twoLevel (tags80Construction C y0 y1) BitVec.xor sched (2 ^ 28)
-    tags80Sim tags80Alpha tags80Gamma ((4494 : ℝ≥0∞) / 1000)
-    (ENNReal.ofReal (PQSB.tags80PMax : ℝ)) Qc adv
+    tags80Sim tags80Alpha tags80Gamma ((25264 : ℝ≥0∞) / 10000)
+    (ENNReal.ofReal (PQSB.tags80ValidPMax : ℝ)) Qc adv
     bitVecXor_isMaskAction hsched
     (tags80_forgerBound C y0 y1 hr hc)
     (tags80_simulatable C y0 y1)
     (tags80_epochRatioBound_B28 C y0 y1)
-    (fun H k _ => tags80_successProb_le_pMax C y0 y1 H k)
+    (fun H k _ => tags80_successProb_le_validPMax C y0 y1 H k)
     hpMaxLt hQc
   have hB1 : Malleable.advantage (tags80Construction C y0 y1).base
       ((tags80Construction C y0 y1).simReduction tags80Sim adv) ≤ hashChainBaseBound 113 Qh := by
@@ -1100,14 +1148,14 @@ theorem unforgeable_twoLevel_tags80_singleRO
         secp256k1ZModReduction
         (tags80CheckRO C ctxOfPk hSigBound toMsg)
         changedMessageRule BitVec.xor sched (kdfIdxUInt64 hE) adv ≤
-      ((7105 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 budget.qH +
+      ((3622 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 budget.qH +
       hashChainBaseBound 113 budget.qH +
       saltError budget.qSig E_ep (2 ^ 256) + (budget.qSig + 1) * tags80Alpha +
       (budget.qKdf : ℝ≥0∞) / (2 ^ 256 : ℕ) +
       ((nOut.choose 2 + budget.qSig * nOut : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ) +
       (nSig : ℝ≥0∞) * (((2 ^ 256 - PQSB.secpQ : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ)) :=
   unforgeable_twoLevel_tags80_singleRO_of_ratio C hr hc ctxOfPk hKdfBound hSigBound hseq hht
-    toMsg hmSpk hE sched (2 ^ 32) ((7105 : ℝ≥0∞) / 100) hsched
+    toMsg hmSpk hE sched (2 ^ 32) ((3622 : ℝ≥0∞) / 100) hsched
     (tags80_epochRatioBound_B32 C (fun _ _ => 0) (fun _ _ => 0)) budget adv hb
 
 /-- **Legacy Single-RO Bitcoin Corollary for `tags-80` Two-Level (`2×`) at `B = 2^32`:**
@@ -1139,7 +1187,7 @@ theorem unforgeable_twoLevel_tags80_singleRO_bitcoin
     let nOut := budget.qOut + E_ep + 1
     let nSig := budget.qSig + 9 * sched.totalTries + 9
     realForgeProb ≤
-      ((7105 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 budget.qH +
+      ((3622 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 budget.qH +
       hashChainBaseBound 113 budget.qH +
       saltError budget.qSig E_ep (2 ^ 256) + (budget.qSig + 1) * tags80Alpha +
       (budget.qKdf : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1180,7 +1228,7 @@ theorem unforgeable_twoLevel_tags80_singleRO_bitcoin_B28
     let nOut := budget.qOut + E_ep + 1
     let nSig := budget.qSig + 9 * sched.totalTries + 9
     realForgeProb ≤
-      ((4494 : ℝ≥0∞) / 1000) * tags80Gamma * hashChainBaseBound 113 budget.qH +
+      ((25264 : ℝ≥0∞) / 10000) * tags80Gamma * hashChainBaseBound 113 budget.qH +
       hashChainBaseBound 113 budget.qH +
       saltError budget.qSig E_ep (2 ^ 256) + (budget.qSig + 1) * tags80Alpha +
       (budget.qKdf : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1189,7 +1237,7 @@ theorem unforgeable_twoLevel_tags80_singleRO_bitcoin_B28
       href.epsCore + href.epsImpl :=
   href.refines.trans (by
     have h := unforgeable_twoLevel_tags80_singleRO_of_ratio C hr hc ctxOfPk hKdfBound hSigBound
-      hseq hht toMsg hmSpk hE sched (2 ^ 28) ((4494 : ℝ≥0∞) / 1000) hsched
+      hseq hht toMsg hmSpk hE sched (2 ^ 28) ((25264 : ℝ≥0∞) / 10000) hsched
       (tags80_epochRatioBound_B28 C (fun _ _ => 0) (fun _ _ => 0)) budget adv hb
     gcongr)
 
@@ -1442,7 +1490,7 @@ theorem unforgeable_twoLevel_tags80_sha256RO
     advSha256TwoLevel (tags80BaseConstruction C) hKdfBound specOfPk hSigBound toMsg
         secp256k1ZModReduction (tags80CheckOfNonAll C) changedMessageRule
         BitVec.xor sched (kdfIdxUInt64 hE) adv ≤
-      ((7105 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 qH +
+      ((3622 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 qH +
       hashChainBaseBound 113 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags80Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1450,7 +1498,7 @@ theorem unforgeable_twoLevel_tags80_sha256RO
       (nSig : ℝ≥0∞) * (((2 ^ 256 - PQSB.secpQ : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ)) +
       ((nIn.choose 2 + (2 * qR + 2) * nIn : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ) :=
   unforgeable_twoLevel_tags80_sha256RO_of_ratio C hr hc hKdfBound specOfPk hht hseq hSigBound
-    toMsg hmSpk hE sched (2 ^ 32) ((7105 : ℝ≥0∞) / 100) hsched
+    toMsg hmSpk hE sched (2 ^ 32) ((3622 : ℝ≥0∞) / 100) hsched
     (tags80_epochRatioBound_B32 C (fun _ _ => 0) (fun _ _ => 0)) qH qR adv hb
 
 /-- **Public SHA-256 ROM Theorem for `tags-80` Two-Level (`2×`) at `B = 2^28`:**
@@ -1479,7 +1527,7 @@ theorem unforgeable_twoLevel_tags80_sha256RO_B28
     advSha256TwoLevel (tags80BaseConstruction C) hKdfBound specOfPk hSigBound toMsg
         secp256k1ZModReduction (tags80CheckOfNonAll C) changedMessageRule
         BitVec.xor sched (kdfIdxUInt64 hE) adv ≤
-      ((4494 : ℝ≥0∞) / 1000) * tags80Gamma * hashChainBaseBound 113 qH +
+      ((25264 : ℝ≥0∞) / 10000) * tags80Gamma * hashChainBaseBound 113 qH +
       hashChainBaseBound 113 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags80Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1487,7 +1535,7 @@ theorem unforgeable_twoLevel_tags80_sha256RO_B28
       (nSig : ℝ≥0∞) * (((2 ^ 256 - PQSB.secpQ : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ)) +
       ((nIn.choose 2 + (2 * qR + 2) * nIn : ℕ) : ℝ≥0∞) / (2 ^ 256 : ℕ) :=
   unforgeable_twoLevel_tags80_sha256RO_of_ratio C hr hc hKdfBound specOfPk hht hseq hSigBound
-    toMsg hmSpk hE sched (2 ^ 28) ((4494 : ℝ≥0∞) / 1000) hsched
+    toMsg hmSpk hE sched (2 ^ 28) ((25264 : ℝ≥0∞) / 10000) hsched
     (tags80_epochRatioBound_B28 C (fun _ _ => 0) (fun _ _ => 0)) qH qR adv hb
 
 /-- **Headline End-to-End Bitcoin Corollary for `tags-80` Two-Level (`2×`) at `B = 2^32`:**
@@ -1521,7 +1569,7 @@ theorem unforgeable_twoLevel_tags80_bitcoin
     let nSig := qR + 9 * sched.totalTries + 9
     let nIn := qR + E_ep + 9 * sched.totalTries + 256 * 9 + 4
     realForgeProb ≤
-      ((7105 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 qH +
+      ((3622 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 qH +
       hashChainBaseBound 113 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags80Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1563,7 +1611,7 @@ theorem unforgeable_twoLevel_tags80_bitcoin_B28
     let nSig := qR + 9 * sched.totalTries + 9
     let nIn := qR + E_ep + 9 * sched.totalTries + 256 * 9 + 4
     realForgeProb ≤
-      ((4494 : ℝ≥0∞) / 1000) * tags80Gamma * hashChainBaseBound 113 qH +
+      ((25264 : ℝ≥0∞) / 10000) * tags80Gamma * hashChainBaseBound 113 qH +
       hashChainBaseBound 113 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags80Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1934,7 +1982,7 @@ theorem unforgeable_twoLevel_tags80_concrete
     let nSig := qR + 9 * sched.totalTries + 9
     let nIn := qR + E_ep + 9 * sched.totalTries + 256 * 9 + 4
     realChangedPaymentAdv realKeygen realPk realSign coreAccepts adv ≤
-      ((7105 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 qH +
+      ((3622 : ℝ≥0∞) / 100) * tags80Gamma * hashChainBaseBound 113 qH +
       hashChainBaseBound 113 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags80Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +
@@ -1992,7 +2040,7 @@ theorem unforgeable_twoLevel_tags80_concrete_B28
     let nSig := qR + 9 * sched.totalTries + 9
     let nIn := qR + E_ep + 9 * sched.totalTries + 256 * 9 + 4
     realChangedPaymentAdv realKeygen realPk realSign coreAccepts adv ≤
-      ((4494 : ℝ≥0∞) / 1000) * tags80Gamma * hashChainBaseBound 113 qH +
+      ((25264 : ℝ≥0∞) / 10000) * tags80Gamma * hashChainBaseBound 113 qH +
       hashChainBaseBound 113 qH +
       saltError qR E_ep (2 ^ 256) + (qR + 1) * tags80Alpha +
       (qR : ℝ≥0∞) / (2 ^ 256 : ℕ) +

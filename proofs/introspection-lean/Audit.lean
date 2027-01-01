@@ -162,3 +162,25 @@ import Introspection
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_fresh_tags87h256_sha256RO
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_fresh_tags87h256_bitcoin
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_fresh_tags87h256_concrete
+
+#print axioms Introspection.Script.TwoLevel.Tags80.tags80_successProb_le_validPMax
+#print axioms Introspection.Script.TwoLevel.TagsV2.tags80v2AlphaRO_bits
+#print axioms Introspection.Script.TwoLevel.TagsV2.tags80v2_successProb_le_validPMax
+#print axioms Introspection.Script.TwoLevel.TagsV2.tags80v2_ro_forgerBound
+#print axioms Introspection.Script.TwoLevel.TagsV2.unforgeable_twoLevel_tags80v2_ro_B24
+#print axioms Introspection.Script.TwoLevel.Tags87.tags87AlphaRO_bits
+#print axioms Introspection.Script.TwoLevel.Tags87.tags87_successProb_le_validPMax
+#print axioms Introspection.Script.TwoLevel.Tags87.tags87_ro_forgerBound
+#print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_twoLevel_tags87_ro_B28
+#print axioms Introspection.Script.TwoLevel.TagsH256.tags79h256turboAlphaRO_bits
+#print axioms Introspection.Script.TwoLevel.TagsH256.tags79h256turbo_successProb_le_validPMax
+#print axioms Introspection.Script.TwoLevel.TagsH256.tags79h256turbo_epochRatioBound_B21
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_B21
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_bitcoin_B21
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_concrete_B21
+#print axioms Introspection.Script.TwoLevel.TagsH256.tags79h256turbo_ro_forgerBound
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_ro_B21
+#print axioms Introspection.Script.TwoLevel.TagsH256.tags87h256AlphaRO_bits
+#print axioms Introspection.Script.TwoLevel.TagsH256.tags87h256_successProb_le_validPMax
+#print axioms Introspection.Script.TwoLevel.TagsH256.tags87h256_ro_forgerBound
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags87h256_ro_B28

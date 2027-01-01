@@ -732,6 +732,123 @@ theorem star9_allkeys_tags79Turbo_secp
     _ ≤ 1 * tag79TurboAllKeysNum := Nat.mul_le_mul_right _ hA
     _ = tag79TurboAllKeysNum := one_mul _
 
+/-- RO-averaged per-gate uniform upper bound `u_ro(i)` for `tags-79-h256-turbo`. -/
+def tag79TurboAllKeysURO (i : Fin 9) : ℕ :=
+  let diA := tag87SlotDepth tag79TurboD i (.a i)
+  let uBase :=
+    4 * PQSB.Lmax (tag79TurboD i - 28) +
+    4 * PQSB.Lmax (tag79TurboD i - 40) +
+    (3 + 4 * PQSB.Lmax (diA - 40) +
+      255 * 2 * (16 * (PQSB.secpP - PQSB.secpQ) + 3 * PQSB.Lmax ((diA - 7) / 2))) +
+    255 +
+    ∑ j : Fin 9,
+      if j ≠ i ∧ tag87SlotDepth tag79TurboD i (.b j) ≤ 63 then
+        8 + 4 * PQSB.Lmax (tag87SlotDepth tag79TurboD i (.b j) - 40)
+      else 0
+  let eVne1 :=
+    exc1Secp (tag79TurboD i) +
+    ∑ j : Fin 9,
+      if j ≠ i ∧ tag87SlotDepth tag79TurboD i (.b j) ≤ 63 then
+        exc1Secp (tag87SlotDepth tag79TurboD i (.b j))
+      else 0
+  uBase * PQSB.secpQ + 255 * eVne1
+
+/-- RO-averaged per-gate `v = 1, x ∉ {±r}` pair upper bound `e_ro(i)` for `tags-79-h256-turbo`. -/
+def tag79TurboAllKeysERO (i : Fin 9) : ℕ :=
+  let diA := tag87SlotDepth tag79TurboD i (.a i)
+  exc1Secp (tag79TurboD i) + exc1Secp diA +
+  ∑ j : Fin 9,
+    if j ≠ i ∧ tag87SlotDepth tag79TurboD i (.b j) ≤ 63 then
+      exc1Secp (tag87SlotDepth tag79TurboD i (.b j))
+    else 0
+
+/-- RO-averaged 3-variable cross-key `A_j` (`j ≠ i`) numerator for `tags-79-h256-turbo` peeled on
+gate `g0 = 8`. -/
+def tag79TurboAllKeysTRO : ℕ :=
+  ∑ i : Fin 9, ∑ j : Fin 9,
+    if j ≠ i then
+      let d := tag87SlotDepth tag79TurboD i (.a j)
+      let base := 16 * PQSB.Lmax (d - 28) + 16 * PQSB.Lmax (d - 40) + genOtherSecp d
+      if i = tag79TurboAllKeysPerm 0 ∨ j = tag79TurboAllKeysPerm 0 then base * PQSB.secpQ ^ 17
+      else base * tag79TurboAllKeysURO (tag79TurboAllKeysPerm 0) * PQSB.secpQ ^ 15
+    else 0
+
+/-- Total RO-averaged unconditional all-18-key numerator for `tags-79-h256-turbo` (divided by
+`secpQ^19` after cancelling `(secpQ^255)^9`). -/
+def tag79TurboAllKeysRONum : ℕ :=
+  PQSB.secpQ * (∏ i : Fin 9, tag79TurboAllKeysURO i) +
+  (∑ k : Fin 9,
+    (∏ m : Fin 9, if m < k then tag79TurboAllKeysURO (tag79TurboAllKeysPerm m) else 1) *
+    tag79TurboAllKeysERO (tag79TurboAllKeysPerm k) * PQSB.secpQ ^ (17 - 2 * k.val)) +
+  tag79TurboAllKeysTRO
+
+set_option maxRecDepth 200000 in
+omit [Fact PQSB.secpQ.Prime] in
+/-- Kernel-checked scaled bound for `tags-79-h256-turbo` RO-averaged all-18-key numerator:
+`tag79TurboAllKeysRONum / secpQ^19 < 2148375030 / 2^110 ≈ 2^(-78.999401)`. -/
+theorem tag79TurboAllKeysRO_scaled :
+    tag79TurboAllKeysRONum * 2 ^ 110 < 2148375030 * PQSB.secpQ ^ 19 := by decide +kernel
+
+set_option maxRecDepth 200000 in
+omit [Fact PQSB.secpQ.Prime] in
+/-- Kernel-checked bit-security certificates for `tags-79-h256-turbo` RO-averaged bound:
+`< 2^(-78.999)` (`α^1000 * 2^78999 < 1`) and `< 2^(-78.9994)` (`α^10000 * 2^789994 < 1`). -/
+theorem tag79TurboAllKeysRO_target_78 :
+    2148375030 ^ 1000 * 2 ^ 78999 < (2 ^ 110) ^ 1000 ∧
+    2148375030 ^ 10000 * 2 ^ 789994 < (2 ^ 110) ^ 10000 := by decide +kernel
+
+omit [Fact PQSB.secpQ.Prime] in
+theorem tag79TurboAllKeysRO_ratio_lt :
+    ((tag79TurboAllKeysRONum : ℚ) / (PQSB.secpQ : ℚ) ^ 19) ^ 1000 * 2 ^ 78999 < 1 ∧
+    ((tag79TurboAllKeysRONum : ℚ) / (PQSB.secpQ : ℚ) ^ 19) ^ 10000 * 2 ^ 789994 < 1 := by
+  have hD : 0 < PQSB.secpQ ^ 19 := pow_pos PQSB.secpQ_pos 19
+  have hcast : ((PQSB.secpQ ^ 19 : ℕ) : ℚ) = (PQSB.secpQ : ℚ) ^ 19 := by push_cast; rfl
+  rw [← hcast]
+  exact ⟨ratio_pow_lt_one_of_scaled hD (by decide) tag79TurboAllKeysRO_scaled tag79TurboAllKeysRO_target_78.1,
+         ratio_pow_lt_one_of_scaled hD (by decide) tag79TurboAllKeysRO_scaled tag79TurboAllKeysRO_target_78.2⟩
+
+open scoped Classical in
+/-- **RO-averaged unconditional all-18-key secp256k1 density bound for `tags-79-h256-turbo`**
+(NO `hdiff` hypothesis): tightens `2^(-78.854)` to `< 2^(-78.9994)` on the exact unchanged
+shipped script. -/
+theorem star9_allkeys_tags79Turbo_ro_secp
+    (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
+    (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (s : Fin 84 → ZMod PQSB.secpQ)
+    (hs_dist : ∀ a b : Fin 84, a ≠ b → s a ≠ s b ∧ s a ≠ -s b)
+    (yHub : Fin 256 → ZMod PQSB.secpQ)
+    (G Tg : Finset (Fin 84)) (hA : PQSB.tag87ArrangementCount 84 G Tg ≤ 1) :
+    (univ.filter (Star87AllKeysROEvent C tag79TurboD s yHub G Tg)).card
+      ≤ tag79TurboAllKeysRONum * (PQSB.secpQ ^ 255) ^ 9 := by
+  have hfr := C.fiber_r PQSB.secpQ_ne_two (by rw [hc, hr]; exact PQSB.secpR_ge.1)
+  have hneg : C.c ≤ (-C.r).val := by rw [hc, PQSB.neg_r_val C hr]; exact PQSB.secpR_ge.2
+  have hqle : PQSB.secpQ ≤ 2 ^ 256 := PQSB.secpQ_range.2.le
+  have hcq : PQSB.secpP - PQSB.secpQ ≤ PQSB.secpQ := by decide +kernel
+  have he28 : ∀ d : ℕ, d - 7 - derLen C.r.val = d - 28 := fun d => by
+    rw [hr, PQSB.derLen_secpR]; omega
+  have he40 : ∀ d : ℕ, d - 7 - derLen (-C.r).val = d - 40 := fun d => by
+    rw [PQSB.neg_r_val C hr, PQSB.derLen_secpQ_sub_secpR]; omega
+  have hKD : ∀ d : ℕ, PQSB.KD PQSB.secpQ d = PQSB.KDc PQSB.secpQ d := fun d =>
+    PQSB.KD_eq_KDc hqle d
+  have hJD : ∀ d : ℕ, PQSB.JD PQSB.secpQ (PQSB.secpP - PQSB.secpQ) d =
+      PQSB.JDc PQSB.secpQ (PQSB.secpP - PQSB.secpQ) d :=
+    fun d => PQSB.JD_eq_JDc hqle hcq d
+  have hD59 : ∀ i : Fin 9, tag79TurboD i ≤ 59 := by intro i; fin_cases i <;> decide
+  have hL : ∀ i : Fin 9, 2 * PQSB.Lmax (tag79TurboD i - 7 - derLen C.r.val) < PQSB.secpQ := by
+    intro i; rw [he28]; exact PQSB.two_Lmax_lt_secpQ (hD59 i)
+  have h1 := star9_allkeys_ro_gen C PQSB.secpQ_ne_two hfr hneg tag79TurboD hL tag79TurboAllKeysPerm
+    s hs_dist yHub G Tg
+  have hU_eq : ∀ i, star9AllKeysUROGen C tag79TurboD i = tag79TurboAllKeysURO i := fun i => by
+    simp only [star9AllKeysUROGen, tag79TurboAllKeysURO, exc1Secp, he28, he40, hc, hKD, hJD]
+  have hE_eq : ∀ i, star9AllKeysEROGen C tag79TurboD i = tag79TurboAllKeysERO i := fun i => by
+    simp only [star9AllKeysEROGen, tag79TurboAllKeysERO, exc1Secp, hc, hKD, hJD]
+  have hT_eq : star9AllKeysTROGen C tag79TurboD (tag79TurboAllKeysPerm 0) = tag79TurboAllKeysTRO := by
+    simp only [star9AllKeysTROGen, tag79TurboAllKeysTRO, genOtherSecp, he28, he40, hc, hKD, hJD, hU_eq]
+  simp only [hU_eq, hE_eq, hT_eq] at h1
+  calc _ ≤ PQSB.tag87ArrangementCount 84 G Tg * (tag79TurboAllKeysRONum * (PQSB.secpQ ^ 255) ^ 9) := h1
+    _ ≤ 1 * (tag79TurboAllKeysRONum * (PQSB.secpQ ^ 255) ^ 9) := Nat.mul_le_mul_right _ hA
+    _ = tag79TurboAllKeysRONum * (PQSB.secpQ ^ 255) ^ 9 := one_mul _
+
 end AllKeysSecp79Turbo
 
 /-! ## Section 2b: `tags-87-h256` All-18-Key & Matched-Key Secp256k1 Bounds -/
@@ -893,6 +1010,123 @@ theorem star9_allkeys_tags87H256_secp
   calc _ ≤ PQSB.tag87ArrangementCount 84 G Tg * tag87H256AllKeysNum := h1
     _ ≤ 1 * tag87H256AllKeysNum := Nat.mul_le_mul_right _ hA
     _ = tag87H256AllKeysNum := one_mul _
+
+/-- RO-averaged per-gate uniform upper bound `u_ro(i)` for `tags-87-h256`. -/
+def tag87H256AllKeysURO (i : Fin 9) : ℕ :=
+  let diA := tag87SlotDepth tag87H256D i (.a i)
+  let uBase :=
+    4 * PQSB.Lmax (tag87H256D i - 28) +
+    4 * PQSB.Lmax (tag87H256D i - 40) +
+    (3 + 4 * PQSB.Lmax (diA - 40) +
+      255 * 2 * (16 * (PQSB.secpP - PQSB.secpQ) + 3 * PQSB.Lmax ((diA - 7) / 2))) +
+    255 +
+    ∑ j : Fin 9,
+      if j ≠ i ∧ tag87SlotDepth tag87H256D i (.b j) ≤ 63 then
+        8 + 4 * PQSB.Lmax (tag87SlotDepth tag87H256D i (.b j) - 40)
+      else 0
+  let eVne1 :=
+    exc1Secp (tag87H256D i) +
+    ∑ j : Fin 9,
+      if j ≠ i ∧ tag87SlotDepth tag87H256D i (.b j) ≤ 63 then
+        exc1Secp (tag87SlotDepth tag87H256D i (.b j))
+      else 0
+  uBase * PQSB.secpQ + 255 * eVne1
+
+/-- RO-averaged per-gate `v = 1, x ∉ {±r}` pair upper bound `e_ro(i)` for `tags-87-h256`. -/
+def tag87H256AllKeysERO (i : Fin 9) : ℕ :=
+  let diA := tag87SlotDepth tag87H256D i (.a i)
+  exc1Secp (tag87H256D i) + exc1Secp diA +
+  ∑ j : Fin 9,
+    if j ≠ i ∧ tag87SlotDepth tag87H256D i (.b j) ≤ 63 then
+      exc1Secp (tag87SlotDepth tag87H256D i (.b j))
+    else 0
+
+/-- RO-averaged 3-variable cross-key `A_j` (`j ≠ i`) numerator for `tags-87-h256` peeled on
+gate `g0 = 8`. -/
+def tag87H256AllKeysTRO : ℕ :=
+  ∑ i : Fin 9, ∑ j : Fin 9,
+    if j ≠ i then
+      let d := tag87SlotDepth tag87H256D i (.a j)
+      let base := 16 * PQSB.Lmax (d - 28) + 16 * PQSB.Lmax (d - 40) + genOtherSecp d
+      if i = tag87H256AllKeysPerm 0 ∨ j = tag87H256AllKeysPerm 0 then base * PQSB.secpQ ^ 17
+      else base * tag87H256AllKeysURO (tag87H256AllKeysPerm 0) * PQSB.secpQ ^ 15
+    else 0
+
+/-- Total RO-averaged unconditional all-18-key numerator for `tags-87-h256` (divided by `secpQ^19`
+after cancelling `(secpQ^255)^9`). -/
+def tag87H256AllKeysRONum : ℕ :=
+  PQSB.secpQ * (∏ i : Fin 9, tag87H256AllKeysURO i) +
+  (∑ k : Fin 9,
+    (∏ m : Fin 9, if m < k then tag87H256AllKeysURO (tag87H256AllKeysPerm m) else 1) *
+    tag87H256AllKeysERO (tag87H256AllKeysPerm k) * PQSB.secpQ ^ (17 - 2 * k.val)) +
+  tag87H256AllKeysTRO
+
+set_option maxRecDepth 200000 in
+omit [Fact PQSB.secpQ.Prime] in
+/-- Kernel-checked scaled bound for `tags-87-h256` RO-averaged all-18-key numerator:
+`tag87H256AllKeysRONum / secpQ^19 < 8392345 / 2^110 ≈ 2^(-86.999357)`. -/
+theorem tag87H256AllKeysRO_scaled :
+    tag87H256AllKeysRONum * 2 ^ 110 < 8392345 * PQSB.secpQ ^ 19 := by decide +kernel
+
+set_option maxRecDepth 200000 in
+omit [Fact PQSB.secpQ.Prime] in
+/-- Kernel-checked bit-security certificates for `tags-87-h256` RO-averaged bound:
+`< 2^(-86.999)` (`α^1000 * 2^86999 < 1`) and `< 2^(-86.9993)` (`α^10000 * 2^869993 < 1`). -/
+theorem tag87H256AllKeysRO_target_86 :
+    8392345 ^ 1000 * 2 ^ 86999 < (2 ^ 110) ^ 1000 ∧
+    8392345 ^ 10000 * 2 ^ 869993 < (2 ^ 110) ^ 10000 := by decide +kernel
+
+omit [Fact PQSB.secpQ.Prime] in
+theorem tag87H256AllKeysRO_ratio_lt :
+    ((tag87H256AllKeysRONum : ℚ) / (PQSB.secpQ : ℚ) ^ 19) ^ 1000 * 2 ^ 86999 < 1 ∧
+    ((tag87H256AllKeysRONum : ℚ) / (PQSB.secpQ : ℚ) ^ 19) ^ 10000 * 2 ^ 869993 < 1 := by
+  have hD : 0 < PQSB.secpQ ^ 19 := pow_pos PQSB.secpQ_pos 19
+  have hcast : ((PQSB.secpQ ^ 19 : ℕ) : ℚ) = (PQSB.secpQ : ℚ) ^ 19 := by push_cast; rfl
+  rw [← hcast]
+  exact ⟨ratio_pow_lt_one_of_scaled hD (by decide) tag87H256AllKeysRO_scaled tag87H256AllKeysRO_target_86.1,
+         ratio_pow_lt_one_of_scaled hD (by decide) tag87H256AllKeysRO_scaled tag87H256AllKeysRO_target_86.2⟩
+
+open scoped Classical in
+/-- **RO-averaged unconditional all-18-key secp256k1 density bound for `tags-87-h256`**
+(NO `hdiff` hypothesis): tightens `2^(-86.843)` to `< 2^(-86.9993)` on the exact unchanged
+shipped script. -/
+theorem star9_allkeys_tags87H256_ro_secp
+    (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
+    (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (s : Fin 84 → ZMod PQSB.secpQ)
+    (hs_dist : ∀ a b : Fin 84, a ≠ b → s a ≠ s b ∧ s a ≠ -s b)
+    (yHub : Fin 256 → ZMod PQSB.secpQ)
+    (G Tg : Finset (Fin 84)) (hA : PQSB.tag87ArrangementCount 84 G Tg ≤ 1) :
+    (univ.filter (Star87AllKeysROEvent C tag87H256D s yHub G Tg)).card
+      ≤ tag87H256AllKeysRONum * (PQSB.secpQ ^ 255) ^ 9 := by
+  have hfr := C.fiber_r PQSB.secpQ_ne_two (by rw [hc, hr]; exact PQSB.secpR_ge.1)
+  have hneg : C.c ≤ (-C.r).val := by rw [hc, PQSB.neg_r_val C hr]; exact PQSB.secpR_ge.2
+  have hqle : PQSB.secpQ ≤ 2 ^ 256 := PQSB.secpQ_range.2.le
+  have hcq : PQSB.secpP - PQSB.secpQ ≤ PQSB.secpQ := by decide +kernel
+  have he28 : ∀ d : ℕ, d - 7 - derLen C.r.val = d - 28 := fun d => by
+    rw [hr, PQSB.derLen_secpR]; omega
+  have he40 : ∀ d : ℕ, d - 7 - derLen (-C.r).val = d - 40 := fun d => by
+    rw [PQSB.neg_r_val C hr, PQSB.derLen_secpQ_sub_secpR]; omega
+  have hKD : ∀ d : ℕ, PQSB.KD PQSB.secpQ d = PQSB.KDc PQSB.secpQ d := fun d =>
+    PQSB.KD_eq_KDc hqle d
+  have hJD : ∀ d : ℕ, PQSB.JD PQSB.secpQ (PQSB.secpP - PQSB.secpQ) d =
+      PQSB.JDc PQSB.secpQ (PQSB.secpP - PQSB.secpQ) d :=
+    fun d => PQSB.JD_eq_JDc hqle hcq d
+  have hD59 : ∀ i : Fin 9, tag87H256D i ≤ 59 := by intro i; fin_cases i <;> decide
+  have hL : ∀ i : Fin 9, 2 * PQSB.Lmax (tag87H256D i - 7 - derLen C.r.val) < PQSB.secpQ := by
+    intro i; rw [he28]; exact PQSB.two_Lmax_lt_secpQ (hD59 i)
+  have h1 := star9_allkeys_ro_gen C PQSB.secpQ_ne_two hfr hneg tag87H256D hL tag87H256AllKeysPerm
+    s hs_dist yHub G Tg
+  have hU_eq : ∀ i, star9AllKeysUROGen C tag87H256D i = tag87H256AllKeysURO i := fun i => by
+    simp only [star9AllKeysUROGen, tag87H256AllKeysURO, exc1Secp, he28, he40, hc, hKD, hJD]
+  have hE_eq : ∀ i, star9AllKeysEROGen C tag87H256D i = tag87H256AllKeysERO i := fun i => by
+    simp only [star9AllKeysEROGen, tag87H256AllKeysERO, exc1Secp, hc, hKD, hJD]
+  have hT_eq : star9AllKeysTROGen C tag87H256D (tag87H256AllKeysPerm 0) = tag87H256AllKeysTRO := by
+    simp only [star9AllKeysTROGen, tag87H256AllKeysTRO, genOtherSecp, he28, he40, hc, hKD, hJD, hU_eq]
+  simp only [hU_eq, hE_eq, hT_eq] at h1
+  calc _ ≤ PQSB.tag87ArrangementCount 84 G Tg * (tag87H256AllKeysRONum * (PQSB.secpQ ^ 255) ^ 9) := h1
+    _ ≤ 1 * (tag87H256AllKeysRONum * (PQSB.secpQ ^ 255) ^ 9) := Nat.mul_le_mul_right _ hA
+    _ = tag87H256AllKeysRONum * (PQSB.secpQ ^ 255) ^ 9 := one_mul _
 
 end AllKeysSecp87H256
 
@@ -1495,7 +1729,96 @@ theorem tags87H256_forgery_87_of_context_of_pick (hpick : TagH256PickSound)
   exact ratio_pow_lt_of_card_le10_h256 ((Finset.card_le_card hsub).trans hcnt)
     tag87H256AllKeys_target_86.1
 
+/-! ### RO-averaged unconditional script-level density bounds (`< 2^(-78.999)` & `< 2^(-86.999)`) -/
+
 end SecpH256
+
+/-- RO-averaged binding-run event on `(z, yGate)` for `tagH256Script` (NO `hdiff` hypothesis). -/
+def TagH256ROBindingRun {q : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod q) E]
+    (C : CurveData q E)
+    (coms : Fin 84 → ByteArray) (pub pad : ByteArray) (limits : Fin 9 → ℕ)
+    (G Tg : Finset (Fin 84)) (sPool : Fin 84 → ZMod q)
+    (yHub : Fin 256 → ZMod q)
+    (p : (Fin 10 → ZMod q) × (Fin 9 → Fin 256 → ZMod q)) : Prop :=
+  TagH256BindingRun C coms pub pad limits G Tg sPool yHub p.2 p.1
+
+open scoped Classical in
+theorem tagH256_ro_event_subset_of_binding {q : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E]
+    [Module (ZMod q) E] (hpick : TagH256PickSound)
+    (C : CurveData q E)
+    (coms : Fin 84 → ByteArray) (pub pad : ByteArray) (limits : Fin 9 → ℕ)
+    (hc : ∀ j, (coms j).size = 32) (hpub : pub.size ≤ MAX_PUSH)
+    (hpad : pad.size ≤ MAX_PUSH) (hlim : Tag87LimitsValid limits)
+    (hdz : ∀ i : Fin 9, tag87GateDeadZoneHits limits i = 0)
+    (G Tg : Finset (Fin 84)) (hGcard : G.card = 9)
+    (sPool : Fin 84 → ZMod q)
+    (yHub : Fin 256 → ZMod q) :
+    (Finset.univ.filter (TagH256ROBindingRun C coms pub pad limits G Tg sPool yHub)) ⊆
+      Finset.univ.filter (Star87AllKeysROEvent C limits sPool yHub G Tg) := by
+  intro p hp
+  rw [Finset.mem_filter] at hp ⊢
+  have h1 := tagH256_accept_event_subset_of_binding hpick C coms pub pad limits
+    hc hpub hpad hlim hdz G Tg hGcard sPool yHub p.2
+  have hmem := h1 (Finset.mem_filter.mpr ⟨Finset.mem_univ _, hp.2⟩)
+  exact ⟨Finset.mem_univ _, (Finset.mem_filter.mp hmem).2⟩
+
+section SecpH256RO
+
+variable [Fact PQSB.secpQ.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod PQSB.secpQ) E]
+
+open scoped Classical in
+/-- **RO-averaged unconditional script-level density bound for `tags-79-h256-turbo`**
+(ALL 18 pubkeys, ALL 256 sighash bytes, ZERO `hdiff` hypothesis): `α < 2^(-78.9994)`
+(`α^1000 * 2^78999 < 1` and `α^10000 * 2^789994 < 1`). -/
+theorem tags79H256Turbo_forgery_ro_of_pick (hpick : TagH256PickSound)
+    (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
+    (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (coms : Fin 84 → ByteArray) (pub pad : ByteArray)
+    (hcoms : ∀ j, (coms j).size = 32) (hpub : pub.size ≤ MAX_PUSH) (hpad : pad.size ≤ MAX_PUSH)
+    (G Tg : Finset (Fin 84)) (hGcard : G.card = 9)
+    (hA : PQSB.tag87ArrangementCount 84 G Tg ≤ 1)
+    (sPool : Fin 84 → ZMod PQSB.secpQ)
+    (hs_dist : ∀ a b : Fin 84, a ≠ b → sPool a ≠ sPool b ∧ sPool a ≠ -sPool b)
+    (yHub : Fin 256 → ZMod PQSB.secpQ) :
+    let α : ℚ := ((Finset.univ.filter (TagH256ROBindingRun C coms pub pad tag79TurboD
+        G Tg sPool yHub)).card : ℚ) /
+      ((PQSB.secpQ : ℚ) ^ 10 * ((PQSB.secpQ : ℚ) ^ 256) ^ 9)
+    α ^ 1000 * 2 ^ 78999 < 1 ∧ α ^ 10000 * 2 ^ 789994 < 1 := by
+  have hsub := tagH256_ro_event_subset_of_binding hpick C coms pub pad tag79TurboD
+    hcoms hpub hpad tag79TurboD_limitsValid tag79TurboD_deadZone_zero_hits
+    G Tg hGcard sPool yHub
+  have hcnt := star9_allkeys_tags79Turbo_ro_secp C hr hc sPool hs_dist yHub G Tg hA
+  have hle := (Finset.card_le_card hsub).trans hcnt
+  exact ⟨ratio_pow_lt_of_card_le_ro9 (by decide) hle tag79TurboAllKeysRO_ratio_lt.1,
+         ratio_pow_lt_of_card_le_ro9 (by decide) hle tag79TurboAllKeysRO_ratio_lt.2⟩
+
+open scoped Classical in
+/-- **RO-averaged unconditional script-level density bound for `tags-87-h256`**
+(ALL 18 pubkeys, ALL 256 sighash bytes, ZERO `hdiff` hypothesis): `α < 2^(-86.9993)`
+(`α^1000 * 2^86999 < 1` and `α^10000 * 2^869993 < 1`). -/
+theorem tags87H256_forgery_87_ro_of_pick (hpick : TagH256PickSound)
+    (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
+    (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (coms : Fin 84 → ByteArray) (pub pad : ByteArray)
+    (hcoms : ∀ j, (coms j).size = 32) (hpub : pub.size ≤ MAX_PUSH) (hpad : pad.size ≤ MAX_PUSH)
+    (G Tg : Finset (Fin 84)) (hGcard : G.card = 9)
+    (hA : PQSB.tag87ArrangementCount 84 G Tg ≤ 1)
+    (sPool : Fin 84 → ZMod PQSB.secpQ)
+    (hs_dist : ∀ a b : Fin 84, a ≠ b → sPool a ≠ sPool b ∧ sPool a ≠ -sPool b)
+    (yHub : Fin 256 → ZMod PQSB.secpQ) :
+    let α : ℚ := ((Finset.univ.filter (TagH256ROBindingRun C coms pub pad tag87H256D
+        G Tg sPool yHub)).card : ℚ) /
+      ((PQSB.secpQ : ℚ) ^ 10 * ((PQSB.secpQ : ℚ) ^ 256) ^ 9)
+    α ^ 1000 * 2 ^ 86999 < 1 ∧ α ^ 10000 * 2 ^ 869993 < 1 := by
+  have hsub := tagH256_ro_event_subset_of_binding hpick C coms pub pad tag87H256D
+    hcoms hpub hpad tag87H256D_limitsValid tag87H256D_deadZone_zero_hits
+    G Tg hGcard sPool yHub
+  have hcnt := star9_allkeys_tags87H256_ro_secp C hr hc sPool hs_dist yHub G Tg hA
+  have hle := (Finset.card_le_card hsub).trans hcnt
+  exact ⟨ratio_pow_lt_of_card_le_ro9 (by decide) hle tag87H256AllKeysRO_ratio_lt.1,
+         ratio_pow_lt_of_card_le_ro9 (by decide) hle tag87H256AllKeysRO_ratio_lt.2⟩
+
+end SecpH256RO
 
 /-! ## Section 5: Explicit `BadHashOpeningH256` (`OP_HASH256` / `OP_SHA256`) -/
 

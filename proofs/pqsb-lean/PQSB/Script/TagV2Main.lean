@@ -282,6 +282,34 @@ theorem tags80v2_forgery_80_of_context
     hs hb0 hb1 hpub hpad bHonest esH tsH haccH hpriv hA sGlobal hs_dist yHub yGate hdiff
     opsOf digOf decOf hspec hz hyHub hyGate Bad hbad
 
+open scoped Classical in
+/-- **RO-averaged top-level script security theorem for `tags-80-v2`** (ALL 16 pubkeys,
+ALL 256 sighash bytes, BOTH dual-bank branches, ZERO `hdiff` hypothesis):
+`α < 2^(-79.9988)` (`α^1000 * 2^79998 < 1` and `α^10000 * 2^799988 < 1`). -/
+theorem tags80v2_forgery_80_ro_script
+    (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
+    (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (shared : Fin 73 → ByteArray) (bank0 bank1 : Fin 41 → ByteArray)
+    (pub pad : ByteArray)
+    (hs : ∀ j, (shared j).size = 20) (hb0 : ∀ j, (bank0 j).size = 20)
+    (hb1 : ∀ j, (bank1 j).size = 20) (hpub : pub.size ≤ MAX_PUSH)
+    (hpad : pad.size ≤ MAX_PUSH)
+    (bHonest : Bool) (esH : Fin 8 → Fin 114) (tsH : Fin 4 → Fin 114)
+    (haccH : PQSB.TagV2Accepts 114 esH tsH)
+    (hpriv : PQSB.hasPrivate 73 (Finset.univ.image esH) (Finset.univ.image tsH))
+    (hA : PQSB.tagV2ArrangementCount 114 (Finset.univ.image esH) (Finset.univ.image tsH) ≤ 1)
+    (sGlobal : PQSB.BankEntry 73 41 → ZMod PQSB.secpQ)
+    (hs_dist : ∀ a b : Fin 114, a ≠ b →
+      sGlobal (PQSB.bankEmbed bHonest a) ≠ sGlobal (PQSB.bankEmbed bHonest b) ∧
+      sGlobal (PQSB.bankEmbed bHonest a) ≠ -sGlobal (PQSB.bankEmbed bHonest b))
+    (yHub : Fin 256 → ZMod PQSB.secpQ) :
+    let α : ℚ := ((Finset.univ.filter (TagV2ROBindingRun C shared bank0 bank1 pub pad tagV2D80
+        bHonest (Finset.univ.image esH) (Finset.univ.image tsH) sGlobal yHub)).card : ℚ) /
+      ((PQSB.secpQ : ℚ) ^ 9 * ((PQSB.secpQ : ℚ) ^ 256) ^ 8)
+    α ^ 1000 * 2 ^ 79998 < 1 ∧ α ^ 10000 * 2 ^ 799988 < 1 :=
+  tagV2_forgery_80_ro_script tagV2_pick_sound C hr hc shared bank0 bank1 pub pad
+    hs hb0 hb1 hpub hpad bHonest esH tsH haccH hpriv hA sGlobal hs_dist yHub
+
 end Secp80V2Main
 
 /-! ## Dual-Branch Assembly Completeness (`OP_IF` & `OP_ELSE`) -/

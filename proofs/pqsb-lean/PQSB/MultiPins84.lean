@@ -1596,4 +1596,168 @@ theorem multiPins84_raw_nonce_counts_87H256 :
   rw [multiPins84RawThetaNum_87H256_eq]
   exact multiPins84_raw_nonce_counts
 
+
+/-! ### Exact combinatorial valid-tuple count for `N = 84, H = 9, g = 5`
+
+For the single-bank `tags-87` / `tags-87-h256` / `tags-79-h256-turbo` schedule
+`[P2(0,1), F3sf(2,3,4), F21(5,6,7), F1(8)]`, `tag87PoolRunDepth_of_tag87PoolRun` uniquely recovers
+the opening 9-tuple `es` from the witness depths `(j1, j0, j4, j3, j2, j7, j6, j5, j8)`, which
+factor into 6 independent depth constraints:
+- `(j1 < 84, j0 < 83)` with `absDiff (j0 + 2) (j1 + 3) < 71`: `6,801`
+- `(j4 < 82, j3 < 81)` with `2 ≤ absDiff (j3 + 5) (j4 + 6) < 81`: `6,399`
+- `j2 < 69`: `69`
+- `j7 < 72`: `72`
+- `(j6 < 77, j5 < 76)` with `2 ≤ absDiff (j5 + 5) (j6 + 6) < 75`: `5,621`
+- `j8 < 74`: `74`
+Product: `89,931,487,571,191,728` (`67.3193%` of `(84)_9 = 133,589,476,546,606,080`). -/
+
+section ExactValidCounts
+
+/-- Exact combinatorial valid-tuple count for `N = 84, H = 9, g = 5`:
+`6,801 × 6,399 × 69 × 72 × 5,621 × 74 = 89,931,487,571,191,728` (`67.3193%` of `(84)_9`). -/
+def multiPins84ValidTuples : ℕ :=
+  absDiffPairCountZero 84 83 2 3 71 *
+  absDiffPairCountPos 82 81 5 6 2 81 *
+  69 * 72 *
+  absDiffPairCountPos 77 76 5 6 2 75 *
+  74
+
+/-- Kernel-checked exact values of each factor and `multiPins84ValidTuples ≤ multiPins84Tuples`. -/
+theorem multiPins84ValidTuples_value :
+    absDiffPairCountZero 84 83 2 3 71 = 6801
+    ∧ absDiffPairCountPos 82 81 5 6 2 81 = 6399
+    ∧ absDiffPairCountPos 77 76 5 6 2 75 = 5621
+    ∧ multiPins84ValidTuples = 89931487571191728
+    ∧ multiPins84ValidTuples ≤ multiPins84Tuples := by decide +kernel
+
+/-- The set of opening 9-tuples `es : Fin 9 → Fin 84` accepted by `Tag87Accepts 84` for some
+5-tag vector `ts`. -/
+noncomputable def tag87ValidSet : Finset (Fin 9 → Fin 84) :=
+  (Set.toFinite {es : Fin 9 → Fin 84 | ∃ ts : Fin 5 → Fin 84, Tag87Accepts 84 es ts}).toFinset
+
+theorem mem_tag87ValidSet {es : Fin 9 → Fin 84} :
+    es ∈ tag87ValidSet ↔ ∃ ts : Fin 5 → Fin 84, Tag87Accepts 84 es ts := by
+  simp [tag87ValidSet]
+
+set_option linter.constructorNameAsVariable false in
+open scoped Classical in
+/-- **Exact combinatorial bound on `tag87ValidSet`:** at most `89,931,487,571,191,728`
+(`67.3193%` of `(84)_9`) ordered 9-tuples admit a valid `tags-87` / `tags-87-h256` /
+`tags-79-h256-turbo` tag vector. -/
+theorem card_tag87ValidSet_le : tag87ValidSet.card ≤ multiPins84ValidTuples := by
+  let S01 : Finset (Fin 84 × Fin 83) :=
+    univ.filter fun p => absDiff (p.2.val + 2) (p.1.val + 3) < 71
+  let S34 : Finset (Fin 82 × Fin 81) :=
+    univ.filter fun p => 2 ≤ absDiff (p.2.val + 5) (p.1.val + 6) ∧
+      absDiff (p.2.val + 5) (p.1.val + 6) < 81
+  let S2 : Finset (Fin 69) := univ
+  let S7 : Finset (Fin 72) := univ
+  let S56 : Finset (Fin 77 × Fin 76) :=
+    univ.filter fun p => 2 ≤ absDiff (p.2.val + 5) (p.1.val + 6) ∧
+      absDiff (p.2.val + 5) (p.1.val + 6) < 75
+  let S8 : Finset (Fin 74) := univ
+  have hS01 : S01.card = absDiffPairCountZero 84 83 2 3 71 :=
+    card_absDiff_pairs_zero (by omega) (by omega)
+  have hS34 : S34.card = absDiffPairCountPos 82 81 5 6 2 81 :=
+    card_absDiff_pairs_pos (by omega) (by omega) (by omega)
+  have hS2 : S2.card = 69 := by simp [S2]
+  have hS7 : S7.card = 72 := by simp [S7]
+  have hS56 : S56.card = absDiffPairCountPos 77 76 5 6 2 75 :=
+    card_absDiff_pairs_pos (by omega) (by omega) (by omega)
+  have hS8 : S8.card = 74 := by simp [S8]
+  have hP0 : (S01 ×ˢ S34 ×ˢ S2 ×ˢ S7 ×ˢ S56 ×ˢ S8).card = multiPins84ValidTuples := by
+    simp only [card_product, hS01, hS34, hS2, hS7, hS56, hS8, multiPins84ValidTuples, mul_assoc]
+  obtain ⟨P, hP_card, hP_mem⟩ :
+      ∃ P : Finset ((Fin 84 × Fin 83) × (Fin 82 × Fin 81) × Fin 69 × Fin 72 × (Fin 77 × Fin 76) × Fin 74),
+        P.card = multiPins84ValidTuples ∧
+        ∀ t, t ∈ P ↔
+          absDiff (t.1.2.val + 2) (t.1.1.val + 3) < 71 ∧
+          (2 ≤ absDiff (t.2.1.2.val + 5) (t.2.1.1.val + 6) ∧
+            absDiff (t.2.1.2.val + 5) (t.2.1.1.val + 6) < 81) ∧
+          (2 ≤ absDiff (t.2.2.2.2.1.2.val + 5) (t.2.2.2.2.1.1.val + 6) ∧
+            absDiff (t.2.2.2.2.1.2.val + 5) (t.2.2.2.2.1.1.val + 6) < 75) :=
+    ⟨S01 ×ˢ S34 ×ˢ S2 ×ˢ S7 ×ˢ S56 ×ˢ S8, hP0, fun t => by
+      simp only [S01, S34, S2, S7, S56, S8, mem_product, mem_filter, mem_univ, true_and, and_true]⟩
+  rw [← hP_card]
+  have hwit : ∀ es ∈ tag87ValidSet,
+      ∃ t ∈ P,
+        ∃ ts rest, tag87PoolRunDepth (List.finRange 84)
+          (tag87Numbers ![t.1.2.val, t.1.1.val, t.2.2.1.val, t.2.1.2.val, t.2.1.1.val,
+            t.2.2.2.2.1.2.val, t.2.2.2.2.1.1.val, t.2.2.2.1.val, t.2.2.2.2.2.val])
+          = some (es, ts, rest) := by
+    intro es hes
+    obtain ⟨ts, hacc⟩ := mem_tag87ValidSet.mp hes
+    obtain ⟨w, rest, hrun⟩ := tag87Accepts_iff.mp hacc
+    have hdepth := tag87PoolRunDepth_of_tag87PoolRun hrun
+    obtain ⟨j1, p1, j0, p2, j4, p3, j3, p4, j2, p5, rt0, p6, j7, p7, j6, p8, j5, p9,
+      rt1, p10, j8, p11, rt2, p12, rt3, p13, rt4,
+      h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, rfl, c0, c1, c2, c3, c4⟩ :=
+      tag87PoolRun_eq_some_iff.mp hrun
+    have l0 : (List.finRange 84).length = 84 := List.length_finRange
+    have := takeEntry_lt h1; have := takeEntry_lt h2; have := takeEntry_lt h3
+    have := takeEntry_lt h4; have := takeEntry_lt h5; have := takeEntry_lt h6
+    have := takeEntry_lt h7; have := takeEntry_lt h8; have := takeEntry_lt h9
+    have := takeEntry_lt h10; have := takeEntry_lt h11; have := takeEntry_lt h12
+    have := takeEntry_lt h13; have := takeEntry_lt h14
+    simp only [tag87Join0, tag87Join1, tag87Join2, tag87Join3, tag87Join4, tag87Numbers,
+      tag87Above, Matrix.cons_val_zero, Matrix.cons_val_one, Matrix.cons_val] at c0 c1 c2 c3 c4
+    rw [natAbs_sub_eq_absDiff] at c0 c2 c4
+    refine ⟨((⟨j1, by omega⟩, ⟨j0, by omega⟩),
+             (⟨j4, by omega⟩, ⟨j3, by omega⟩),
+             ⟨j2, by omega⟩, ⟨j7, by omega⟩,
+             (⟨j6, by omega⟩, ⟨j5, by omega⟩),
+             ⟨j8, by omega⟩), ?_, ts, rest, hdepth⟩
+    rw [hP_mem]
+    dsimp only
+    exact ⟨by omega, ⟨by omega, by omega⟩, ⟨by omega, by omega⟩⟩
+  let f : (Fin 9 → Fin 84) →
+      (Fin 84 × Fin 83) × (Fin 82 × Fin 81) × Fin 69 × Fin 72 × (Fin 77 × Fin 76) × Fin 74 :=
+    fun es => if h : es ∈ tag87ValidSet then (hwit es h).choose else
+      ((⟨0, by omega⟩, ⟨0, by omega⟩), (⟨0, by omega⟩, ⟨0, by omega⟩),
+       ⟨0, by omega⟩, ⟨0, by omega⟩, (⟨0, by omega⟩, ⟨0, by omega⟩), ⟨0, by omega⟩)
+  refine Finset.card_le_card_of_injOn f ?_ ?_
+  · intro es hes
+    have hes' : es ∈ tag87ValidSet := mem_coe.mp hes
+    dsimp only [f]
+    rw [dite_eq_left hes']
+    exact mem_coe.mpr (hwit es hes').choose_spec.1
+  · intro es1 h1 es2 h2 hfeq
+    have h1' : es1 ∈ tag87ValidSet := mem_coe.mp h1
+    have h2' : es2 ∈ tag87ValidSet := mem_coe.mp h2
+    dsimp only [f] at hfeq
+    rw [dite_eq_left h1', dite_eq_left h2'] at hfeq
+    obtain ⟨ts1, rest1, hd1⟩ := (hwit es1 h1').choose_spec.2
+    obtain ⟨ts2, rest2, hd2⟩ := (hwit es2 h2').choose_spec.2
+    rw [hfeq] at hd1
+    rw [hd1] at hd2
+    exact (Prod.mk.inj (Option.some.inj hd2)).1
+
+/-- Exact valid-tuple single-bank nonce numerator `multiPins84ValidTuples · ∏_i a_i` (times `q^9`),
+tightening `multiPins84RawThetaNum` by the exact combinatorial factor `67.3193%`. -/
+def multiPins84ValidThetaNum (D : Fin 9 → ℕ) : ℕ :=
+  multiPins84ValidTuples * ∏ i, 4 * (Lmax (D i - 28) - Lmax (D i - 29))
+
+theorem multiPins84ValidThetaNum_le_raw (D : Fin 9 → ℕ) :
+    multiPins84ValidThetaNum D ≤ multiPins84RawThetaNum D := by
+  unfold multiPins84ValidThetaNum multiPins84RawThetaNum
+  exact Nat.mul_le_mul_right _ multiPins84ValidTuples_value.2.2.2.2
+
+/-- Exact identity of the valid-tuple nonce numerator between `tags-87-h256` and `tags-87`. -/
+theorem multiPins84ValidThetaNum_87H256_eq :
+    multiPins84ValidThetaNum tags87H256D = multiPins84ValidThetaNum tags87D87 := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+/-- **Exact combinatorial valid-tuple per-challenge probability brackets** (`67.3193%` of raw):
+- `tags-87` / `tags-87-h256`: `2^(-30.732) < p_valid < 2^(-30.731)` (`≈ 5.61053 × 10⁻¹⁰`)
+- `tags-79-h256-turbo`: `2^(-22.732) < p_valid < 2^(-22.731)` (`≈ 1.43630 × 10⁻⁷`). -/
+theorem multiPins84_valid_nonce_counts :
+    (multiPins84ValidThetaNum tags87D87 ^ 1000 * 2 ^ 30731 < (secpQ ^ 9) ^ 1000
+      ∧ (secpQ ^ 9) ^ 1000 < multiPins84ValidThetaNum tags87D87 ^ 1000 * 2 ^ 30732)
+    ∧ (multiPins84ValidThetaNum tags79TurboD ^ 1000 * 2 ^ 22731 < (secpQ ^ 9) ^ 1000
+      ∧ (secpQ ^ 9) ^ 1000 < multiPins84ValidThetaNum tags79TurboD ^ 1000 * 2 ^ 22732) := by
+  decide +kernel
+
+end ExactValidCounts
+
 end PQSB

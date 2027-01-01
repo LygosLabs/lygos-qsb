@@ -20,8 +20,8 @@ A quantum vault is spent by grinding: the device tries transactions until one ha
 | Committed openings | 79 | 113 | 155 total (`73` shared + `41`/bank) | 84 (single-bank) | 84 (single-bank) | 84 (single-bank) |
 | What a spend reveals | 9 pos, 4 pins | 8 pos, 3 tags | 8 pos, 4 deferred tags | 9 pos, 5 deferred tags | 9 pos, 5 deferred tags | 9 pos, 5 deferred tags |
 | Average tries to spend | 2^31.79 | 2^27.46 | 2^25.31 | 2^31.37 (~2.77B) | **2^23.37 (~10.88M)** | 2^31.37 (~2.77B) |
-| Forgery bound (classical) | 2^-80.09 | 2^-79.999 | 2^-79.725 (all-16) / 2^-79.999 (matched) | 2^-82.183 (all-18) / 2^-86.994 (matched) | **2^-78.854 (all-18)** / 2^-78.994 (matched) | **2^-86.843 (all-18)** / 2^-86.850 (matched) |
-| Two-level epoch | 2^28 (`< 0.055` b) | 2^28 (`< 2.169` b) | 2^24 (`< 0.405` b) | 2^28 (`< 0.160` b) | **2^20 (`< 0.160` b)** | **2^28 (`< 0.160` b)** |
+| Forgery bound (classical) | 2^-80.09 | 2^-79.999 | **2^-79.9988 RO** (`2^-79.725` worst) | **2^-86.854 RO** (`2^-82.183` worst) | **2^-78.999 RO** (`2^-78.854` worst) | **2^-86.999 RO** (`2^-86.843` worst) |
+| Two-level epoch (`p_valid`) | 2^28 (`< 0.055` b) | 2^28 (`< 1.338` b) | 2^24 (`< 0.353` b) | 2^28 (`< 0.108` b) | **2^20 (`< 0.108` b) / 2^21 (`< 0.212` b)** | **2^28 (`< 0.108` b)** |
 
 **What's proved for `tags-79-h256-turbo` and `tags-87-h256`** (`proofs/pqsb-lean/PQSB/MultiPins84.lean`, `TwoLevelParams.lean`, `Script/TagsH256Certificates.lean`, `Script/TagH256*.lean`, and `proofs/introspection-lean/Introspection/Script/TwoLevel/TagsH256.lean`):
 
@@ -81,13 +81,13 @@ Changing the salt every `2^20`, `2^24`, or `2^28` tries instead of `2^32` costs 
 
 - **Same footing as Normal:** inside the model, 2× has every term Normal has. The one exception is the term for the simulated release, which is multiplied by a factor that depends on the lock and the epoch size:
 
-  | Lock | Shipping epoch | Proved upper bound (bits) | Comparison epoch |
+  | Lock | Shipping epoch | Proved upper bound (`p_valid`, bits) | Comparison epoch |
   |---|---|---|---|
-  | `tags-79-h256-turbo` | `2^20` | `1.117` (`< 0.160` bits) | `2^22`: `1.514` (`< 0.599` bits) |
-  | `tags-87-h256` | `2^28` | `1.117` (`< 0.160` bits) | `2^24`: `1.0071` (`< 0.011` bits) |
-  | `tags-80-v2` | `2^24` | `1.324` (`< 0.405` bits) | `2^28`: `9.4346` (`< 3.238` bits) |
-  | `tags-87` | `2^28` | `1.117` (`< 0.160` bits) | `2^24`: `1.0071` (`< 0.011` bits) |
-  | `tags-80` | `2^28` | `4.494` (`< 2.169` bits) | `2^32`: `71.05` (`< 6.151` bits) |
+  | `tags-79-h256-turbo` | `2^20` | `1.0772` (`< 0.108` bits) | `2^21`: `1.1582` (`< 0.212` b); `2^22`: `1.3314` (`< 0.413` b) |
+  | `tags-87-h256` | `2^28` | `1.0772` (`< 0.108` bits) | `2^24`: `1.0048` (`< 0.007` bits) |
+  | `tags-80-v2` | `2^24` | `1.2772` (`< 0.353` bits) | `2^28`: `8.179` (`< 3.032` bits) |
+  | `tags-87` | `2^28` | `1.0772` (`< 0.108` bits) | `2^24`: `1.0048` (`< 0.007` bits) |
+  | `tags-80` | `2^28` | `2.5264` (`< 1.338` bits) | `2^30`: `9.056` (`< 3.179` b); `2^32`: `36.22` (`< 5.179` b) |
   | `pins-80` | `2^28` | `1.04` (`< 0.055` bits) | `2^32`: `1.73` |
 
   This is why `tags-79-h256-turbo` uses `2^20`, `tags-80-v2` uses `2^24`, and the other SegWit locks use `2^28`. The forgery-density term doesn't change.

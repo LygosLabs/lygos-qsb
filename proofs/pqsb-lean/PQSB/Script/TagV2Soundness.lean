@@ -1761,6 +1761,108 @@ theorem tagV2_forgery_80_of_context (hpick : TagV2PickSound)
 
 end Secp80V2
 
+/-- RO-averaged binding-run event on `(z, yGate)` for fixed `yHub` (NO `hdiff` hypothesis). -/
+def TagV2ROBindingRun {q : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod q) E]
+    (C : CurveData q E)
+    (shared : Fin 73 → ByteArray) (bank0 bank1 : Fin 41 → ByteArray)
+    (pub pad : ByteArray) (limits : Fin 8 → ℕ)
+    (bHonest : Bool) (G Tg : Finset (Fin 114))
+    (sGlobal : PQSB.BankEntry 73 41 → ZMod q)
+    (yHub : Fin 256 → ZMod q)
+    (p : (Fin 9 → ZMod q) × (Fin 8 → Fin 256 → ZMod q)) : Prop :=
+  TagV2BindingRun C shared bank0 bank1 pub pad limits bHonest G Tg sGlobal yHub p.2 p.1
+
+open scoped Classical in
+theorem tagV2_ro_event_subset_of_binding {q : ℕ} [Fact q.Prime] {E : Type*} [AddCommGroup E]
+    [Module (ZMod q) E] (hpick : TagV2PickSound)
+    (C : CurveData q E)
+    (shared : Fin 73 → ByteArray) (bank0 bank1 : Fin 41 → ByteArray)
+    (pub pad : ByteArray) (limits : Fin 8 → ℕ)
+    (hs : ∀ j, (shared j).size = 20) (hb0 : ∀ j, (bank0 j).size = 20)
+    (hb1 : ∀ j, (bank1 j).size = 20) (hpub : pub.size ≤ MAX_PUSH)
+    (hpad : pad.size ≤ MAX_PUSH) (hlim : TagV2LimitsValid limits)
+    (hdz : ∀ (b : Bool) (i : Fin 8), tagV2GateDeadZoneHits limits b i = 0)
+    (bHonest : Bool) (esH : Fin 8 → Fin 114) (tsH : Fin 4 → Fin 114)
+    (haccH : PQSB.TagV2Accepts 114 esH tsH)
+    (hpriv : PQSB.hasPrivate 73 (Finset.univ.image esH) (Finset.univ.image tsH))
+    (sGlobal : PQSB.BankEntry 73 41 → ZMod q)
+    (yHub : Fin 256 → ZMod q) :
+    (Finset.univ.filter (TagV2ROBindingRun C shared bank0 bank1 pub pad limits bHonest
+        (Finset.univ.image esH) (Finset.univ.image tsH) sGlobal yHub)) ⊆
+      Finset.univ.filter (StarAllKeysROEvent C limits
+        (fun j => sGlobal (PQSB.bankEmbed bHonest j)) yHub
+        (Finset.univ.image esH) (Finset.univ.image tsH)) := by
+  intro p hp
+  rw [Finset.mem_filter] at hp ⊢
+  have h1 := tagV2_accept_event_subset_of_binding hpick C shared bank0 bank1 pub pad limits
+    hs hb0 hb1 hpub hpad hlim hdz bHonest esH tsH haccH hpriv sGlobal yHub p.2
+  have hmem := h1 (Finset.mem_filter.mpr ⟨Finset.mem_univ _, hp.2⟩)
+  exact ⟨Finset.mem_univ _, (Finset.mem_filter.mp hmem).2⟩
+
+private theorem ratio_pow_lt_of_card_le_ro8 {n B k e : ℕ} (_hk : 0 < k)
+    (hle : n ≤ B * (PQSB.secpQ ^ 255) ^ 8)
+    (hrat : ((B : ℚ) / (PQSB.secpQ : ℚ) ^ 17) ^ k * 2 ^ e < 1) :
+    ((n : ℚ) / ((PQSB.secpQ : ℚ) ^ 9 * ((PQSB.secpQ : ℚ) ^ 256) ^ 8)) ^ k * 2 ^ e < 1 := by
+  have hq : (0 : ℚ) < PQSB.secpQ := Nat.cast_pos.mpr PQSB.secpQ_pos
+  have hden : (PQSB.secpQ : ℚ) ^ 9 * ((PQSB.secpQ : ℚ) ^ 256) ^ 8 =
+      (PQSB.secpQ : ℚ) ^ 17 * ((PQSB.secpQ : ℚ) ^ 255) ^ 8 := by ring
+  have hleQ : (n : ℚ) ≤ (B : ℚ) * ((PQSB.secpQ : ℚ) ^ 255) ^ 8 := by exact_mod_cast hle
+  have hdiv : (n : ℚ) / ((PQSB.secpQ : ℚ) ^ 9 * ((PQSB.secpQ : ℚ) ^ 256) ^ 8) ≤
+      (B : ℚ) / (PQSB.secpQ : ℚ) ^ 17 := by
+    rw [hden]
+    have hpos : (0 : ℚ) < ((PQSB.secpQ : ℚ) ^ 255) ^ 8 := by positivity
+    calc (n : ℚ) / ((PQSB.secpQ : ℚ) ^ 17 * ((PQSB.secpQ : ℚ) ^ 255) ^ 8)
+        ≤ ((B : ℚ) * ((PQSB.secpQ : ℚ) ^ 255) ^ 8) /
+            ((PQSB.secpQ : ℚ) ^ 17 * ((PQSB.secpQ : ℚ) ^ 255) ^ 8) :=
+          div_le_div_of_nonneg_right hleQ (by positivity)
+      _ = (B : ℚ) / (PQSB.secpQ : ℚ) ^ 17 := by
+          rw [mul_div_mul_right _ _ hpos.ne']
+  have hpow : ((n : ℚ) / ((PQSB.secpQ : ℚ) ^ 9 * ((PQSB.secpQ : ℚ) ^ 256) ^ 8)) ^ k ≤
+      ((B : ℚ) / (PQSB.secpQ : ℚ) ^ 17) ^ k :=
+    pow_le_pow_left₀ (by positivity) hdiv k
+  exact lt_of_le_of_lt (mul_le_mul_of_nonneg_right hpow (by positivity)) hrat
+
+section Secp80V2RO
+
+variable [Fact PQSB.secpQ.Prime] {E : Type*} [AddCommGroup E] [Module (ZMod PQSB.secpQ) E]
+
+open scoped Classical in
+/-- **RO-averaged unconditional script-level density bound for `tags-80-v2`** (ALL 16 pubkeys,
+ALL 256 sighash bytes, BOTH dual-bank branches, ZERO `hdiff` hypothesis):
+averaging over `(z, yGate)` gives `α < 2^(-79.9988)` (`α^1000 * 2^79998 < 1` and
+`α^10000 * 2^799988 < 1`), tightening `2^(-79.725)` on the exact unchanged shipped script. -/
+theorem tagV2_forgery_80_ro_script (hpick : TagV2PickSound)
+    (C : CurveData PQSB.secpQ E) (hr : C.r.val = PQSB.secpR)
+    (hc : C.c = PQSB.secpP - PQSB.secpQ)
+    (shared : Fin 73 → ByteArray) (bank0 bank1 : Fin 41 → ByteArray)
+    (pub pad : ByteArray)
+    (hs : ∀ j, (shared j).size = 20) (hb0 : ∀ j, (bank0 j).size = 20)
+    (hb1 : ∀ j, (bank1 j).size = 20) (hpub : pub.size ≤ MAX_PUSH)
+    (hpad : pad.size ≤ MAX_PUSH)
+    (bHonest : Bool) (esH : Fin 8 → Fin 114) (tsH : Fin 4 → Fin 114)
+    (haccH : PQSB.TagV2Accepts 114 esH tsH)
+    (hpriv : PQSB.hasPrivate 73 (Finset.univ.image esH) (Finset.univ.image tsH))
+    (hA : PQSB.tagV2ArrangementCount 114 (Finset.univ.image esH) (Finset.univ.image tsH) ≤ 1)
+    (sGlobal : PQSB.BankEntry 73 41 → ZMod PQSB.secpQ)
+    (hs_dist : ∀ a b : Fin 114, a ≠ b →
+      sGlobal (PQSB.bankEmbed bHonest a) ≠ sGlobal (PQSB.bankEmbed bHonest b) ∧
+      sGlobal (PQSB.bankEmbed bHonest a) ≠ -sGlobal (PQSB.bankEmbed bHonest b))
+    (yHub : Fin 256 → ZMod PQSB.secpQ) :
+    let α : ℚ := ((Finset.univ.filter (TagV2ROBindingRun C shared bank0 bank1 pub pad tagV2D80
+        bHonest (Finset.univ.image esH) (Finset.univ.image tsH) sGlobal yHub)).card : ℚ) /
+      ((PQSB.secpQ : ℚ) ^ 9 * ((PQSB.secpQ : ℚ) ^ 256) ^ 8)
+    α ^ 1000 * 2 ^ 79998 < 1 ∧ α ^ 10000 * 2 ^ 799988 < 1 := by
+  have hsub := tagV2_ro_event_subset_of_binding hpick C shared bank0 bank1 pub pad tagV2D80
+    hs hb0 hb1 hpub hpad tagV2D80_limitsValid TagV2Certificates.tagV2D80_deadZone_zero_hits
+    bHonest esH tsH haccH hpriv sGlobal yHub
+  have hcnt := star_allkeys_tags80v2_ro_secp C hr hc (fun j => sGlobal (PQSB.bankEmbed bHonest j))
+    hs_dist yHub (Finset.univ.image esH) (Finset.univ.image tsH) hA
+  have hle := (Finset.card_le_card hsub).trans hcnt
+  exact ⟨ratio_pow_lt_of_card_le_ro8 (by decide) hle tagV2AllKeysRO_ratio_lt.1,
+         ratio_pow_lt_of_card_le_ro8 (by decide) hle tagV2AllKeysRO_ratio_lt.2⟩
+
+end Secp80V2RO
+
 /-! ## Section 4: Disclosure Multiplicity (`μ = 1`) and Explicit `BadHashOpeningV2` -/
 
 /-- A single disclosed dual-bank spend: honest bank `branchIf`, 8 disclosed bank-local gate

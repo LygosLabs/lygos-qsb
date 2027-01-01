@@ -1644,4 +1644,425 @@ theorem dualBank114_raw_nonce_counts :
       ∧ (secpQ ^ 8) ^ 1000 < dualBank114RawThetaNum tagsV2D88 ^ 1000 * 2 ^ 32763) := by
   decide +kernel
 
+
+/-! ### Exact combinatorial valid-tuple count for `Opt2212f` and dual-bank `hasPrivate`
+
+For any pool size `M ≥ 16`, `tagV2PoolRunDepth` establishes an exact bijection between
+accepted opening 8-tuples `tagV2ValidSet M` and the 5-factor depth space of size
+`tagV2ValidCount M`:
+- `M = 114`: `12,759 × 106 × 12,063 × 11,235 × 106 = 19,429,282,930,247,820`
+- `M = 73`:  `5,133 × 65 × 4,724 × 4,224 × 65 = 432,744,718,348,800`.
+
+Every accepted run on the 73-commitment shared prefix embeds into `Fin 114` with all 8 openings
+and all 4 tags in `< 73`, so it is excluded by `hasPrivate 73`. Thus each bank admits at most
+`19,429,282,930,247,820 - 432,744,718,348,800 = 18,996,538,211,899,020` `hasPrivate`-valid
+8-tuples, and the dual-bank union admits at most `37,993,076,423,798,040` (`86.6682%` of
+`dualBank114Tuples`). -/
+
+section ExactValidCounts
+
+private theorem takeAtIdx_exists_of_lt {α : Type*} {pool : List α} {idx : ℤ}
+    (h0 : 0 ≤ idx) (hlt : idx.toNat < pool.length) :
+    ∃ e rest, takeAtIdx pool idx = some (e, rest) ∧ rest.length + 1 = pool.length := by
+  unfold takeAtIdx
+  simp only [h0, ↓reduceDIte]
+  have hget : pool[idx.toNat]? = some pool[idx.toNat] := List.getElem?_eq_getElem hlt
+  rw [hget]
+  refine ⟨pool[idx.toNat], pool.eraseIdx idx.toNat, rfl, ?_⟩
+  rw [List.length_eraseIdx_of_lt hlt]
+  omega
+
+private theorem takeEntry_map_injective {α β : Type*} [DecidableEq α] [DecidableEq β]
+    {f : α → β} (hf : Function.Injective f) {l : List α} {e : α} {j : ℕ} {rest : List α}
+    (h : takeEntry l e = some (j, rest)) :
+    takeEntry (l.map f) (f e) = some (j, rest.map f) := by
+  unfold takeEntry at h ⊢
+  split_ifs at h with he
+  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj h)
+  have hmem : f e ∈ l.map f := List.mem_map.mpr ⟨e, he, rfl⟩
+  simp only [hmem, ↓reduceIte, Option.some.injEq, Prod.mk.injEq]
+  refine ⟨?_, ?_⟩
+  · clear h hmem
+    induction l with
+    | nil => simp at he
+    | cons a l ih =>
+      by_cases hae : a = e
+      · subst hae; simp [List.idxOf_cons_self]
+      · have hne : f a ≠ f e := fun h' => hae (hf h')
+        have he' : e ∈ l := (List.mem_cons.mp he).resolve_left (Ne.symm hae)
+        rw [List.map_cons, List.idxOf_cons_ne _ (by simpa using hne),
+          List.idxOf_cons_ne _ (by simpa using hae), ih he']
+  · clear h hmem he
+    induction l with
+    | nil => rfl
+    | cons a l ih =>
+      by_cases hae : a = e
+      · subst hae; simp [List.erase_cons_head]
+      · have hne : f a ≠ f e := fun h' => hae (hf h')
+        rw [List.map_cons, List.erase_cons_tail (by simpa using hne),
+          List.erase_cons_tail (by simpa using hae), List.map_cons, ih]
+
+private theorem takeEntry_append_left {α : Type*} [DecidableEq α]
+    {l1 l2 : List α} {e : α} {j : ℕ} {rest : List α}
+    (h : takeEntry l1 e = some (j, rest)) :
+    takeEntry (l1 ++ l2) e = some (j, rest ++ l2) := by
+  unfold takeEntry at h ⊢
+  split_ifs at h with he
+  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj h)
+  have hmem : e ∈ l1 ++ l2 := List.mem_append_left l2 he
+  simp only [hmem, ↓reduceIte, Option.some.injEq, Prod.mk.injEq]
+  refine ⟨?_, List.erase_append_left l2 he⟩
+  clear h hmem
+  induction l1 with
+  | nil => simp at he
+  | cons a l ih =>
+    by_cases hae : a = e
+    · subst hae; simp [List.idxOf_cons_self]
+    · have he' : e ∈ l := (List.mem_cons.mp he).resolve_left (Ne.symm hae)
+      rw [List.cons_append, List.idxOf_cons_ne _ (by simpa using hae),
+        List.idxOf_cons_ne _ (by simpa using hae), ih he']
+
+/-- Exact combinatorial count of `TagV2Accepts M`-valid opening 8-tuples on a pool of size `M`. -/
+def tagV2ValidCount (M : ℕ) : ℕ :=
+  absDiffPairCountZero M (M - 1) 2 3 (M - 11) *
+  (M - 8) *
+  absDiffPairCountPos (M - 3) (M - 4) 4 5 1 (M - 9) *
+  absDiffPairCountPos (M - 6) (M - 7) 4 5 2 (M - 7) *
+  (M - 8)
+
+/-- Opening 8-tuples on a pool of size `M` accepted by `TagV2Accepts M` for some tag vector. -/
+noncomputable def tagV2ValidSet (M : ℕ) : Finset (Fin 8 → Fin M) :=
+  (Set.toFinite {es : Fin 8 → Fin M | ∃ ts : Fin 4 → Fin M, TagV2Accepts M es ts}).toFinset
+
+theorem mem_tagV2ValidSet {M : ℕ} {es : Fin 8 → Fin M} :
+    es ∈ tagV2ValidSet M ↔ ∃ ts : Fin 4 → Fin M, TagV2Accepts M es ts := by
+  simp [tagV2ValidSet]
+
+set_option linter.constructorNameAsVariable false in
+open scoped Classical in
+/-- **Exact cardinality of `tagV2ValidSet M`** for any pool size `M ≥ 16`:
+bijection with the 5-factor depth space of `Opt2212f`. -/
+theorem card_tagV2ValidSet_eq (M : ℕ) (hM : 16 ≤ M) :
+    (tagV2ValidSet M).card = tagV2ValidCount M := by
+  let S01 : Finset (Fin M × Fin (M - 1)) :=
+    univ.filter fun p => absDiff (p.2.val + 2) (p.1.val + 3) < M - 11
+  let S4 : Finset (Fin (M - 8)) := univ
+  let S23 : Finset (Fin (M - 3) × Fin (M - 4)) :=
+    univ.filter fun p => 1 ≤ absDiff (p.2.val + 4) (p.1.val + 5) ∧
+      absDiff (p.2.val + 4) (p.1.val + 5) < M - 9
+  let S56 : Finset (Fin (M - 6) × Fin (M - 7)) :=
+    univ.filter fun p => 2 ≤ absDiff (p.2.val + 4) (p.1.val + 5) ∧
+      absDiff (p.2.val + 4) (p.1.val + 5) < M - 7
+  let S7 : Finset (Fin (M - 8)) := univ
+  have hS01 : S01.card = absDiffPairCountZero M (M - 1) 2 3 (M - 11) :=
+    card_absDiff_pairs_zero (by omega) (by omega)
+  have hS4 : S4.card = M - 8 := by simp [S4]
+  have hS23 : S23.card = absDiffPairCountPos (M - 3) (M - 4) 4 5 1 (M - 9) :=
+    card_absDiff_pairs_pos (by omega) (by omega) (by omega)
+  have hS56 : S56.card = absDiffPairCountPos (M - 6) (M - 7) 4 5 2 (M - 7) :=
+    card_absDiff_pairs_pos (by omega) (by omega) (by omega)
+  have hS7 : S7.card = M - 8 := by simp [S7]
+  let P := S01 ×ˢ S4 ×ˢ S23 ×ˢ S56 ×ˢ S7
+  have hP : P.card = tagV2ValidCount M := by
+    simp only [P, card_product, hS01, hS4, hS23, hS56, hS7, tagV2ValidCount, mul_assoc]
+  rw [← hP]
+  let wOf : ((Fin M × Fin (M - 1)) × Fin (M - 8) × (Fin (M - 3) × Fin (M - 4)) ×
+      (Fin (M - 6) × Fin (M - 7)) × Fin (M - 8)) → (Fin 8 → ℕ) :=
+    fun t => tagV2Numbers ![t.1.2.val, t.1.1.val, t.2.2.1.2.val, t.2.2.1.1.val,
+      t.2.1.val, t.2.2.2.1.2.val, t.2.2.2.1.1.val, t.2.2.2.2.val]
+  have hrunDepth : ∀ t ∈ P, ∃ es ts rest,
+      tagV2PoolRunDepth (List.finRange M) (wOf t) = some (es, ts, rest) := by
+    intro t ht
+    simp only [P, S01, S4, S23, S56, S7, mem_product, mem_filter, mem_univ, true_and, and_true] at ht
+    obtain ⟨h01, ⟨h23lo, h23hi⟩, ⟨h56lo, h56hi⟩⟩ := ht
+    have hd : ∀ ℓ : Fin 8, tagV2Depth (wOf t) ℓ =
+        ((![t.1.2.val, t.1.1.val, t.2.2.1.2.val, t.2.2.1.1.val,
+            t.2.1.val, t.2.2.2.1.2.val, t.2.2.2.1.1.val, t.2.2.2.2.val] ℓ : ℕ) : ℤ) := by
+      intro ℓ; simp [wOf, tagV2Depth, tagV2Numbers]
+    have hlen : (List.finRange M).length = M := List.length_finRange
+    have hj1 := t.1.1.isLt; have hj0 := t.1.2.isLt; have hj4 := t.2.1.isLt
+    have hj3 := t.2.2.1.1.isLt; have hj2 := t.2.2.1.2.isLt
+    have hj6 := t.2.2.2.1.1.isLt; have hj5 := t.2.2.2.1.2.isLt; have hj7 := t.2.2.2.2.isLt
+    obtain ⟨e1, p1, k1, l1⟩ := takeAtIdx_exists_of_lt (pool := List.finRange M)
+      (idx := (t.1.1.val : ℤ)) (by omega) (by rw [hlen, Int.toNat_natCast]; omega)
+    obtain ⟨e0, p2, k2, l2⟩ := takeAtIdx_exists_of_lt (pool := p1)
+      (idx := (t.1.2.val : ℤ)) (by omega) (by rw [Int.toNat_natCast]; omega)
+    obtain ⟨e4, p3, k3, l3⟩ := takeAtIdx_exists_of_lt (pool := p2)
+      (idx := (t.2.1.val : ℤ)) (by omega) (by rw [Int.toNat_natCast]; omega)
+    obtain ⟨e3, p4, k4, l4⟩ := takeAtIdx_exists_of_lt (pool := p3)
+      (idx := (t.2.2.1.1.val : ℤ)) (by omega) (by rw [Int.toNat_natCast]; omega)
+    obtain ⟨e2, p5, k5, l5⟩ := takeAtIdx_exists_of_lt (pool := p4)
+      (idx := (t.2.2.1.2.val : ℤ)) (by omega) (by rw [Int.toNat_natCast]; omega)
+    have hc0 : tagV2Join0 (wOf t) = ((t.2.1.val + 3 : ℕ) : ℤ) := by
+      simp [tagV2Join0, wOf, tagV2Numbers, tagV2Above]; omega
+    obtain ⟨t0, p6, k6, l6⟩ := takeAtIdx_exists_of_lt (pool := p5)
+      (idx := tagV2Join0 (wOf t)) (by rw [hc0]; omega)
+      (by rw [hc0, Int.toNat_natCast]; omega)
+    obtain ⟨e6, p7, k7, l7⟩ := takeAtIdx_exists_of_lt (pool := p6)
+      (idx := (t.2.2.2.1.1.val : ℤ)) (by omega) (by rw [Int.toNat_natCast]; omega)
+    obtain ⟨e5, p8, k8, l8⟩ := takeAtIdx_exists_of_lt (pool := p7)
+      (idx := (t.2.2.2.1.2.val : ℤ)) (by omega) (by rw [Int.toNat_natCast]; omega)
+    obtain ⟨e7, p9, k9, l9⟩ := takeAtIdx_exists_of_lt (pool := p8)
+      (idx := (t.2.2.2.2.val : ℤ)) (by omega) (by rw [Int.toNat_natCast]; omega)
+    have hc1 : tagV2Join1 (wOf t) = ((absDiff (t.2.2.2.1.2.val + 4) (t.2.2.2.1.1.val + 5) - 2 : ℕ) : ℤ) := by
+      simp only [tagV2Join1, wOf, tagV2Numbers, tagV2Above, Matrix.cons_val]
+      rw [natAbs_sub_eq_absDiff]; omega
+    obtain ⟨t1, p10, k10, l10⟩ := takeAtIdx_exists_of_lt (pool := p9)
+      (idx := tagV2Join1 (wOf t)) (by rw [hc1]; omega)
+      (by rw [hc1, Int.toNat_natCast]; omega)
+    have hc2 : tagV2Join2 (wOf t) = ((absDiff (t.2.2.1.2.val + 4) (t.2.2.1.1.val + 5) - 1 : ℕ) : ℤ) := by
+      simp only [tagV2Join2, wOf, tagV2Numbers, tagV2Above, Matrix.cons_val]
+      rw [natAbs_sub_eq_absDiff]; omega
+    obtain ⟨t2, p11, k11, l11⟩ := takeAtIdx_exists_of_lt (pool := p10)
+      (idx := tagV2Join2 (wOf t)) (by rw [hc2]; omega)
+      (by rw [hc2, Int.toNat_natCast]; omega)
+    have hc3 : tagV2Join3 (wOf t) = ((absDiff (t.1.2.val + 2) (t.1.1.val + 3) : ℕ) : ℤ) := by
+      simp only [tagV2Join3, wOf, tagV2Numbers, tagV2Above, Matrix.cons_val_zero,
+        Matrix.cons_val_one]
+      rw [natAbs_sub_eq_absDiff]
+    obtain ⟨t3, p12, k12, -⟩ := takeAtIdx_exists_of_lt (pool := p11)
+      (idx := tagV2Join3 (wOf t)) (by rw [hc3]; omega)
+      (by rw [hc3, Int.toNat_natCast]; omega)
+    refine ⟨![e0, e1, e2, e3, e4, e5, e6, e7], ![t0, t1, t2, t3], p12, ?_⟩
+    unfold tagV2PoolRunDepth
+    rw [hd 1]; change (takeAtIdx _ (t.1.1.val : ℤ)).bind _ = _
+    rw [k1, Option.bind_some, hd 0]; change (takeAtIdx _ (t.1.2.val : ℤ)).bind _ = _
+    rw [k2, Option.bind_some, hd 4]; change (takeAtIdx _ (t.2.1.val : ℤ)).bind _ = _
+    rw [k3, Option.bind_some, hd 3]; change (takeAtIdx _ (t.2.2.1.1.val : ℤ)).bind _ = _
+    rw [k4, Option.bind_some, hd 2]; change (takeAtIdx _ (t.2.2.1.2.val : ℤ)).bind _ = _
+    rw [k5, Option.bind_some, k6, Option.bind_some, hd 6]
+    change (takeAtIdx _ (t.2.2.2.1.1.val : ℤ)).bind _ = _
+    rw [k7, Option.bind_some, hd 5]; change (takeAtIdx _ (t.2.2.2.1.2.val : ℤ)).bind _ = _
+    rw [k8, Option.bind_some, hd 7]; change (takeAtIdx _ (t.2.2.2.2.val : ℤ)).bind _ = _
+    rw [k9, Option.bind_some, k10, Option.bind_some, k11, Option.bind_some, k12, Option.map_some]
+  symm
+  refine Finset.card_bij
+    (fun t ht => (hrunDepth t ht).choose)
+    ?_ ?_ ?_
+  · intro t ht
+    obtain ⟨ts, rest, hdepth⟩ := (hrunDepth t ht).choose_spec
+    have hrun := tagV2PoolRun_of_depth (List.nodup_finRange M) hdepth
+    exact mem_tagV2ValidSet.mpr ⟨ts, tagV2Accepts_iff.mpr ⟨wOf t, rest, hrun⟩⟩
+  · intro t1 ht1 t2 ht2 hes
+    obtain ⟨ts1, rest1, hd1⟩ := (hrunDepth t1 ht1).choose_spec
+    obtain ⟨ts2, rest2, hd2⟩ := (hrunDepth t2 ht2).choose_spec
+    have hr1 := tagV2PoolRun_of_depth (List.nodup_finRange M) hd1
+    have hr2 := tagV2PoolRun_of_depth (List.nodup_finRange M) hd2
+    rw [hes] at hr1
+    have hw : wOf t1 = wOf t2 := (tagV2PoolRun_tags_unique hr1 hr2).2.1
+    have hval : ∀ ℓ : Fin 8, wOf t1 ℓ = wOf t2 ℓ := fun ℓ => congrFun hw ℓ
+    rcases t1 with ⟨⟨a1, a0⟩, a4, ⟨a3, a2⟩, ⟨a6, a5⟩, a7⟩
+    rcases t2 with ⟨⟨b1, b0⟩, b4, ⟨b3, b2⟩, ⟨b6, b5⟩, b7⟩
+    have e0 : a0.val + tagV2Above 0 = b0.val + tagV2Above 0 := hval 0
+    have e1 : a1.val + tagV2Above 1 = b1.val + tagV2Above 1 := hval 1
+    have e2 : a2.val + tagV2Above 2 = b2.val + tagV2Above 2 := hval 2
+    have e3 : a3.val + tagV2Above 3 = b3.val + tagV2Above 3 := hval 3
+    have e4 : a4.val + tagV2Above 4 = b4.val + tagV2Above 4 := hval 4
+    have e5 : a5.val + tagV2Above 5 = b5.val + tagV2Above 5 := hval 5
+    have e6 : a6.val + tagV2Above 6 = b6.val + tagV2Above 6 := hval 6
+    have e7 : a7.val + tagV2Above 7 = b7.val + tagV2Above 7 := hval 7
+    have h0 : a0 = b0 := Fin.ext (by omega)
+    have h1 : a1 = b1 := Fin.ext (by omega)
+    have h2 : a2 = b2 := Fin.ext (by omega)
+    have h3 : a3 = b3 := Fin.ext (by omega)
+    have h4 : a4 = b4 := Fin.ext (by omega)
+    have h5 : a5 = b5 := Fin.ext (by omega)
+    have h6 : a6 = b6 := Fin.ext (by omega)
+    have h7 : a7 = b7 := Fin.ext (by omega)
+    subst h0 h1 h2 h3 h4 h5 h6 h7
+    rfl
+  · intro es hes
+    obtain ⟨ts, hacc⟩ := mem_tagV2ValidSet.mp hes
+    obtain ⟨w, rest, hrun⟩ := tagV2Accepts_iff.mp hacc
+    have hdepth := tagV2PoolRunDepth_of_tagV2PoolRun hrun
+    obtain ⟨j1, p1, j0, p2, j4, p3, j3, p4, j2, p5, rt0, p6, j6, p7, j5, p8, j7, p9,
+      rt1, p10, rt2, p11, rt3,
+      h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, rfl, c0, c1, c2, c3⟩ :=
+      tagV2PoolRun_eq_some_iff.mp hrun
+    have l0 : (List.finRange M).length = M := List.length_finRange
+    have := takeEntry_lt h1; have := takeEntry_lt h2; have := takeEntry_lt h3
+    have := takeEntry_lt h4; have := takeEntry_lt h5; have := takeEntry_lt h6
+    have := takeEntry_lt h7; have := takeEntry_lt h8; have := takeEntry_lt h9
+    have := takeEntry_lt h10; have := takeEntry_lt h11; have := takeEntry_lt h12
+    simp only [tagV2Join0, tagV2Join1, tagV2Join2, tagV2Join3, tagV2Numbers, tagV2Above,
+      Matrix.cons_val_zero, Matrix.cons_val_one, Matrix.cons_val] at c0 c1 c2 c3
+    rw [natAbs_sub_eq_absDiff] at c1 c2 c3
+    let t : (Fin M × Fin (M - 1)) × Fin (M - 8) × (Fin (M - 3) × Fin (M - 4)) ×
+        (Fin (M - 6) × Fin (M - 7)) × Fin (M - 8) :=
+      ((⟨j1, by omega⟩, ⟨j0, by omega⟩), ⟨j4, by omega⟩,
+       (⟨j3, by omega⟩, ⟨j2, by omega⟩),
+       (⟨j6, by omega⟩, ⟨j5, by omega⟩),
+       ⟨j7, by omega⟩)
+    have ht : t ∈ P := by
+      simp only [t, P, S01, S4, S23, S56, S7, mem_product, mem_filter, mem_univ, true_and, and_true]
+      exact ⟨by omega, ⟨by omega, by omega⟩, ⟨by omega, by omega⟩⟩
+    refine ⟨t, ht, ?_⟩
+    obtain ⟨ts', rest', hd'⟩ := (hrunDepth t ht).choose_spec
+    have hw : wOf t = tagV2Numbers ![j0, j1, j2, j3, j4, j5, j6, j7] := rfl
+    have heq : some ((hrunDepth t ht).choose, ts', rest') = some (es, ts, rest) := by
+      rw [← hd', hw, hdepth]
+    exact (Prod.mk.inj (Option.some.inj heq)).1
+
+/-- Embedding the 73-commitment shared prefix into the 114-commitment bank pool. -/
+def sharedEmbed114 : Fin 73 → Fin 114 := Fin.castLE (by omega)
+
+theorem sharedEmbed114_injective : Function.Injective sharedEmbed114 :=
+  Fin.castLE_injective (by omega)
+
+private theorem finRange_114_eq_append :
+    List.finRange 114 = (List.finRange 73).map sharedEmbed114 ++
+      (List.finRange 41).map (fun i : Fin 41 => ⟨73 + i.val, by omega⟩) := by
+  decide +kernel
+
+/-- Every accepted `Opt2212f` run on the 73-commitment shared prefix embeds into an accepted
+all-shared run on the 114-commitment bank pool. -/
+theorem tagV2Accepts_114_of_73 {es : Fin 8 → Fin 73} {ts : Fin 4 → Fin 73}
+    (h : TagV2Accepts 73 es ts) :
+    TagV2Accepts 114 (sharedEmbed114 ∘ es) (sharedEmbed114 ∘ ts) := by
+  obtain ⟨w, rest, hrun⟩ := tagV2Accepts_iff.mp h
+  obtain ⟨j1, p1, j0, p2, j4, p3, j3, p4, j2, p5, rt0, p6, j6, p7, j5, p8, j7, p9,
+    rt1, p10, rt2, p11, rt3,
+    h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, rfl, c0, c1, c2, c3⟩ :=
+    tagV2PoolRun_eq_some_iff.mp hrun
+  set suf : List (Fin 114) := (List.finRange 41).map (fun i : Fin 41 => ⟨73 + i.val, by omega⟩)
+  have step := fun {l : List (Fin 73)} {e : Fin 73} {j : ℕ} {r : List (Fin 73)}
+      (hk : takeEntry l e = some (j, r)) =>
+    takeEntry_append_left (l2 := suf) (takeEntry_map_injective sharedEmbed114_injective hk)
+  refine tagV2Accepts_iff.mpr ⟨tagV2Numbers ![j0, j1, j2, j3, j4, j5, j6, j7],
+    rest.map sharedEmbed114 ++ suf, ?_⟩
+  rw [finRange_114_eq_append]
+  exact tagV2PoolRun_eq_some_iff.mpr ⟨j1, p1.map sharedEmbed114 ++ suf,
+    j0, p2.map sharedEmbed114 ++ suf, j4, p3.map sharedEmbed114 ++ suf,
+    j3, p4.map sharedEmbed114 ++ suf, j2, p5.map sharedEmbed114 ++ suf,
+    rt0, p6.map sharedEmbed114 ++ suf, j6, p7.map sharedEmbed114 ++ suf,
+    j5, p8.map sharedEmbed114 ++ suf, j7, p9.map sharedEmbed114 ++ suf,
+    rt1, p10.map sharedEmbed114 ++ suf, rt2, p11.map sharedEmbed114 ++ suf, rt3,
+    step h1, step h2, step h3, step h4, step h5, step h6, step h7, step h8,
+    step h9, step h10, step h11, step h12, rfl, c0, c1, c2, c3⟩
+
+/-- Single-bank valid opening 8-tuples that also satisfy `hasPrivate 73` (at least one opening
+or tag in the 41 private slots `73..113`). -/
+noncomputable def tagV2ValidPrivSet : Finset (Fin 8 → Fin 114) :=
+  (Set.toFinite {es : Fin 8 → Fin 114 | ∃ ts : Fin 4 → Fin 114,
+    TagV2Accepts 114 es ts ∧ hasPrivate 73 (univ.image es) (univ.image ts)}).toFinset
+
+theorem mem_tagV2ValidPrivSet {es : Fin 8 → Fin 114} :
+    es ∈ tagV2ValidPrivSet ↔ ∃ ts : Fin 4 → Fin 114,
+      TagV2Accepts 114 es ts ∧ hasPrivate 73 (univ.image es) (univ.image ts) := by
+  simp [tagV2ValidPrivSet]
+
+open scoped Classical in
+/-- Exact combinatorial bound on single-bank `hasPrivate`-valid 8-tuples:
+`tagV2ValidCount 114 - tagV2ValidCount 73 = 18,996,538,211,899,020`. -/
+theorem card_tagV2ValidPrivSet_le :
+    tagV2ValidPrivSet.card ≤ tagV2ValidCount 114 - tagV2ValidCount 73 := by
+  let S_sh := (tagV2ValidSet 73).image (fun es : Fin 8 → Fin 73 => sharedEmbed114 ∘ es)
+  have hsub1 : tagV2ValidPrivSet ⊆ tagV2ValidSet 114 := by
+    intro es hes
+    obtain ⟨ts, hacc, -⟩ := mem_tagV2ValidPrivSet.mp hes
+    exact mem_tagV2ValidSet.mpr ⟨ts, hacc⟩
+  have hsub2 : S_sh ⊆ tagV2ValidSet 114 := by
+    intro es hes
+    obtain ⟨es0, hes0, rfl⟩ := mem_image.mp hes
+    obtain ⟨ts0, hacc0⟩ := mem_tagV2ValidSet.mp hes0
+    exact mem_tagV2ValidSet.mpr ⟨sharedEmbed114 ∘ ts0, tagV2Accepts_114_of_73 hacc0⟩
+  have hdisj : Disjoint tagV2ValidPrivSet S_sh := by
+    rw [disjoint_left]
+    intro es h1 h2
+    obtain ⟨ts, hacc, hpriv⟩ := mem_tagV2ValidPrivSet.mp h1
+    obtain ⟨es0, hes0, rfl⟩ := mem_image.mp h2
+    obtain ⟨ts0, hacc0⟩ := mem_tagV2ValidSet.mp hes0
+    have hts : ts = sharedEmbed114 ∘ ts0 :=
+      tagV2Accepts_tags_unique hacc (tagV2Accepts_114_of_73 hacc0)
+    subst hts
+    rcases hpriv with ⟨x, hx, hge⟩ | ⟨x, hx, hge⟩
+    · obtain ⟨i, -, rfl⟩ := mem_image.mp hx
+      simp only [Function.comp_apply, sharedEmbed114, Fin.val_castLE] at hge
+      exact absurd (es0 i).isLt (by omega)
+    · obtain ⟨k, -, rfl⟩ := mem_image.mp hx
+      simp only [Function.comp_apply, sharedEmbed114, Fin.val_castLE] at hge
+      exact absurd (ts0 k).isLt (by omega)
+  have hinj : Function.Injective (fun es : Fin 8 → Fin 73 => sharedEmbed114 ∘ es) := by
+    intro a b hab
+    funext i
+    exact sharedEmbed114_injective (congrFun hab i)
+  have hcard_sh : S_sh.card = tagV2ValidCount 73 := by
+    rw [card_image_of_injective _ hinj, card_tagV2ValidSet_eq 73 (by omega)]
+  have hle : tagV2ValidPrivSet.card + S_sh.card ≤ (tagV2ValidSet 114).card := by
+    rw [← card_union_of_disjoint hdisj]
+    exact card_le_card (union_subset hsub1 hsub2)
+  rw [hcard_sh, card_tagV2ValidSet_eq 114 (by omega)] at hle
+  omega
+
+/-- Exact combinatorial dual-bank valid-tuple bound excluding all-shared tuples (`valid_73`):
+`2 · (19,429,282,930,247,820 - 432,744,718,348,800) = 37,993,076,423,798,040`
+(`86.6682%` of `dualBank114Tuples = 43,837,370,747,533,440`). -/
+def dualBank114ValidTuples : ℕ :=
+  2 * (tagV2ValidCount 114 - tagV2ValidCount 73)
+
+/-- Kernel-checked exact values of `tagV2ValidCount 114`, `tagV2ValidCount 73`, and
+`dualBank114ValidTuples ≤ dualBank114Tuples`. -/
+theorem dualBank114ValidTuples_value :
+    tagV2ValidCount 114 = 19429282930247820
+    ∧ tagV2ValidCount 73 = 432744718348800
+    ∧ dualBank114ValidTuples = 37993076423798040
+    ∧ dualBank114ValidTuples ≤ dualBank114Tuples := by decide +kernel
+
+open scoped Classical in
+/-- Dual-bank global valid opening 8-tuples (on Bank 0 or Bank 1) satisfying `hasPrivate 73`. -/
+noncomputable def dualBank114ValidSet : Finset (Fin 8 → BankEntry 73 41) :=
+  (tagV2ValidPrivSet.image (fun es : Fin 8 → Fin 114 =>
+      bankEmbed (nShared := 73) (kPriv := 41) true ∘ es)) ∪
+  (tagV2ValidPrivSet.image (fun es : Fin 8 → Fin 114 =>
+      bankEmbed (nShared := 73) (kPriv := 41) false ∘ es))
+
+open scoped Classical in
+theorem mem_dualBank114ValidSet_of_bank {b : Bool} {es : Fin 8 → Fin 114} {ts : Fin 4 → Fin 114}
+    (hacc : TagV2Accepts 114 es ts)
+    (hpriv : hasPrivate 73 (univ.image es) (univ.image ts)) :
+    (bankEmbed (nShared := 73) (kPriv := 41) b ∘ es) ∈ dualBank114ValidSet := by
+  unfold dualBank114ValidSet
+  rw [mem_union]
+  have hmem : es ∈ tagV2ValidPrivSet := mem_tagV2ValidPrivSet.mpr ⟨ts, hacc, hpriv⟩
+  cases b
+  · exact Or.inr (mem_image_of_mem _ hmem)
+  · exact Or.inl (mem_image_of_mem _ hmem)
+
+open scoped Classical in
+/-- **Exact combinatorial bound on `dualBank114ValidSet`:** at most `37,993,076,423,798,040`
+(`86.6682%` of `dualBank114Tuples`). -/
+theorem card_dualBank114ValidSet_le : dualBank114ValidSet.card ≤ dualBank114ValidTuples := by
+  unfold dualBank114ValidSet dualBank114ValidTuples
+  let f0 : (Fin 8 → Fin 114) → (Fin 8 → BankEntry 73 41) :=
+    fun es => bankEmbed (nShared := 73) (kPriv := 41) true ∘ es
+  let f1 : (Fin 8 → Fin 114) → (Fin 8 → BankEntry 73 41) :=
+    fun es => bankEmbed (nShared := 73) (kPriv := 41) false ∘ es
+  calc (tagV2ValidPrivSet.image f0 ∪ tagV2ValidPrivSet.image f1).card
+      ≤ (tagV2ValidPrivSet.image f0).card + (tagV2ValidPrivSet.image f1).card := card_union_le _ _
+    _ ≤ tagV2ValidPrivSet.card + tagV2ValidPrivSet.card :=
+        Nat.add_le_add card_image_le card_image_le
+    _ = 2 * tagV2ValidPrivSet.card := by omega
+    _ ≤ 2 * (tagV2ValidCount 114 - tagV2ValidCount 73) :=
+        Nat.mul_le_mul_left 2 card_tagV2ValidPrivSet_le
+
+/-- Exact valid-tuple dual-bank nonce numerator `dualBank114ValidTuples · ∏_i a_i` (times `q^8`),
+tightening `dualBank114RawThetaNum` by the exact combinatorial factor `86.6682%`. -/
+def dualBank114ValidThetaNum (D : Fin 8 → ℕ) : ℕ :=
+  dualBank114ValidTuples * ∏ i, 4 * (Lmax (D i - 28) - Lmax (D i - 29))
+
+theorem dualBank114ValidThetaNum_le_raw (D : Fin 8 → ℕ) :
+    dualBank114ValidThetaNum D ≤ dualBank114RawThetaNum D := by
+  unfold dualBank114ValidThetaNum dualBank114RawThetaNum
+  exact Nat.mul_le_mul_right _ dualBank114ValidTuples_value.2.2.2
+
+set_option maxRecDepth 100000 in
+/-- **Exact combinatorial valid-tuple per-challenge probability bracket for `tags-80-v2`:**
+`2^(-24.969) < p_valid < 2^(-24.968)` (`≈ 3.04584 × 10⁻⁸`, `0.206` bits below raw `2^(-24.762)`). -/
+theorem dualBank114_valid_nonce_count_80 :
+    dualBank114ValidThetaNum tagsV2D80 ^ 1000 * 2 ^ 24968 < (secpQ ^ 8) ^ 1000
+    ∧ (secpQ ^ 8) ^ 1000 < dualBank114ValidThetaNum tagsV2D80 ^ 1000 * 2 ^ 24969 := by
+  decide +kernel
+
+end ExactValidCounts
+
 end PQSB
