@@ -83,6 +83,15 @@ constant u64 MN[4] = {0xBFD25E8CD0364141UL, 0xBAAEDCE6AF48A03BUL, 0xFFFFFFFFFFFF
         (h) = t1_ + t2_;                                                                            \
     } while (0)
 
+/* Round 63 top-only variant: skips dead `d += t1_` and accepts pre-folded `K256[63] + IV[0]`. */
+#define RND_TOP(a, b, c, d, e, f, g, h, kw) do {                                                    \
+        u32 t1_ = (h) + (ROR32((e), 6) ^ ROR32((e), 11) ^ ROR32((e), 25))                           \
+                  + (((e) & ((f) ^ (g))) ^ (g)) + (kw);                                             \
+        u32 t2_ = (ROR32((a), 2) ^ ROR32((a), 13) ^ ROR32((a), 22))                                 \
+                  + (((a) & ((b) | (c))) | ((b) & (c)));                                            \
+        (h) = t1_ + t2_;                                                                            \
+    } while (0)
+
 #define SIG0(x) (ROR32((x), 7) ^ ROR32((x), 18) ^ ((x) >> 3))
 #define SIG1(x) (ROR32((x), 17) ^ ROR32((x), 19) ^ ((x) >> 10))
 #define EXP(w0, w1, w9, w14) ((w0) += SIG0(w1) + (w9) + SIG1(w14))
@@ -1017,7 +1026,8 @@ static bool pins_epoch_verify_cold(device const u32 *job, device const u32 *tab,
     return true;
 }
 
-/* Outer SHA-256 returning ONLY word 0, with folded Round 0, sparse Rounds 16..31, and unrolled 32..63. */
+/* Outer SHA-256 returning ONLY word 0, with folded Round 0, sparse Rounds 16..31, unrolled 32..62,
+ * and pruned Round 63 (`K256[63] + IV[0] = 0x307b5f59u`, dropping dead `d += t1`). */
 static inline u32 outer_top_fast(u32 w0, u32 w1, u32 w2, u32 w3, u32 w4, u32 w5, u32 w6, u32 w7) {
     u32 a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u, d = 0x98c7e2a2u + w0;
     u32 e = 0x510e527fu, f = 0x9b05688cu, g = 0x1f83d9abu, h = 0xfc08884du + w0;
@@ -1055,8 +1065,23 @@ static inline u32 outer_top_fast(u32 w0, u32 w1, u32 w2, u32 w3, u32 w4, u32 w5,
     u32 w15 = 256u + SIG0(w0) + w8 + SIG1(w13);  RND(b, c, d, e, f, g, h, a, 0x14292967u + w15);
 
     SHA_STEP_16(32)
-    SHA_STEP_16(48)
-    return 0x6a09e667u + a;
+    EXP(w0,  w1,  w9,  w14); RND(a, b, c, d, e, f, g, h, K256[48] + w0);
+    EXP(w1,  w2,  w10, w15); RND(h, a, b, c, d, e, f, g, K256[49] + w1);
+    EXP(w2,  w3,  w11, w0);  RND(g, h, a, b, c, d, e, f, K256[50] + w2);
+    EXP(w3,  w4,  w12, w1);  RND(f, g, h, a, b, c, d, e, K256[51] + w3);
+    EXP(w4,  w5,  w13, w2);  RND(e, f, g, h, a, b, c, d, K256[52] + w4);
+    EXP(w5,  w6,  w14, w3);  RND(d, e, f, g, h, a, b, c, K256[53] + w5);
+    EXP(w6,  w7,  w15, w4);  RND(c, d, e, f, g, h, a, b, K256[54] + w6);
+    EXP(w7,  w8,  w0,  w5);  RND(b, c, d, e, f, g, h, a, K256[55] + w7);
+    EXP(w8,  w9,  w1,  w6);  RND(a, b, c, d, e, f, g, h, K256[56] + w8);
+    EXP(w9,  w10, w2,  w7);  RND(h, a, b, c, d, e, f, g, K256[57] + w9);
+    EXP(w10, w11, w3,  w8);  RND(g, h, a, b, c, d, e, f, K256[58] + w10);
+    EXP(w11, w12, w4,  w9);  RND(f, g, h, a, b, c, d, e, K256[59] + w11);
+    EXP(w12, w13, w5,  w10); RND(e, f, g, h, a, b, c, d, K256[60] + w12);
+    EXP(w13, w14, w6,  w11); RND(d, e, f, g, h, a, b, c, K256[61] + w13);
+    EXP(w14, w15, w7,  w12); RND(c, d, e, f, g, h, a, b, K256[62] + w14);
+    EXP(w15, w0,  w8,  w13); RND_TOP(b, c, d, e, f, g, h, a, 0x307b5f59u + w15);
+    return a;
 }
 
 /* Fold a Dual-52 TV7 descriptor (q=11, r=0, spill=0, nb=1) once per threadgroup into s_tpl[slot*32 .. +31]. */

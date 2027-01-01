@@ -1505,6 +1505,8 @@ pub struct TagsV2Found {
 pub(crate) enum Fast4 {
     #[cfg(target_arch = "x86_64")]
     X86(crate::fast_x86::X86EpochFast),
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Arm(crate::fast_arm::ArmFast),
     Portable(crate::fast::EpochFast),
 }
 
@@ -1515,6 +1517,12 @@ impl Fast4 {
         if crate::sha256::backend() == crate::sha256::Backend::ShaNi {
             if let Some(xf) = crate::fast_x86::X86EpochFast::from_preimage_4byte(pre, slot_off) {
                 return Some(Self::X86(xf));
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if crate::sha256::backend() == crate::sha256::Backend::ArmSha2 {
+            if let Some(af) = crate::fast_arm::ArmFast::from_preimage_4byte(pre, slot_off) {
+                return Some(Self::Arm(af));
             }
         }
         crate::fast::EpochFast::from_preimage_4byte(pre, slot_off).map(Self::Portable)
@@ -1533,6 +1541,17 @@ impl Fast4 {
                     x.digest_one(val_le)
                 }
             }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            Self::Arm(a) => {
+                // SAFETY: Arm variant is only constructed after backend() confirmed ArmSha2.
+                #[allow(
+                    unsafe_code,
+                    reason = "ARMv8 SHA-256 fast path; backend() confirmed ArmSha2"
+                )]
+                unsafe {
+                    a.digest_one(val_le)
+                }
+            }
             Self::Portable(p) => p.digest(val_le),
         }
     }
@@ -1545,6 +1564,8 @@ impl Fast4 {
         d_tight: &Self,
         d_hub: &Self,
         filter: &crate::fast::Filter,
+        stage2: Option<(&crate::fast::Stage2, u32)>,
+        sec_gate: Option<(&Self, u32)>,
         xor_mask: u32,
         or_mask: u32,
         a: u64,
@@ -1558,6 +1579,10 @@ impl Fast4 {
         match (d_tight, d_hub) {
             #[cfg(target_arch = "x86_64")]
             (Self::X86(t), Self::X86(h)) => {
+                let sec = match sec_gate {
+                    Some((Self::X86(s), r)) => Some((s, r)),
+                    _ => None,
+                };
                 // SAFETY: X86 variant is only constructed after backend() confirmed ShaNi.
                 #[allow(
                     unsafe_code,
@@ -1565,14 +1590,40 @@ impl Fast4 {
                 )]
                 unsafe {
                     crate::fast_x86::X86EpochFast::scan_pair_4byte(
-                        t, h, filter, xor_mask, or_mask, a, b, best_k, on_hit,
+                        t, h, filter, stage2, sec, xor_mask, or_mask, a, b, best_k, on_hit,
                     )
                 }
             }
-            (Self::Portable(t), Self::Portable(h)) => crate::fast::EpochFast::scan_pair_4byte(
-                t, h, filter, xor_mask, or_mask, a, b, best_k, on_hit,
-            ),
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            (Self::Arm(t), Self::Arm(h)) => {
+                let sec = match sec_gate {
+                    Some((Self::Arm(s), r)) => Some((s, r)),
+                    _ => None,
+                };
+                // SAFETY: Arm variant is only constructed after backend() confirmed ArmSha2.
+                #[allow(
+                    unsafe_code,
+                    reason = "ARMv8 SHA-256 fast path; backend() confirmed ArmSha2"
+                )]
+                unsafe {
+                    crate::fast_arm::ArmFast::scan_pair_4byte(
+                        t, h, filter, stage2, sec, xor_mask, or_mask, a, b, best_k, on_hit,
+                    )
+                }
+            }
+            (Self::Portable(t), Self::Portable(h)) => {
+                let sec = match sec_gate {
+                    Some((Self::Portable(s), r)) => Some((s, r)),
+                    _ => None,
+                };
+                crate::fast::EpochFast::scan_pair_4byte(
+                    t, h, filter, stage2, sec, xor_mask, or_mask, a, b, best_k, on_hit,
+                )
+            }
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_endian = "little")
+            ))]
             _ => {
                 use std::sync::atomic::Ordering;
                 let mut on_hit = on_hit;
@@ -1592,8 +1643,26 @@ impl Fast4 {
                     let zt = d_tight.digest_one(val_le);
                     let zh = d_hub.digest_one(val_le);
                     scanned += 1;
-                    if filter.pass(&zh, &zt) && on_hit(k, val_le, zt, zh) {
-                        return scanned;
+                    let hub_top = u32::from_be_bytes([zh[0], zh[1], zh[2], zh[3]]);
+                    let tight_top = u32::from_be_bytes([zt[0], zt[1], zt[2], zt[3]]);
+                    if filter.pass_top32(hub_top, tight_top) {
+                        if let Some((s2, rad0)) = stage2 {
+                            if !s2.pass(rad0, hub_top, tight_top) {
+                                k = k.saturating_add(1);
+                                continue;
+                            }
+                            if let Some((d_sec, rad1)) = sec_gate {
+                                let zs = d_sec.digest_one(val_le);
+                                let sec_top = u32::from_be_bytes([zs[0], zs[1], zs[2], zs[3]]);
+                                if !s2.pass(rad1, hub_top, sec_top) {
+                                    k = k.saturating_add(1);
+                                    continue;
+                                }
+                            }
+                        }
+                        if on_hit(k, val_le, zt, zh) {
+                            return scanned;
+                        }
                     }
                     k = k.saturating_add(1);
                 }
@@ -1713,13 +1782,19 @@ pub fn grind(
     let tight_g = layout.tight_gate();
     let second_g = layout.second_gate();
     let (tight_a, tight_l) = bounds_arr[tight_g];
-    let first_filter = crate::fast::Filter::new(
-        &filter_keys,
-        &[crate::job::Window {
-            floor: tight_a,
-            bound: tight_l,
-        }],
-    );
+    let tight_win = crate::job::Window {
+        floor: tight_a,
+        bound: tight_l,
+    };
+    let first_filter = crate::fast::Filter::new(&filter_keys, &[tight_win]);
+    let stage2 = crate::fast::Stage2::new(&filter_keys);
+    let rad0 = crate::fast::Stage2::rad_of(&tight_win);
+    let rad1 = second_g.map(|sg| {
+        crate::fast::Stage2::rad_of(&crate::job::Window {
+            floor: bounds_arr[sg].0,
+            bound: bounds_arr[sg].1,
+        })
+    });
 
     let threads = threads.max(1);
     let mode5_width = crate::spend::EpochWidth::for_kind(crate::kind::LockKind::Tags80V2);
@@ -1803,6 +1878,8 @@ pub fn grind(
             for _ in 0..threads {
                 let fasts_ref = &fasts;
                 let filter_ref = &first_filter;
+                let stage2_ref = stage2.as_ref().map(|s| (s, rad0));
+                let sec_gate_ref = second_g.zip(rad1).map(|(sg, r)| (&fasts[sg], r));
                 let b0_ref = &b0_table;
                 let b1_ref = &b1_table;
                 let best_k_ref = &best_k;
@@ -1844,6 +1921,8 @@ pub fn grind(
                             &fasts_ref[tight_g],
                             &fasts_ref[H_GATES],
                             filter_ref,
+                            stage2_ref,
+                            sec_gate_ref,
                             xor_mask,
                             or_mask,
                             a,

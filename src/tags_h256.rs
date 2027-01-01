@@ -1220,13 +1220,19 @@ pub fn grind_with_options(
     let tight_g = layout.tight_gate();
     let second_g = layout.second_gate();
     let (tight_a, tight_l) = bounds_arr[tight_g];
-    let first_filter = crate::fast::Filter::new(
-        &filter_keys,
-        &[crate::job::Window {
-            floor: tight_a,
-            bound: tight_l,
-        }],
-    );
+    let tight_win = crate::job::Window {
+        floor: tight_a,
+        bound: tight_l,
+    };
+    let first_filter = crate::fast::Filter::new(&filter_keys, &[tight_win]);
+    let stage2 = crate::fast::Stage2::new(&filter_keys);
+    let rad0 = crate::fast::Stage2::rad_of(&tight_win);
+    let rad1 = second_g.map(|sg| {
+        crate::fast::Stage2::rad_of(&crate::job::Window {
+            floor: bounds_arr[sg].0,
+            bound: bounds_arr[sg].1,
+        })
+    });
 
     let threads = threads.max(1);
     let sh = layout.sighash_type;
@@ -1309,6 +1315,8 @@ pub fn grind_with_options(
             for _ in 0..threads {
                 let fasts_ref = &fasts;
                 let filter_ref = &first_filter;
+                let stage2_ref = stage2.as_ref().map(|s| (s, rad0));
+                let sec_gate_ref = second_g.zip(rad1).map(|(sg, r)| (&fasts[sg], r));
                 let tbl_ref = &table;
                 let best_k_ref = &best_k;
                 let win_ref = &winner;
@@ -1349,6 +1357,8 @@ pub fn grind_with_options(
                             &fasts_ref[tight_g],
                             &fasts_ref[H_GATES],
                             filter_ref,
+                            stage2_ref,
+                            sec_gate_ref,
                             xor_mask,
                             or_mask,
                             a,

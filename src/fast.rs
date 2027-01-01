@@ -396,6 +396,8 @@ impl EpochFast {
         d_tight: &Self,
         d_hub: &Self,
         filter: &Filter,
+        stage2: Option<(&Stage2, u32)>,
+        sec_gate: Option<(&Self, u32)>,
         xor_mask: u32,
         or_mask: u32,
         a: u64,
@@ -427,8 +429,22 @@ impl EpochFast {
                     break;
                 }
                 scanned += 1;
-                if filter.pass(&zh[l], &zt[l]) && on_hit(ks[l], vals[l], zt[l], zh[l]) {
-                    return scanned;
+                let hub_top = u32::from_be_bytes([zh[l][0], zh[l][1], zh[l][2], zh[l][3]]);
+                let tight_top = u32::from_be_bytes([zt[l][0], zt[l][1], zt[l][2], zt[l][3]]);
+                if filter.pass_top32(hub_top, tight_top) {
+                    if let Some((s2, rad0)) = stage2 {
+                        if !s2.pass(rad0, hub_top, tight_top) {
+                            continue;
+                        }
+                        if let Some((d_sec, rad1)) = sec_gate {
+                            if !s2.pass(rad1, hub_top, d_sec.digest_top32(vals[l])) {
+                                continue;
+                            }
+                        }
+                    }
+                    if on_hit(ks[l], vals[l], zt[l], zh[l]) {
+                        return scanned;
+                    }
                 }
             }
             k = k.saturating_add(LANES as u64);
@@ -529,7 +545,13 @@ enum Mode {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         arm: Option<(crate::fast_arm::ArmFast, crate::fast_arm::ArmFast)>,
         #[cfg(target_arch = "x86_64")]
-        x86: Option<Box<(crate::fast_x86::X86EpochFast, crate::fast_x86::X86EpochFast)>>,
+        x86: Option<
+            Box<(
+                crate::fast_x86::X86EpochFast,
+                crate::fast_x86::X86EpochFast,
+                Option<crate::fast_x86::X86EpochFast>,
+            )>,
+        >,
     },
     LegacyNonce {
         w: Fast,
@@ -605,12 +627,16 @@ impl Plan {
                             Topology::Chain => i0 + 1,
                             Topology::Star => e.order.len(),
                         };
-                        crate::fast_x86::X86EpochFast::new(e.digests.get(i0)?, &e.value)
-                            .zip(crate::fast_x86::X86EpochFast::new(
-                                e.digests.get(z0_idx)?,
-                                &e.value,
-                            ))
-                            .map(Box::new)
+                        let d1 = crate::fast_x86::X86EpochFast::new(e.digests.get(i0)?, &e.value)?;
+                        let d0 =
+                            crate::fast_x86::X86EpochFast::new(e.digests.get(z0_idx)?, &e.value)?;
+                        let d_sec = (e.topology == Topology::Star)
+                            .then(|| {
+                                let i1 = *e.order.get(1)? as usize;
+                                crate::fast_x86::X86EpochFast::new(e.digests.get(i1)?, &e.value)
+                            })
+                            .flatten();
+                        Some(Box::new((d1, d0, d_sec)))
                     })
                     .flatten();
                 Mode::Epoch {
@@ -749,8 +775,8 @@ impl Plan {
                 }
                 #[cfg(target_arch = "x86_64")]
                 if sha256::backend() == sha256::Backend::ShaNi {
-                    if let (Some(pair), Some(&first)) = (x86.as_deref(), e.order.first()) {
-                        let (xd1, xd0) = pair;
+                    if let (Some(triple), Some(&first)) = (x86.as_deref(), e.order.first()) {
+                        let (xd1, xd0, xd_sec) = triple;
                         // SAFETY: backend() confirmed ShaNi.
                         #[allow(
                             unsafe_code,
@@ -763,6 +789,7 @@ impl Plan {
                                 e,
                                 xd1,
                                 xd0,
+                                xd_sec.as_ref(),
                                 digests,
                                 first_filter,
                                 stage2.as_ref(),

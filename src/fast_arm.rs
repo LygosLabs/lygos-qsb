@@ -27,6 +27,7 @@ use std::arch::aarch64::{
     vld1q_u8, vorrq_u32, vqtbl2q_u8, vreinterpretq_u32_u8, vreinterpretq_u8_u32, vrev32q_u8,
     vsetq_lane_u32, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fast::{EpochFast, Fast, Filter, Stage2, Suffix};
 use crate::job::{
@@ -141,11 +142,356 @@ impl ArmFast {
         })
     }
 
+    /// Build directly from a full BIP-143 preimage and a 4-byte mutable slot offset
+    /// (e.g., `pre.len() - 8` for Mode-5 `nLockTime`, or `pre.len() - 44` for `0x81` `nSequence`).
+    pub(crate) fn from_preimage_4byte(pre: &[u8], slot_off: usize) -> Option<Self> {
+        if slot_off.saturating_add(4) > pre.len() {
+            return None;
+        }
+        let mut buf = Zeroizing::new(pre.to_vec());
+        buf[slot_off..slot_off + 4].fill(0);
+        let total_bits = (pre.len() as u64).checked_mul(8)?;
+        buf.push(0x80);
+        while buf.len() % 64 != 56 {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&total_bits.to_be_bytes());
+        let (chunks, _) = buf.as_chunks::<64>();
+        let skip_blocks = (slot_off / 64).min(chunks.len());
+        let mut mid = IV;
+        for blk in &chunks[..skip_blocks] {
+            crate::sha256::compress(&mut mid, blk);
+        }
+        let rem = &chunks[skip_blocks..];
+        let slot = slot_off % 64;
+        let var = (slot + 4).div_ceil(64).min(rem.len());
+        if var == 0 || var > 2 {
+            return None;
+        }
+        let mut head_words = [[0u32; 16]; 2];
+        for (dst, blk) in head_words.iter_mut().zip(rem.iter().take(var)) {
+            for (w, ch) in dst.iter_mut().zip(blk.as_chunks::<4>().0) {
+                *w = u32::from_be_bytes(*ch);
+            }
+        }
+        let kw: Vec<Kw> = rem[var..].iter().map(crate::sha256::kw_of).collect();
+        Some(Self {
+            mid,
+            slot,
+            slot_len: 4,
+            head_len: var,
+            head_words,
+            kw,
+        })
+    }
+
     /// Whether this template matches the Dual-52 layout (`slot == 44`, `slot_len == 4`,
     /// `head_len == 1`, `kw.is_empty()`): 4-byte aligned `nLockTime` in word 11 of a single block.
     #[inline]
     pub(crate) fn is_dual52(&self) -> bool {
         self.slot == 44 && self.slot_len == 4 && self.head_len == 1 && self.kw.is_empty()
+    }
+
+    /// Whether this template matches the `0x81` `nSequence` layout (`slot == 8`, `slot_len == 4`,
+    /// `head_len == 1`, `kw.is_empty()`): 4-byte aligned `nSequence` in word 2 of a single block.
+    #[inline]
+    pub(crate) fn is_dual8(&self) -> bool {
+        self.slot == 8 && self.slot_len == 4 && self.head_len == 1 && self.kw.is_empty()
+    }
+
+    /// Evaluate a single 4-byte LE value (for secondary gates / cold verification).
+    #[target_feature(enable = "neon,sha2")]
+    pub(crate) unsafe fn digest_one(&self, val_le: [u8; 4]) -> [u8; 32] {
+        let kp = K256.as_ptr();
+        let outer = OuterPre::new(kp);
+        let tp = TplPre::new(self, kp);
+        let zero = vdupq_n_u32(0);
+        let v = (vsetq_lane_u32::<0>(u32::from_be_bytes(val_le), zero), zero);
+        let out = tp.digest_2x(kp, &outer, [v, v]);
+        state_to_bytes(out[0].0, out[0].1)
+    }
+
+    /// Scan `k in [a, b)` for a star pair `(d_tight, d_hub)` where `val(k) = ((k as u32) ^ xor_mask) | or_mask`,
+    /// filtering with Stage-1 (`filter`), optional Stage-2 (`stage2`), and optional secondary gate (`sec_gate`)
+    /// before recomputing full digests and invoking `on_hit`. Returns tries scanned.
+    #[target_feature(enable = "neon,sha2")]
+    pub(crate) unsafe fn scan_pair_4byte<F>(
+        d_tight: &Self,
+        d_hub: &Self,
+        filter: &Filter,
+        stage2: Option<(&Stage2, u32)>,
+        sec_gate: Option<(&Self, u32)>,
+        xor_mask: u32,
+        or_mask: u32,
+        a: u64,
+        b: u64,
+        best_k: &AtomicU64,
+        on_hit: F,
+    ) -> u64
+    where
+        F: FnMut(u64, [u8; 4], [u8; 32], [u8; 32]) -> bool,
+    {
+        if d_tight.is_dual52() && d_hub.is_dual52() {
+            return Self::scan_pair_dual52_4x(
+                d_tight, d_hub, filter, stage2, sec_gate, xor_mask, or_mask, a, b, best_k, on_hit,
+            );
+        }
+        if d_tight.is_dual8() && d_hub.is_dual8() {
+            return Self::scan_pair_dual8_4x(
+                d_tight, d_hub, filter, stage2, sec_gate, xor_mask, or_mask, a, b, best_k, on_hit,
+            );
+        }
+        Self::scan_pair_generic_2x(
+            d_tight, d_hub, filter, stage2, sec_gate, xor_mask, or_mask, a, b, best_k, on_hit,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "neon,sha2")]
+    unsafe fn verify_pair_hit<F>(
+        kp: *const u32,
+        outer: &OuterPre,
+        d_tight: &Self,
+        d_hub: &Self,
+        stage2: Option<(&Stage2, u32)>,
+        sec_pre: Option<(&TplPre<'_>, u32)>,
+        k: u64,
+        val_u32: u32,
+        tight_top: u32,
+        hub_top: u32,
+        on_hit: &mut F,
+    ) -> bool
+    where
+        F: FnMut(u64, [u8; 4], [u8; 32], [u8; 32]) -> bool,
+    {
+        if let Some((s2, rad0)) = stage2 {
+            if !s2.pass(rad0, hub_top, tight_top) {
+                return false;
+            }
+            if let Some((sp, rad1)) = sec_pre {
+                let zero = vdupq_n_u32(0);
+                let v = (vsetq_lane_u32::<0>(val_u32.swap_bytes(), zero), zero);
+                let zs = sp.digest_2x(kp, outer, [v, v]);
+                let sec_top = vgetq_lane_u32::<0>(zs[0].0);
+                if !s2.pass(rad1, hub_top, sec_top) {
+                    return false;
+                }
+            }
+        }
+        let le = val_u32.to_le_bytes();
+        let ztb = d_tight.digest_one(le);
+        let zhb = d_hub.digest_one(le);
+        on_hit(k, le, ztb, zhb)
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "neon,sha2")]
+    unsafe fn scan_pair_dual52_4x<F>(
+        d_tight: &Self,
+        d_hub: &Self,
+        filter: &Filter,
+        stage2: Option<(&Stage2, u32)>,
+        sec_gate: Option<(&Self, u32)>,
+        xor_mask: u32,
+        or_mask: u32,
+        a: u64,
+        mut b: u64,
+        best_k: &AtomicU64,
+        mut on_hit: F,
+    ) -> u64
+    where
+        F: FnMut(u64, [u8; 4], [u8; 32], [u8; 32]) -> bool,
+    {
+        let kp = K256.as_ptr();
+        let outer = OuterPre::new(kp);
+        let dtp = ArmDual52Pre::new(d_tight, kp);
+        let dhp = ArmDual52Pre::new(d_hub, kp);
+        let sec_tpl = sec_gate.map(|(ds, rad1)| (TplPre::new(ds, kp), rad1));
+        let sec_ref = sec_tpl.as_ref().map(|(tp, rad1)| (tp, *rad1));
+        let mut k = a;
+        let mut scanned = 0u64;
+        while k < b {
+            if scanned.is_multiple_of(1 << 14) {
+                let cap = best_k.load(Ordering::Relaxed);
+                if k >= cap {
+                    break;
+                }
+                b = b.min(cap);
+            }
+            let ks = [0u64, 1, 2, 3].map(|l| k.saturating_add(l));
+            let vals = ks.map(|j| (u32::try_from(j).unwrap_or(u32::MAX) ^ xor_mask) | or_mask);
+            let bes = vals.map(u32::swap_bytes);
+            let zt = dtp.digest_top_4x(kp, &outer, bes);
+            let zh = dhp.digest_top_4x(kp, &outer, bes);
+            for l in 0..4usize {
+                if ks[l] >= b {
+                    break;
+                }
+                scanned += 1;
+                if filter.pass_top32(zh[l], zt[l])
+                    && Self::verify_pair_hit(
+                        kp,
+                        &outer,
+                        d_tight,
+                        d_hub,
+                        stage2,
+                        sec_ref,
+                        ks[l],
+                        vals[l],
+                        zt[l],
+                        zh[l],
+                        &mut on_hit,
+                    )
+                {
+                    return scanned;
+                }
+            }
+            k = k.saturating_add(4);
+        }
+        scanned
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "neon,sha2")]
+    unsafe fn scan_pair_dual8_4x<F>(
+        d_tight: &Self,
+        d_hub: &Self,
+        filter: &Filter,
+        stage2: Option<(&Stage2, u32)>,
+        sec_gate: Option<(&Self, u32)>,
+        xor_mask: u32,
+        or_mask: u32,
+        a: u64,
+        mut b: u64,
+        best_k: &AtomicU64,
+        mut on_hit: F,
+    ) -> u64
+    where
+        F: FnMut(u64, [u8; 4], [u8; 32], [u8; 32]) -> bool,
+    {
+        let kp = K256.as_ptr();
+        let outer = OuterPre::new(kp);
+        let dtp = ArmDual8Pre::new(d_tight, kp);
+        let dhp = ArmDual8Pre::new(d_hub, kp);
+        let sec_tpl = sec_gate.map(|(ds, rad1)| (TplPre::new(ds, kp), rad1));
+        let sec_ref = sec_tpl.as_ref().map(|(tp, rad1)| (tp, *rad1));
+        let mut k = a;
+        let mut scanned = 0u64;
+        while k < b {
+            if scanned.is_multiple_of(1 << 14) {
+                let cap = best_k.load(Ordering::Relaxed);
+                if k >= cap {
+                    break;
+                }
+                b = b.min(cap);
+            }
+            let ks = [0u64, 1, 2, 3].map(|l| k.saturating_add(l));
+            let vals = ks.map(|j| (u32::try_from(j).unwrap_or(u32::MAX) ^ xor_mask) | or_mask);
+            let bes = vals.map(u32::swap_bytes);
+            let zt = dtp.digest_top_4x(kp, &outer, bes);
+            let zh = dhp.digest_top_4x(kp, &outer, bes);
+            for l in 0..4usize {
+                if ks[l] >= b {
+                    break;
+                }
+                scanned += 1;
+                if filter.pass_top32(zh[l], zt[l])
+                    && Self::verify_pair_hit(
+                        kp,
+                        &outer,
+                        d_tight,
+                        d_hub,
+                        stage2,
+                        sec_ref,
+                        ks[l],
+                        vals[l],
+                        zt[l],
+                        zh[l],
+                        &mut on_hit,
+                    )
+                {
+                    return scanned;
+                }
+            }
+            k = k.saturating_add(4);
+        }
+        scanned
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "neon,sha2")]
+    unsafe fn scan_pair_generic_2x<F>(
+        d_tight: &Self,
+        d_hub: &Self,
+        filter: &Filter,
+        stage2: Option<(&Stage2, u32)>,
+        sec_gate: Option<(&Self, u32)>,
+        xor_mask: u32,
+        or_mask: u32,
+        a: u64,
+        mut b: u64,
+        best_k: &AtomicU64,
+        mut on_hit: F,
+    ) -> u64
+    where
+        F: FnMut(u64, [u8; 4], [u8; 32], [u8; 32]) -> bool,
+    {
+        let kp = K256.as_ptr();
+        let outer = OuterPre::new(kp);
+        let dtp = TplPre::new(d_tight, kp);
+        let dhp = TplPre::new(d_hub, kp);
+        let sec_tpl = sec_gate.map(|(ds, rad1)| (TplPre::new(ds, kp), rad1));
+        let zero = vdupq_n_u32(0);
+        let mut k = a;
+        let mut scanned = 0u64;
+        while k < b {
+            if scanned.is_multiple_of(1 << 14) {
+                let cap = best_k.load(Ordering::Relaxed);
+                if k >= cap {
+                    break;
+                }
+                b = b.min(cap);
+            }
+            let k0 = k;
+            let k1 = k.saturating_add(1);
+            let v0 = (u32::try_from(k0).unwrap_or(u32::MAX) ^ xor_mask) | or_mask;
+            let v1 = (u32::try_from(k1).unwrap_or(u32::MAX) ^ xor_mask) | or_mask;
+            let vals = [
+                (vsetq_lane_u32::<0>(v0.swap_bytes(), zero), zero),
+                (vsetq_lane_u32::<0>(v1.swap_bytes(), zero), zero),
+            ];
+            let zt = dtp.digest_2x(kp, &outer, vals);
+            let zh = dhp.digest_2x(kp, &outer, vals);
+            for (l, (kl, vl)) in [(k0, v0), (k1, v1)].into_iter().enumerate() {
+                if kl >= b {
+                    break;
+                }
+                scanned += 1;
+                let tight_top = vgetq_lane_u32::<0>(zt[l].0);
+                let hub_top = vgetq_lane_u32::<0>(zh[l].0);
+                if filter.pass_top32(hub_top, tight_top) {
+                    if let Some((s2, rad0)) = stage2 {
+                        if !s2.pass(rad0, hub_top, tight_top) {
+                            continue;
+                        }
+                        if let Some((ref sp, rad1)) = sec_tpl {
+                            let zs = sp.digest_2x(kp, &outer, [vals[l], vals[l]]);
+                            if !s2.pass(rad1, hub_top, vgetq_lane_u32::<0>(zs[0].0)) {
+                                continue;
+                            }
+                        }
+                    }
+                    let ztb = state_to_bytes(zt[l].0, zt[l].1);
+                    let zhb = state_to_bytes(zh[l].0, zh[l].1);
+                    if on_hit(kl, vl.to_le_bytes(), ztb, zhb) {
+                        return scanned;
+                    }
+                }
+            }
+            k = k.saturating_add(2);
+        }
+        scanned
     }
 }
 
@@ -452,6 +798,9 @@ struct OuterPre {
     wk2: uint32x4_t,
     wk3: uint32x4_t,
     su0_23: uint32x4_t,
+    /// Quad 15 round constants with `IV[0]` pre-folded into lane 3 (`K256[63] + IV[0] = 0x307b5f59`)
+    /// so `hash_top_4x` returns `H[0]` directly from `vsha256hq_u32` lane 0 with zero scalar post-adds.
+    k15_top: uint32x4_t,
 }
 
 impl OuterPre {
@@ -465,6 +814,8 @@ impl OuterPre {
         let wk2 = vaddq_u32(m2, kq(kp, 2));
         let wk3 = vaddq_u32(m3, kq(kp, 3));
         let su0_23 = vsha256su0q_u32(m2, m3);
+        let k15_top_arr = [K256[60], K256[61], K256[62], K256[63].wrapping_add(IV[0])];
+        let k15_top = vld1q_u32(k15_top_arr.as_ptr());
         Self {
             iv_a,
             iv_e,
@@ -473,6 +824,7 @@ impl OuterPre {
             wk2,
             wk3,
             su0_23,
+            k15_top,
         }
     }
 
@@ -571,18 +923,142 @@ impl OuterPre {
             kp, a0, e0, m00, m01, m02, m03, a1, e1, m10, m11, m12, m13, a2, e2, m20, m21, m22, m23,
             a3, e3, m30, m31, m32, m33
         );
-        // Quad 15: only H[0] (lane 0 of `a`) is needed, so skip `vsha256h2q_u32` on all 4 lanes.
-        let k15 = kq(kp, 15);
+        // Quad 15: only H[0] (lane 0 of `a`) is needed; `k15_top` pre-folds `K256[63] + IV[0]`,
+        // skipping `vsha256h2q_u32` and all 4 scalar post-adds.
+        let k15 = self.k15_top;
         a0 = vsha256hq_u32(a0, e0, vaddq_u32(m03, k15));
         a1 = vsha256hq_u32(a1, e1, vaddq_u32(m13, k15));
         a2 = vsha256hq_u32(a2, e2, vaddq_u32(m23, k15));
         a3 = vsha256hq_u32(a3, e3, vaddq_u32(m33, k15));
         [
-            vgetq_lane_u32::<0>(a0).wrapping_add(IV[0]),
-            vgetq_lane_u32::<0>(a1).wrapping_add(IV[0]),
-            vgetq_lane_u32::<0>(a2).wrapping_add(IV[0]),
-            vgetq_lane_u32::<0>(a3).wrapping_add(IV[0]),
+            vgetq_lane_u32::<0>(a0),
+            vgetq_lane_u32::<0>(a1),
+            vgetq_lane_u32::<0>(a2),
+            vgetq_lane_u32::<0>(a3),
         ]
+    }
+}
+
+/// 4-lane Dual-8 (`slot == 8, slot_len == 4, head_len == 1, kw.is_empty()`) NEON state for
+/// `0x81` `nSequence`: single-op `vsetq_lane_u32::<2>` splice, precomputed `wk1..wk3` and
+/// `su0_12/su0_23`, and 28/32 register-resident 4-lane execution.
+#[repr(C)]
+struct ArmDual8Pre {
+    mid_a: uint32x4_t,
+    mid_e: uint32x4_t,
+    b0_m0: uint32x4_t,
+    b0_m1: uint32x4_t,
+    b0_m2: uint32x4_t,
+    b0_m3: uint32x4_t,
+    wk1: uint32x4_t,
+    wk2: uint32x4_t,
+    wk3: uint32x4_t,
+    su0_12: uint32x4_t,
+    su0_23: uint32x4_t,
+}
+
+impl Drop for ArmDual8Pre {
+    fn drop(&mut self) {
+        // SAFETY: `ArmDual8Pre` is a plain-old-data `#[repr(C)]` struct of NEON vectors;
+        // volatile zero-fill prevents dead-store elimination of epoch SHA-256 midstate words.
+        unsafe {
+            std::ptr::write_volatile(self, std::mem::zeroed());
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ArmDual8Pre {
+    #[inline]
+    #[target_feature(enable = "neon,sha2")]
+    unsafe fn new(t: &ArmFast, kp: *const u32) -> Self {
+        let mid_a = vld1q_u32(t.mid.as_ptr());
+        let mid_e = vld1q_u32(t.mid.as_ptr().add(4));
+        let w = &t.head_words[0];
+        let b0_m0 = vld1q_u32(w.as_ptr());
+        let b0_m1 = vld1q_u32(w.as_ptr().add(4));
+        let b0_m2 = vld1q_u32(w.as_ptr().add(8));
+        let b0_m3 = vld1q_u32(w.as_ptr().add(12));
+        Self {
+            mid_a,
+            mid_e,
+            b0_m0,
+            b0_m1,
+            b0_m2,
+            b0_m3,
+            wk1: vaddq_u32(b0_m1, kq(kp, 1)),
+            wk2: vaddq_u32(b0_m2, kq(kp, 2)),
+            wk3: vaddq_u32(b0_m3, kq(kp, 3)),
+            su0_12: vsha256su0q_u32(b0_m1, b0_m2),
+            su0_23: vsha256su0q_u32(b0_m2, b0_m3),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,sha2")]
+    unsafe fn digest_top_4x(&self, kp: *const u32, outer: &OuterPre, seq_be: [u32; 4]) -> [u32; 4] {
+        let (mut a0, mut e0) = (self.mid_a, self.mid_e);
+        let (mut a1, mut e1) = (self.mid_a, self.mid_e);
+        let (mut a2, mut e2) = (self.mid_a, self.mid_e);
+        let (mut a3, mut e3) = (self.mid_a, self.mid_e);
+
+        let mut m00 = vsetq_lane_u32::<2>(seq_be[0], self.b0_m0);
+        let mut m10 = vsetq_lane_u32::<2>(seq_be[1], self.b0_m0);
+        let mut m20 = vsetq_lane_u32::<2>(seq_be[2], self.b0_m0);
+        let mut m30 = vsetq_lane_u32::<2>(seq_be[3], self.b0_m0);
+
+        let k0 = kq(kp, 0);
+        round_quad!(a0, e0, vaddq_u32(m00, k0));
+        round_quad!(a1, e1, vaddq_u32(m10, k0));
+        round_quad!(a2, e2, vaddq_u32(m20, k0));
+        round_quad!(a3, e3, vaddq_u32(m30, k0));
+        sched_quad!(m00, self.b0_m1, self.b0_m2, self.b0_m3);
+        sched_quad!(m10, self.b0_m1, self.b0_m2, self.b0_m3);
+        sched_quad!(m20, self.b0_m1, self.b0_m2, self.b0_m3);
+        sched_quad!(m30, self.b0_m1, self.b0_m2, self.b0_m3);
+
+        round_quad!(a0, e0, self.wk1);
+        round_quad!(a1, e1, self.wk1);
+        round_quad!(a2, e2, self.wk1);
+        round_quad!(a3, e3, self.wk1);
+        let mut m01 = vsha256su1q_u32(self.su0_12, self.b0_m3, m00);
+        let mut m11 = vsha256su1q_u32(self.su0_12, self.b0_m3, m10);
+        let mut m21 = vsha256su1q_u32(self.su0_12, self.b0_m3, m20);
+        let mut m31 = vsha256su1q_u32(self.su0_12, self.b0_m3, m30);
+
+        round_quad!(a0, e0, self.wk2);
+        round_quad!(a1, e1, self.wk2);
+        round_quad!(a2, e2, self.wk2);
+        round_quad!(a3, e3, self.wk2);
+        let mut m02 = vsha256su1q_u32(self.su0_23, m00, m01);
+        let mut m12 = vsha256su1q_u32(self.su0_23, m10, m11);
+        let mut m22 = vsha256su1q_u32(self.su0_23, m20, m21);
+        let mut m32 = vsha256su1q_u32(self.su0_23, m30, m31);
+
+        round_quad!(a0, e0, self.wk3);
+        round_quad!(a1, e1, self.wk3);
+        round_quad!(a2, e2, self.wk3);
+        round_quad!(a3, e3, self.wk3);
+        let mut m03 = vsha256su1q_u32(vsha256su0q_u32(self.b0_m3, m00), m01, m02);
+        let mut m13 = vsha256su1q_u32(vsha256su0q_u32(self.b0_m3, m10), m11, m12);
+        let mut m23 = vsha256su1q_u32(vsha256su0q_u32(self.b0_m3, m20), m21, m22);
+        let mut m33 = vsha256su1q_u32(vsha256su0q_u32(self.b0_m3, m30), m31, m32);
+
+        tail_quads_4x!(
+            kp, a0, e0, m00, m01, m02, m03, a1, e1, m10, m11, m12, m13, a2, e2, m20, m21, m22, m23,
+            a3, e3, m30, m31, m32, m33
+        );
+        outer.hash_top_4x(
+            kp,
+            vaddq_u32(a0, self.mid_a),
+            vaddq_u32(e0, self.mid_e),
+            vaddq_u32(a1, self.mid_a),
+            vaddq_u32(e1, self.mid_e),
+            vaddq_u32(a2, self.mid_a),
+            vaddq_u32(e2, self.mid_e),
+            vaddq_u32(a3, self.mid_a),
+            vaddq_u32(e3, self.mid_e),
+        )
     }
 }
 
