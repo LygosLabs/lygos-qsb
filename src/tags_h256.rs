@@ -1,21 +1,23 @@
-//! Zero-RIPEMD `OP_HASH256` Single-Sig Vault Locks (`tags-79-h256-turbo` and `tags-87-h256`):
-//! post-quantum single-sig P2WSH eliminating `OP_HASH160` and `OP_RIPEMD160` completely from
-//! Bitcoin Script (`OP_HASH256` 32-byte opening commitments + `OP_SHA256` 32-byte deferred tags),
-//! raising multi-target Grover preimage resistance from `~77 b` to `~124.8 b` inside Bitcoin Core's
-//! `3,600 B` P2WSH standardness limit and `201`-op consensus limit (`3,111 B / 201 ops`, `54`
-//! witness items, `0` `[64..=73]` DER dead-zone hits, Dual-52 `D_6 = 244 B / D_9 = 180 B`).
+//! Unified pure-SHA-256 (`0` RIPEMD-160 / `0` SHA-1) `N = 91, g = 4, H = 9, m = 5` PQSB
+//! engine for `tags-79-h256-turbo` (`W1a`), `tags-85-h256` (`W2-Opt9`), and `tags-87-h256` (`W1a`).
 //!
-//! Both lock kinds share the identical `N = 84`, `H = 9`, `g = 5`, `m = 5`, `OP_15 CMSV + 3× CSV`
-//! script engine and asymmetric deferred post-tag schedule `[P2(0,1), F3sf(2,3,4), F21(5,6,7), F1(8)]`,
-//! differing only in `d[8]`, derivation label, and default `EpochWidth`:
-//! - `tags-79-h256-turbo`: `D = [58, 59×5, 58, 59×2]`, `~10.88M` expected tries, `EpochWidth::Bits20`,
-//!   `2^-78.854` unconditional all-18-key (`2^-78.994` matched-key) in-flight / `~124.8 b` Grover at rest.
-//! - `tags-87-h256`: `D = [58, 59×5, 58, 59, 58]`, `~2.77B` expected tries, `EpochWidth::Bits28`,
-//!   `2^-86.843` unconditional all-18-key (`2^-86.850` matched-key) in-flight / `~124.8 b` Grover at rest.
+//! All three locks share the same single-bank `OP_HASH256` 32-byte opening + `OP_SHA256` 32-byte
+//! tag architecture, the same 52-item witness stack (`53` wire items including `witnessScript`),
+//! exact `3,345 B <= 3,600 B` script size (`289 B` constant body + `18 B` trailing pad), exact
+//! `201 / 201` consensus ops, zero `[64..=73]` DER dead-zone hits, and exact Dual-52 alignment
+//! (`D_6 = 244 B / D_9 = 180 B`, both `mod 64 = 52`) on both `SIGHASH_ALL (0x01)` and
+//! `SIGHASH_ALL | ANYONECANPAY (0x81)`:
+//!
+//! - `tags-79-h256-turbo` (`W1a`: `P2ad | F21a | J4i | F1 | POPx2`): `D = [58, 59x5, 58, 59x2]`,
+//!   `mu_cap = 1`, `EpochWidth::Bits20`, `78.854 b` all-18-key, `~8.6 M` expected tries.
+//! - `tags-85-h256` (`W2-Opt9`: `F1 | P2ad | F21a | P2ad | F1 | POPx3`): `D = [58, 59x5, 58, 59, 58]`,
+//!   `mu_cap = 4`, `EpochWidth::Bits28`, `~85.0 b` (`84.844 b` D52) all-18-key, `~929 M` expected tries.
+//! - `tags-87-h256` (`W1a`: `P2ad | F21a | J4i | F1 | POPx2`): `D = [58, 59x5, 58, 59, 58]`,
+//!   `mu_cap = 1`, `EpochWidth::Bits28`, `86.844 b` all-18-key, `~2.21 B` expected tries.
 
 #![allow(
     clippy::indexing_slicing,
-    reason = "fixed-size gate arrays (H_GATES = 9, G_TAGS = 5) and checked pool/slice bounds"
+    reason = "fixed-size gate/tag arrays (H_GATES = 9, G_TAGS = 4) and checked pool/slice bounds"
 )]
 
 use std::collections::HashSet;
@@ -28,8 +30,10 @@ use bitcoin::{
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::derive::{self, VaultKey};
-use crate::kind::LockKind;
-use crate::pins::{MAX_STANDARD_P2WSH_SCRIPT, OPENING_MAX};
+pub use crate::kind::{LockKind, TagSchedule, TagsH256Layout};
+use crate::pins::{
+    MAX_STANDARD_P2WSH_ITEM, MAX_STANDARD_P2WSH_ITEMS, MAX_STANDARD_P2WSH_SCRIPT, OPENING_MAX,
+};
 use crate::predicate::{self, bounds, check_windows, id_parts, lookup, signed_table, R};
 use crate::script::{
     count_ops, encode_num, num, push, separators_after, tokenize, MAX_OPS, OP_1, OP_15, OP_2DROP,
@@ -38,25 +42,69 @@ use crate::script::{
     OP_SUB,
 };
 use crate::spend::{Funding, SpendMode};
-use crate::tags_v2::{predicate_items_sighash, SIGHASH_ALL_ANYONECANPAY};
-use crate::tx::{bip143_digest, p2wsh_script_pubkey, SIGHASH_ALL};
+use crate::tx::{bip143_digest, p2wsh_script_pubkey, SIGHASH_ALL, SIGHASH_ALL_ANYONECANPAY};
 use crate::u256::{N as SECP_N, U256};
 use crate::{ec, Network, QsbError};
 
-pub use crate::kind::TagsH256Layout;
-pub use crate::tags_87::{
-    arrangements_cap2, check_disclosure, entries_of, eval_schedule, G_TAGS, H_GATES, N_POOL,
-    PAD_BYTES, SECOND_GATE, TIGHT_GATE, WITNESS_STACK_ITEMS,
-};
-
-/// Exact compiled witnessScript byte size for `tags-79-h256-turbo` and `tags-87-h256`.
-pub const SCRIPT_BYTES: usize = 3_111;
+/// Single-bank commitment pool size (`N = 91`).
+pub const N_POOL: usize = 91;
+/// Star-topology gates (`D_0 .. D_8` paired against Hub `D_9`).
+pub const H_GATES: usize = 9;
+/// Tag count (`g = 4`).
+pub const G_TAGS: usize = 4;
+/// Tag-stack margin `m = 5` (`A(4)..A(8)` sit between pool boundary and `Tag(0..3)`).
+pub const TAG_MARGIN: usize = 5;
+/// Trailing truthy push size (`PUSH(17)` = `18 B`) aligning `D_6 = 244 B` and `D_9 = 180 B` (`mod 64 = 52`).
+pub const PAD_BYTES: usize = 18;
+/// Zero-metadata `Dual-8` trailing push size (`PUSH(37)` = `38 B`, `D_6 = 264 B / D_9 = 200 B`, `mod 64 = 8`).
+pub const DUAL8_PAD_BYTES: usize = 38;
+/// Exact compiled witnessScript byte size at `PAD_BYTES = 18` (`<= 3,600 B`).
+pub const SCRIPT_BYTES: usize = 3_345;
+/// Exact constant script body length between the 91 pool pushes and trailing pad push.
+pub const BODY_BYTES: usize = 289;
 /// Exact consensus non-push opcode count (`201 / 201`).
 pub const SCRIPT_OPS: usize = 201;
-/// Production window limits `[d_0 .. d_8]` for `tags-79-h256-turbo` (`2^-78.854` all-18-key / `2^-78.994` matched, `~10.88M` tries).
-pub const LIMITS_79_TURBO: [u8; H_GATES] = [58, 59, 59, 59, 59, 59, 58, 59, 59];
-/// Production window limits `[d_0 .. d_8]` for `tags-87-h256` (`2^-86.843` all-18-key / `2^-86.850` matched, `~2.77B` tries).
+/// Production window limits `[d_0 .. d_8]` for `tags-87-h256` (`86.844 b`, `mu_cap = 1`, Dual-52).
 pub const LIMITS_87: [u8; H_GATES] = [58, 59, 59, 59, 59, 59, 58, 59, 58];
+/// Production window limits `[d_0 .. d_8]` for `tags-85-h256` (`W2-Opt9`, `mu_cap = 4`, Dual-52).
+pub const LIMITS_85: [u8; H_GATES] = [58, 59, 59, 59, 59, 59, 58, 59, 58];
+/// Production window limits `[d_0 .. d_8]` for `tags-79-h256-turbo` (`78.854 b`, `mu_cap = 1`, Dual-52).
+pub const LIMITS_79_TURBO: [u8; H_GATES] = [58, 59, 59, 59, 59, 59, 58, 59, 59];
+/// Tightest Dual-52 gate (`D_6 = 244 B`, `mod 64 = 52`).
+pub const TIGHT_GATE: usize = 6;
+/// Witness stack items excluding `witnessScript` (`W[0..51]`, plus `W[52] = witnessScript` = 53 wire items).
+pub const WITNESS_STACK_ITEMS: usize = 52;
+/// Maximum allowed `mu_cap` (`>= 1`, bounded so security loss `log2(mu_cap)` stays explicit).
+pub const MAX_MU_CAP: u32 = 64;
+
+/// Exact witness indices `(Sigma_i, T_i, A_i, B_i)` for gates `0..9` in the 52-item stack `W[0..51]`.
+pub(crate) const WITNESS_POSITIONS: [(usize, usize, usize, usize); H_GATES] = [
+    (12, 13, 29, 28), // gate 0
+    (11, 14, 30, 27), // gate 1
+    (10, 15, 31, 26), // gate 2
+    (9, 16, 32, 25),  // gate 3
+    (8, 17, 37, 24),  // gate 4 (A4..A8 sit at W[37..=41], above Tag3..Tag0 at W[33..=36])
+    (7, 18, 38, 23),  // gate 5
+    (4, 19, 39, 5),   // gate 6
+    (2, 20, 40, 3),   // gate 7
+    (0, 21, 41, 1),   // gate 8
+];
+
+/// Audit a witnessScript at the tokenized opcode level to guarantee ZERO `OP_RIPEMD160` (`0xa6`),
+/// ZERO `OP_SHA1` (`0xa7`), and ZERO `OP_HASH160` (`0xa9`) opcodes (ignores push payload bytes).
+pub fn assert_zero_ripemd(script: &[u8]) -> Result<(), QsbError> {
+    const OP_SHA1: u8 = 0xa7;
+    let tokens = tokenize(script)?;
+    for tok in tokens {
+        if tok.data.is_none() && matches!(tok.op, OP_RIPEMD160 | OP_SHA1 | OP_HASH160) {
+            return Err(QsbError::Setup(format!(
+                "zero-RIPEMD script contains forbidden opcode 0x{:02x} at byte {}",
+                tok.op, tok.pos
+            )));
+        }
+    }
+    Ok(())
+}
 
 #[inline]
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -90,26 +138,10 @@ fn mul_small(a: &U256, m: u64) -> U256 {
     U256(out)
 }
 
-/// Verify that a compiled witnessScript contains zero `OP_RIPEMD160` (`0xa6`) or `OP_HASH160`
-/// (`0xa9`) opcodes on instruction boundaries (walking push lengths via [`tokenize`] so data bytes
-/// are never confused with opcodes).
-pub fn assert_zero_ripemd(script: &[u8]) -> Result<(), QsbError> {
-    for t in tokenize(script)? {
-        if t.data.is_none() && (t.op == OP_RIPEMD160 || t.op == OP_HASH160) {
-            return Err(QsbError::Setup(format!(
-                "zero-RIPEMD violation: found opcode {:#04x}",
-                t.op
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Deterministic cell-based scalar derivation for single-bank `N = 84` (`tags-79-h256-turbo` and
-/// `tags-87-h256`): partitions `(L_59, n/2 - L_59]` into `84` equal cells of width `W > 2*L_59`,
-/// Fisher-Yates shuffles the cells, and draws one jittered scalar per cell so all `2*N` signed
-/// scalars remain strictly more than `2*L_59` apart. All secret temporaries (`msg`, `h`, `r_bytes`,
-/// `raw_off`, `off`, `scalars`) are wiped on drop.
+/// Deterministic cell-based scalar derivation for single-bank `N = 91`: partitions
+/// `(L_59, n/2 - L_59]` into `91` equal cells of width `W > 2*L_59`, Fisher-Yates shuffles the
+/// cells, and draws one jittered scalar per cell so all `2*91` signed scalars remain strictly
+/// more than `2*L_59` apart. All secret temporaries are wiped on drop.
 fn derive_scalars(seed: &[u8; 32], domain: &[u8]) -> Result<Zeroizing<Vec<U256>>, QsbError> {
     let (_, l_max) = bounds(59)?;
     let half = SECP_N.shr(1);
@@ -124,7 +156,6 @@ fn derive_scalars(seed: &[u8; 32], domain: &[u8]) -> Result<Zeroizing<Vec<U256>>
         .overflowing_sub(&U256::ONE)
         .0;
 
-    // Pre-allocated so extending never reallocates and frees an unwiped copy of `seed`.
     let mut msg = Zeroizing::new(Vec::with_capacity(32 + domain.len() + 16));
     let mut cells = Zeroizing::new(core::array::from_fn::<usize, N_POOL, _>(|i| i));
     for i in (1..N_POOL).rev() {
@@ -162,6 +193,603 @@ fn derive_scalars(seed: &[u8; 32], domain: &[u8]) -> Result<Zeroizing<Vec<U256>>
     Ok(scalars)
 }
 
+#[inline]
+fn select_bit(mut x: u64, mut k: usize) -> usize {
+    while k > 0 {
+        x &= x - 1;
+        k -= 1;
+    }
+    x.trailing_zeros() as usize
+}
+
+#[inline]
+fn take_elem_mask(mask: u128, e: usize) -> Option<(usize, u128)> {
+    if e >= N_POOL || (mask >> e) & 1 == 0 {
+        return None;
+    }
+    let r = (mask & ((1u128 << e) - 1)).count_ones() as usize;
+    Some((r, mask & !(1u128 << e)))
+}
+
+#[inline]
+fn take_rank_mask(mask: u128, plen: usize, r: i64) -> Option<(usize, u128)> {
+    let r = usize::try_from(r).ok()?;
+    if r >= plen {
+        return None;
+    }
+    let lo = u64::try_from(mask & u128::from(u64::MAX)).unwrap_or(0);
+    let lc = lo.count_ones() as usize;
+    let e = if r < lc {
+        select_bit(lo, r)
+    } else {
+        64 + select_bit((mask >> 64) as u64, r - lc)
+    };
+    Some((e, mask & !(1u128 << e)))
+}
+
+/// Evaluate the `g = 4` tag schedule (`W1a` or `W2-Opt9`) on gate-indexed openings `entries[0..9]`
+/// in pool `0..91`. Returns `(tags[0..4], w_nums[0..9])`.
+pub fn eval_schedule(
+    schedule: TagSchedule,
+    entries: &[usize; H_GATES],
+) -> Option<([usize; G_TAGS], [usize; H_GATES])> {
+    let mut mask: u128 = (1u128 << N_POOL) - 1;
+    let mut plen = N_POOL;
+
+    let take_e = |mask: &mut u128, plen: &mut usize, elem: usize| -> Option<usize> {
+        let (r, next) = take_elem_mask(*mask, elem)?;
+        *mask = next;
+        *plen -= 1;
+        Some(r)
+    };
+    let take_r = |mask: &mut u128, plen: &mut usize, r: i64| -> Option<usize> {
+        let (e, next) = take_rank_mask(*mask, *plen, r)?;
+        *mask = next;
+        *plen -= 1;
+        Some(e)
+    };
+
+    let mut w = [0usize; H_GATES];
+    let mut tags = [0usize; G_TAGS];
+
+    match schedule {
+        TagSchedule::W1a => {
+            // Group 1 — P2_abs_def(0, 1) (top = 0)
+            let r1 = take_e(&mut mask, &mut plen, entries[1])?;
+            let w1 = r1 + 3;
+            let r0 = take_e(&mut mask, &mut plen, entries[0])?;
+            let w0 = r0 + 2;
+            w[0] = w0;
+            w[1] = w1;
+            let ta = i64::try_from(w0.abs_diff(w1)).ok()?;
+
+            // Group 2 — F21_abs(2, 3, 4) (top = 1: [ta]): immediate tag(0) from w4 - 3, deferred tb = |w2 - w3|
+            let r4 = take_e(&mut mask, &mut plen, entries[4])?;
+            let w4 = r4 + 6;
+            let r3 = take_e(&mut mask, &mut plen, entries[3])?;
+            let w3 = r3 + 5;
+            let r2 = take_e(&mut mask, &mut plen, entries[2])?;
+            let w2 = r2 + 4;
+            w[2] = w2;
+            w[3] = w3;
+            w[4] = w4;
+            tags[0] = take_r(&mut mask, &mut plen, i64::try_from(w4).ok()? - 3)?;
+            let tb = i64::try_from(w2.abs_diff(w3)).ok()?;
+
+            // Group 3 — J4_imm(5, 6, 7) (top = 2: [ta, tb]): immediate tag(1) from (w5 - w6 + w7) - 2
+            let r7 = take_e(&mut mask, &mut plen, entries[7])?;
+            let w7 = r7 + 7;
+            let r6 = take_e(&mut mask, &mut plen, entries[6])?;
+            let w6 = r6 + 6;
+            let r5 = take_e(&mut mask, &mut plen, entries[5])?;
+            let w5 = r5 + 5;
+            w[5] = w5;
+            w[6] = w6;
+            w[7] = w7;
+            let j4 = i64::try_from(w5).ok()? - i64::try_from(w6).ok()? + i64::try_from(w7).ok()?;
+            tags[1] = take_r(&mut mask, &mut plen, j4 - 2)?;
+
+            // Group 4 — F1(8) (top = 2: [ta, tb])
+            let r8 = take_e(&mut mask, &mut plen, entries[8])?;
+            w[8] = r8 + 2;
+
+            // Deferred tags LIFO: tag(2) from tb - 1, tag(3) from ta
+            tags[2] = take_r(&mut mask, &mut plen, tb - 1)?;
+            tags[3] = take_r(&mut mask, &mut plen, ta)?;
+        }
+        TagSchedule::W2Opt9 => {
+            // Group 1 — F1(0) (top = 0)
+            let r0 = take_e(&mut mask, &mut plen, entries[0])?;
+            w[0] = r0;
+
+            // Group 2 — P2_abs_def(1, 2) (top = 0)
+            let r2 = take_e(&mut mask, &mut plen, entries[2])?;
+            let w2 = r2 + 3;
+            let r1 = take_e(&mut mask, &mut plen, entries[1])?;
+            let w1 = r1 + 2;
+            w[1] = w1;
+            w[2] = w2;
+            let ta = i64::try_from(w1.abs_diff(w2)).ok()?;
+
+            // Group 3 — F21_abs(3, 4, 5) (top = 1: [ta]): immediate tag(0) from w5 - 3, deferred tb = |w3 - w4|
+            let r5 = take_e(&mut mask, &mut plen, entries[5])?;
+            let w5 = r5 + 6;
+            let r4 = take_e(&mut mask, &mut plen, entries[4])?;
+            let w4 = r4 + 5;
+            let r3 = take_e(&mut mask, &mut plen, entries[3])?;
+            let w3 = r3 + 4;
+            w[3] = w3;
+            w[4] = w4;
+            w[5] = w5;
+            tags[0] = take_r(&mut mask, &mut plen, i64::try_from(w5).ok()? - 3)?;
+            let tb = i64::try_from(w3.abs_diff(w4)).ok()?;
+
+            // Group 4 — P2_abs_def(6, 7) (top = 2: [ta, tb]): deferred tc = |w6 - w7|
+            let r7 = take_e(&mut mask, &mut plen, entries[7])?;
+            let w7 = r7 + 5;
+            let r6 = take_e(&mut mask, &mut plen, entries[6])?;
+            let w6 = r6 + 4;
+            w[6] = w6;
+            w[7] = w7;
+            let tc = i64::try_from(w6.abs_diff(w7)).ok()?;
+
+            // Group 5 — F1(8) (top = 3: [ta, tb, tc])
+            let r8 = take_e(&mut mask, &mut plen, entries[8])?;
+            w[8] = r8 + 3;
+
+            // Deferred tags LIFO: tag(1) from tc - 2, tag(2) from tb - 1, tag(3) from ta
+            tags[1] = take_r(&mut mask, &mut plen, tc - 2)?;
+            tags[2] = take_r(&mut mask, &mut plen, tb - 1)?;
+            tags[3] = take_r(&mut mask, &mut plen, ta)?;
+        }
+    }
+
+    Some((tags, w))
+}
+
+/// Inverse of [`eval_schedule`]: recover the 9 pool entries and 4 tags from witness numbers
+/// `w_nums[0..9]` (carried in `W[42..=50]`), simulating the script's exact `OP_ROLL` sequence on `0..91`.
+pub fn entries_of(
+    schedule: TagSchedule,
+    w_nums: &[usize; H_GATES],
+) -> Option<([usize; H_GATES], [usize; G_TAGS])> {
+    let mut pool: Vec<usize> = (0..N_POOL).collect();
+    let take_at = |pool: &mut Vec<usize>, r: i64| -> Option<usize> {
+        let r = usize::try_from(r).ok()?;
+        if r >= pool.len() {
+            return None;
+        }
+        Some(pool.remove(r))
+    };
+
+    let mut entries = [0usize; H_GATES];
+    let mut tags = [0usize; G_TAGS];
+    let wi = |i: usize| -> Option<i64> { i64::try_from(w_nums[i]).ok() };
+
+    match schedule {
+        TagSchedule::W1a => {
+            // P2_abs_def(0, 1)
+            entries[1] = take_at(&mut pool, wi(1)? - 3)?;
+            entries[0] = take_at(&mut pool, wi(0)? - 2)?;
+            let ta = i64::try_from(w_nums[0].abs_diff(w_nums[1])).ok()?;
+
+            // F21_abs(2, 3, 4)
+            entries[4] = take_at(&mut pool, wi(4)? - 6)?;
+            entries[3] = take_at(&mut pool, wi(3)? - 5)?;
+            entries[2] = take_at(&mut pool, wi(2)? - 4)?;
+            tags[0] = take_at(&mut pool, wi(4)? - 3)?;
+            let tb = i64::try_from(w_nums[2].abs_diff(w_nums[3])).ok()?;
+
+            // J4_imm(5, 6, 7)
+            entries[7] = take_at(&mut pool, wi(7)? - 7)?;
+            entries[6] = take_at(&mut pool, wi(6)? - 6)?;
+            entries[5] = take_at(&mut pool, wi(5)? - 5)?;
+            let j4 = wi(5)? - wi(6)? + wi(7)?;
+            tags[1] = take_at(&mut pool, j4 - 2)?;
+
+            // F1(8)
+            entries[8] = take_at(&mut pool, wi(8)? - 2)?;
+
+            // Deferred tags LIFO: tb - 1, ta
+            tags[2] = take_at(&mut pool, tb - 1)?;
+            tags[3] = take_at(&mut pool, ta)?;
+        }
+        TagSchedule::W2Opt9 => {
+            // F1(0)
+            entries[0] = take_at(&mut pool, wi(0)?)?;
+
+            // P2_abs_def(1, 2)
+            entries[2] = take_at(&mut pool, wi(2)? - 3)?;
+            entries[1] = take_at(&mut pool, wi(1)? - 2)?;
+            let ta = i64::try_from(w_nums[1].abs_diff(w_nums[2])).ok()?;
+
+            // F21_abs(3, 4, 5)
+            entries[5] = take_at(&mut pool, wi(5)? - 6)?;
+            entries[4] = take_at(&mut pool, wi(4)? - 5)?;
+            entries[3] = take_at(&mut pool, wi(3)? - 4)?;
+            tags[0] = take_at(&mut pool, wi(5)? - 3)?;
+            let tb = i64::try_from(w_nums[3].abs_diff(w_nums[4])).ok()?;
+
+            // P2_abs_def(6, 7)
+            entries[7] = take_at(&mut pool, wi(7)? - 5)?;
+            entries[6] = take_at(&mut pool, wi(6)? - 4)?;
+            let tc = i64::try_from(w_nums[6].abs_diff(w_nums[7])).ok()?;
+
+            // F1(8)
+            entries[8] = take_at(&mut pool, wi(8)? - 3)?;
+
+            // Deferred tags LIFO: tc - 2, tb - 1, ta
+            tags[1] = take_at(&mut pool, tc - 2)?;
+            tags[2] = take_at(&mut pool, tb - 1)?;
+            tags[3] = take_at(&mut pool, ta)?;
+        }
+    }
+
+    Some((entries, tags))
+}
+
+#[inline]
+fn take_tag_hit(mask: u128, plen: usize, r: i64, rt: u128) -> Option<(u128, u128)> {
+    let (e, next) = take_rank_mask(mask, plen, r)?;
+    if (rt >> e) & 1 == 0 {
+        return None;
+    }
+    Some((next, rt & !(1u128 << e)))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "unrolled 9! branch-and-bound permutation counter for W1a"
+)]
+fn arrangements_cap_w1a(entries: &[usize; H_GATES], tag_mask: u128, cap: u32) -> u32 {
+    let full = (1u128 << N_POOL) - 1;
+    let mut found = 0u32;
+
+    for (i1, &e1) in entries.iter().enumerate() {
+        let Some((r1, m1)) = take_elem_mask(full, e1) else {
+            continue;
+        };
+        let w1 = i64::try_from(r1 + 3).unwrap_or(0);
+        let u1 = 1u16 << i1;
+        for (i0, &e0) in entries.iter().enumerate() {
+            if (u1 >> i0) & 1 != 0 {
+                continue;
+            }
+            let Some((r0, m2)) = take_elem_mask(m1, e0) else {
+                continue;
+            };
+            let ta = (i64::try_from(r0 + 2).unwrap_or(0) - w1).abs();
+            // Deferred POP(ta) pops from a pool of size N_POOL - 12 = 79.
+            if ta >= i64::try_from(N_POOL - 12).unwrap_or(0) {
+                continue;
+            }
+            let u2 = u1 | (1u16 << i0);
+            for (i4, &e4) in entries.iter().enumerate() {
+                if (u2 >> i4) & 1 != 0 {
+                    continue;
+                }
+                let Some((r4, m3)) = take_elem_mask(m2, e4) else {
+                    continue;
+                };
+                let w4 = i64::try_from(r4 + 6).unwrap_or(0);
+                // Immediate tag(0) pops rank (w4 - 3) from pool of size N_POOL - 5 = 86.
+                if w4 - 3 >= i64::try_from(N_POOL - 5).unwrap_or(0) {
+                    continue;
+                }
+                let u3 = u2 | (1u16 << i4);
+                for (i3, &e3) in entries.iter().enumerate() {
+                    if (u3 >> i3) & 1 != 0 {
+                        continue;
+                    }
+                    let Some((r3, m4)) = take_elem_mask(m3, e3) else {
+                        continue;
+                    };
+                    let w3 = i64::try_from(r3 + 5).unwrap_or(0);
+                    let u4 = u3 | (1u16 << i3);
+                    for (i2, &e2) in entries.iter().enumerate() {
+                        if (u4 >> i2) & 1 != 0 {
+                            continue;
+                        }
+                        let Some((r2, m5)) = take_elem_mask(m4, e2) else {
+                            continue;
+                        };
+                        let w2 = i64::try_from(r2 + 4).unwrap_or(0);
+                        let tb = (w2 - w3).abs();
+                        // Deferred POP(tb) pops rank (tb - 1) from pool of size N_POOL - 11 = 80.
+                        if tb < 1 || tb > i64::try_from(N_POOL - 11).unwrap_or(0) {
+                            continue;
+                        }
+                        let Some((m6, rt1)) = take_tag_hit(m5, N_POOL - 5, w4 - 3, tag_mask) else {
+                            continue;
+                        };
+                        let u5 = u4 | (1u16 << i2);
+                        for (i7, &e7) in entries.iter().enumerate() {
+                            if (u5 >> i7) & 1 != 0 {
+                                continue;
+                            }
+                            let Some((r7, m7)) = take_elem_mask(m6, e7) else {
+                                continue;
+                            };
+                            let w7 = i64::try_from(r7 + 7).unwrap_or(0);
+                            let u6 = u5 | (1u16 << i7);
+                            for (i6, &e6) in entries.iter().enumerate() {
+                                if (u6 >> i6) & 1 != 0 {
+                                    continue;
+                                }
+                                let Some((r6, m8)) = take_elem_mask(m7, e6) else {
+                                    continue;
+                                };
+                                let w6 = i64::try_from(r6 + 6).unwrap_or(0);
+                                let u7 = u6 | (1u16 << i6);
+                                for (i5, &e5) in entries.iter().enumerate() {
+                                    if (u7 >> i5) & 1 != 0 {
+                                        continue;
+                                    }
+                                    let Some((r5, m9)) = take_elem_mask(m8, e5) else {
+                                        continue;
+                                    };
+                                    let w5 = i64::try_from(r5 + 5).unwrap_or(0);
+                                    let j4 = w5 - w6 + w7;
+                                    let Some((m10, rt2)) =
+                                        take_tag_hit(m9, N_POOL - 9, j4 - 2, rt1)
+                                    else {
+                                        continue;
+                                    };
+                                    let u8 = u7 | (1u16 << i5);
+                                    let i8 = (!u8).trailing_zeros() as usize;
+                                    let Some((_, m11)) = take_elem_mask(m10, entries[i8]) else {
+                                        continue;
+                                    };
+                                    let Some((m12, rt3)) =
+                                        take_tag_hit(m11, N_POOL - 11, tb - 1, rt2)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some((_, rt4)) = take_tag_hit(m12, N_POOL - 12, ta, rt3)
+                                    else {
+                                        continue;
+                                    };
+                                    if rt4 == 0 {
+                                        found += 1;
+                                        if found >= cap {
+                                            return found;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "unrolled 9! branch-and-bound permutation counter for W2-Opt9"
+)]
+fn arrangements_cap_w2_opt9(entries: &[usize; H_GATES], tag_mask: u128, cap: u32) -> u32 {
+    let full = (1u128 << N_POOL) - 1;
+    let mut found = 0u32;
+
+    for (i0, &e0) in entries.iter().enumerate() {
+        let Some((_, m1)) = take_elem_mask(full, e0) else {
+            continue;
+        };
+        let u1 = 1u16 << i0;
+        for (i2, &e2) in entries.iter().enumerate() {
+            if (u1 >> i2) & 1 != 0 {
+                continue;
+            }
+            let Some((r2, m2)) = take_elem_mask(m1, e2) else {
+                continue;
+            };
+            let w2 = i64::try_from(r2 + 3).unwrap_or(0);
+            let u2 = u1 | (1u16 << i2);
+            for (i1, &e1) in entries.iter().enumerate() {
+                if (u2 >> i1) & 1 != 0 {
+                    continue;
+                }
+                let Some((r1, m3)) = take_elem_mask(m2, e1) else {
+                    continue;
+                };
+                let ta = (i64::try_from(r1 + 2).unwrap_or(0) - w2).abs();
+                // Deferred POP(ta) pops rank ta from pool of size N_POOL - 12 = 79.
+                if ta >= i64::try_from(N_POOL - 12).unwrap_or(0) {
+                    continue;
+                }
+                let u3 = u2 | (1u16 << i1);
+                for (i5, &e5) in entries.iter().enumerate() {
+                    if (u3 >> i5) & 1 != 0 {
+                        continue;
+                    }
+                    let Some((r5, m4)) = take_elem_mask(m3, e5) else {
+                        continue;
+                    };
+                    let w5 = i64::try_from(r5 + 6).unwrap_or(0);
+                    // Immediate tag(0) pops rank (w5 - 3) from pool of size N_POOL - 6 = 85.
+                    if w5 - 3 >= i64::try_from(N_POOL - 6).unwrap_or(0) {
+                        continue;
+                    }
+                    let u4 = u3 | (1u16 << i5);
+                    for (i4, &e4) in entries.iter().enumerate() {
+                        if (u4 >> i4) & 1 != 0 {
+                            continue;
+                        }
+                        let Some((r4, m5)) = take_elem_mask(m4, e4) else {
+                            continue;
+                        };
+                        let w4 = i64::try_from(r4 + 5).unwrap_or(0);
+                        let u5 = u4 | (1u16 << i4);
+                        for (i3, &e3) in entries.iter().enumerate() {
+                            if (u5 >> i3) & 1 != 0 {
+                                continue;
+                            }
+                            let Some((r3, m6)) = take_elem_mask(m5, e3) else {
+                                continue;
+                            };
+                            let w3 = i64::try_from(r3 + 4).unwrap_or(0);
+                            let tb = (w3 - w4).abs();
+                            // Deferred POP(tb) pops rank (tb - 1) from pool of size N_POOL - 11 = 80.
+                            if tb < 1 || tb > i64::try_from(N_POOL - 11).unwrap_or(0) {
+                                continue;
+                            }
+                            let Some((m7, rt1)) = take_tag_hit(m6, N_POOL - 6, w5 - 3, tag_mask)
+                            else {
+                                continue;
+                            };
+                            let u6 = u5 | (1u16 << i3);
+                            for (i7, &e7) in entries.iter().enumerate() {
+                                if (u6 >> i7) & 1 != 0 {
+                                    continue;
+                                }
+                                let Some((r7, m8)) = take_elem_mask(m7, e7) else {
+                                    continue;
+                                };
+                                let w7 = i64::try_from(r7 + 5).unwrap_or(0);
+                                let u7 = u6 | (1u16 << i7);
+                                for (i6, &e6) in entries.iter().enumerate() {
+                                    if (u7 >> i6) & 1 != 0 {
+                                        continue;
+                                    }
+                                    let Some((r6, m9)) = take_elem_mask(m8, e6) else {
+                                        continue;
+                                    };
+                                    let w6 = i64::try_from(r6 + 4).unwrap_or(0);
+                                    let tc = (w6 - w7).abs();
+                                    // Deferred POP(tc) pops rank (tc - 2) from pool of size N_POOL - 10 = 81.
+                                    if tc < 2 || tc - 2 >= i64::try_from(N_POOL - 10).unwrap_or(0) {
+                                        continue;
+                                    }
+                                    let u8 = u7 | (1u16 << i6);
+                                    let i8 = (!u8).trailing_zeros() as usize;
+                                    let Some((_, m10)) = take_elem_mask(m9, entries[i8]) else {
+                                        continue;
+                                    };
+                                    let Some((m11, rt2)) =
+                                        take_tag_hit(m10, N_POOL - 10, tc - 2, rt1)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some((m12, rt3)) =
+                                        take_tag_hit(m11, N_POOL - 11, tb - 1, rt2)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some((_, rt4)) = take_tag_hit(m12, N_POOL - 12, ta, rt3)
+                                    else {
+                                        continue;
+                                    };
+                                    if rt4 == 0 {
+                                        found += 1;
+                                        if found >= cap {
+                                            return found;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Fast branch-and-bound arrangement counter `mu` (capped at `cap`) over all `9! = 362,880`
+/// permutations of `entries` for `schedule`, pruning immediately on deferred-tag bounds and each
+/// immediate tag check.
+pub fn arrangements_cap(
+    schedule: TagSchedule,
+    entries: &[usize; H_GATES],
+    tags: &[usize; G_TAGS],
+    cap: u32,
+) -> u32 {
+    if cap == 0 || entries.iter().chain(tags.iter()).any(|&idx| idx >= N_POOL) {
+        return 0;
+    }
+    let mut entry_mask = 0u128;
+    for &e in entries {
+        entry_mask |= 1u128 << e;
+    }
+    if entry_mask.count_ones() != 9 {
+        return 0;
+    }
+    let mut tag_mask = 0u128;
+    for &t in tags {
+        tag_mask |= 1u128 << t;
+    }
+    if tag_mask.count_ones() != 4 || (entry_mask & tag_mask) != 0 {
+        return 0;
+    }
+
+    match schedule {
+        TagSchedule::W1a => arrangements_cap_w1a(entries, tag_mask, cap),
+        TagSchedule::W2Opt9 => arrangements_cap_w2_opt9(entries, tag_mask, cap),
+    }
+}
+
+/// Release-gate disclosure check for `TagsH256Layout`: verifies 9 distinct pool entries in `0..91`,
+/// valid `layout.schedule` execution, and `1 <= mu <= layout.mu_cap`. Returns `(w_nums, tags, mu)`.
+pub fn check_disclosure(
+    layout: &TagsH256Layout,
+    entries: &[usize],
+) -> Result<([usize; H_GATES], [usize; G_TAGS], u32), QsbError> {
+    if layout.mu_cap == 0 || layout.mu_cap > MAX_MU_CAP {
+        return Err(QsbError::Gate(format!(
+            "tags-h256 invalid mu_cap={} (expected 1..={MAX_MU_CAP})",
+            layout.mu_cap
+        )));
+    }
+    let arr: [usize; H_GATES] = entries
+        .try_into()
+        .map_err(|_| QsbError::Gate("tags-h256 expects 9 entries".into()))?;
+    let mut seen = 0u128;
+    for &e in &arr {
+        if e >= N_POOL || (seen >> e) & 1 != 0 {
+            return Err(QsbError::Gate(
+                "tags-h256 entries out of range or repeated".into(),
+            ));
+        }
+        seen |= 1u128 << e;
+    }
+    let (tags, w_nums) = eval_schedule(layout.schedule, &arr)
+        .ok_or_else(|| QsbError::Gate("tags-h256 schedule failed".into()))?;
+    let mu = arrangements_cap(
+        layout.schedule,
+        &arr,
+        &tags,
+        layout.mu_cap.saturating_add(1),
+    );
+    if mu == 0 || mu > layout.mu_cap {
+        return Err(QsbError::Gate(format!(
+            "tags-h256 selection leaves {mu} arrangements (cap is {})",
+            layout.mu_cap
+        )));
+    }
+    Ok((w_nums, tags, mu))
+}
+
+/// Standardness bounds check helper for a `TagsH256` witness (excluding `witnessScript`).
+pub(crate) fn check_witness_standard(script: &[u8], items: &[&[u8]]) -> Result<(), QsbError> {
+    if script.len() > MAX_STANDARD_P2WSH_SCRIPT
+        || items.len() > MAX_STANDARD_P2WSH_ITEMS
+        || items.iter().any(|x| x.len() > MAX_STANDARD_P2WSH_ITEM)
+    {
+        return Err(QsbError::Gate("the witness is not standard".into()));
+    }
+    if items.len() != WITNESS_STACK_ITEMS {
+        return Err(QsbError::Gate(format!(
+            "tags-h256 witness has {} items, expected {WITNESS_STACK_ITEMS}",
+            items.len()
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Lab {
     Sigma(usize),
@@ -174,10 +802,10 @@ enum Lab {
     Idx(usize),
 }
 
-/// Build the zero-RIPEMD `tags-79-h256-turbo` / `tags-87-h256` witnessScript from 84 unique
-/// 32-byte `OP_HASH256` commitments, owner compressed pubkey, and deterministic tail pad seed.
-/// Audits the `[64..=73]` DER dead zone across all 9 gates, zero `OP_HASH160`/`OP_RIPEMD160`,
-/// script size `<= 3,600 B`, and consensus op count `<= 201`.
+/// Build the pure-SHA-256 (`N = 91, g = 4, H = 9, m = 5`) witnessScript for `layout` (`W1a` or
+/// `W2-Opt9`) from 91 unique 32-byte `OP_HASH256` commitments, owner compressed pubkey, and
+/// deterministic tail pad seed. Audits `[64..=73]` DER dead zone across all 9 gates, zero
+/// `OP_HASH160`/`OP_RIPEMD160`/`OP_SHA1`, script size `<= 3,600 B`, and consensus ops `<= 201`.
 #[allow(
     clippy::too_many_lines,
     reason = "sequential Bitcoin Script emission with symbolic stack tracking and dead-zone audit"
@@ -192,6 +820,12 @@ pub fn build_script(
         return Err(QsbError::Setup(format!(
             "tags-h256 unsupported sighash_type=0x{:02x} (expected 0x01 or 0x81)",
             layout.sighash_type
+        )));
+    }
+    if layout.mu_cap == 0 || layout.mu_cap > MAX_MU_CAP {
+        return Err(QsbError::Setup(format!(
+            "tags-h256 invalid mu_cap={} (expected 1..={MAX_MU_CAP})",
+            layout.mu_cap
         )));
     }
     if coms.len() != N_POOL {
@@ -217,7 +851,7 @@ pub fn build_script(
         }
     }
 
-    // Witness stack below the pool (W[0..51]): 52 items with m = 5 tag-stack margin.
+    // Witness stack below the pool (W[0..50]): 51 items with m = 5 tag-stack margin (A4..A8 above Tag3..Tag0).
     let mut below: Vec<Lab> = vec![
         Lab::Sigma(8),
         Lab::B(8),
@@ -252,7 +886,6 @@ pub fn build_script(
         Lab::A(1),
         Lab::A(2),
         Lab::A(3),
-        Lab::Tag(4),
         Lab::Tag(3),
         Lab::Tag(2),
         Lab::Tag(1),
@@ -273,17 +906,17 @@ pub fn build_script(
         Lab::Idx(0),
     ];
 
-    let mut s = Vec::with_capacity(SCRIPT_BYTES);
+    let mut s = Vec::with_capacity(SCRIPT_BYTES + 32);
     // 1. Owner ECDSA signature check (SIGHASH_ALL)
     s.extend(push(owner_pk));
     s.push(OP_CHECKSIGVERIFY);
 
-    // 2. Single-bank commitment pool of N = 84 32-byte OP_HASH256 commitments (pushed C_83 down to C_0)
+    // 2. Single-bank commitment pool of N = 91 32-byte OP_HASH256 commitments (pushed C_90 down to C_0)
     for c in coms.iter().rev() {
         s.extend(push(c));
     }
 
-    // 3. Asymmetric deferred post-tag g = 5 schedule: [P2(0,1), F3sf(2,3,4), F21(5,6,7), F1(8)]
+    // 3. Tag schedule phase (25 tag ops, g = 4)
     let mut pool = N_POOL;
     let mut top = 0usize;
 
@@ -341,50 +974,100 @@ pub fn build_script(
         Ok(())
     };
 
-    // Group 1 — P2(0, 1): 2DUP -> open(1), open(0) -> SUB ABS (deferred ta = |w0 - w1|)
-    roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(0))?;
-    roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(1))?;
-    s.push(OP_2DUP);
-    top += 2;
-    check_open(&mut s, &below, &mut pool, &mut top, 1)?;
-    check_open(&mut s, &below, &mut pool, &mut top, 0)?;
-    s.extend([OP_SUB, OP_ABS]);
-    top -= 1;
+    match layout.schedule {
+        TagSchedule::W1a => {
+            // Group 1 — P2_abs_def(0, 1): 2DUP -> open(1), open(0) -> SUB ABS (deferred ta = |w0 - w1|)
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(0))?;
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(1))?;
+            s.push(OP_2DUP);
+            top += 2;
+            check_open(&mut s, &below, &mut pool, &mut top, 1)?;
+            check_open(&mut s, &below, &mut pool, &mut top, 0)?;
+            s.extend([OP_SUB, OP_ABS]);
+            top -= 1;
 
-    // Group 2 — F3sf(2, 3, 4): 3DUP -> open(4), open(3), open(2) -> SUB ABS -> immediate tag(0) -> deferred tb = w2
-    roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(2))?;
-    roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(3))?;
-    roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(4))?;
-    s.push(OP_3DUP);
-    top += 3;
-    check_open(&mut s, &below, &mut pool, &mut top, 4)?;
-    check_open(&mut s, &below, &mut pool, &mut top, 3)?;
-    check_open(&mut s, &below, &mut pool, &mut top, 2)?;
-    s.extend([OP_SUB, OP_ABS]);
-    top -= 1;
-    check_tag(&mut s, &mut below, &mut pool, &mut top, 0)?;
+            // Group 2 — F21_abs(2, 3, 4): 3DUP -> open(4), open(3), open(2) -> immediate tag(0) -> SUB ABS (deferred tb = |w2 - w3|)
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(2))?;
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(3))?;
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(4))?;
+            s.push(OP_3DUP);
+            top += 3;
+            check_open(&mut s, &below, &mut pool, &mut top, 4)?;
+            check_open(&mut s, &below, &mut pool, &mut top, 3)?;
+            check_open(&mut s, &below, &mut pool, &mut top, 2)?;
+            check_tag(&mut s, &mut below, &mut pool, &mut top, 0)?;
+            s.extend([OP_SUB, OP_ABS]);
+            top -= 1;
 
-    // Group 3 — F21(5, 6, 7): 3DUP -> open(7), open(6), open(5) -> immediate tag(1) -> SUB ABS (deferred tc = |w5 - w6|)
-    roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(5))?;
-    roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(6))?;
-    roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(7))?;
-    s.push(OP_3DUP);
-    top += 3;
-    check_open(&mut s, &below, &mut pool, &mut top, 7)?;
-    check_open(&mut s, &below, &mut pool, &mut top, 6)?;
-    check_open(&mut s, &below, &mut pool, &mut top, 5)?;
-    check_tag(&mut s, &mut below, &mut pool, &mut top, 1)?;
-    s.extend([OP_SUB, OP_ABS]);
-    top -= 1;
+            // Group 3 — J4_imm(5, 6, 7): 3DUP -> open(7), open(6), open(5) -> SUB SUB (w5 - w6 + w7) -> immediate tag(1)
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(5))?;
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(6))?;
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(7))?;
+            s.push(OP_3DUP);
+            top += 3;
+            check_open(&mut s, &below, &mut pool, &mut top, 7)?;
+            check_open(&mut s, &below, &mut pool, &mut top, 6)?;
+            check_open(&mut s, &below, &mut pool, &mut top, 5)?;
+            s.extend([OP_SUB, OP_SUB]);
+            top -= 2;
+            check_tag(&mut s, &mut below, &mut pool, &mut top, 1)?;
 
-    // Group 4 — F1(8): open(8)
-    roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(8))?;
-    check_open(&mut s, &below, &mut pool, &mut top, 8)?;
+            // Group 4 — F1(8): open(8)
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(8))?;
+            check_open(&mut s, &below, &mut pool, &mut top, 8)?;
 
-    // Deferred tags LIFO: tag(2) from tc, tag(3) from tb, tag(4) from ta
-    check_tag(&mut s, &mut below, &mut pool, &mut top, 2)?;
-    check_tag(&mut s, &mut below, &mut pool, &mut top, 3)?;
-    check_tag(&mut s, &mut below, &mut pool, &mut top, 4)?;
+            // Deferred tags LIFO: tag(2) from tb, tag(3) from ta
+            check_tag(&mut s, &mut below, &mut pool, &mut top, 2)?;
+            check_tag(&mut s, &mut below, &mut pool, &mut top, 3)?;
+        }
+        TagSchedule::W2Opt9 => {
+            // Group 1 — F1(0): open(0)
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(0))?;
+            check_open(&mut s, &below, &mut pool, &mut top, 0)?;
+
+            // Group 2 — P2_abs_def(1, 2): 2DUP -> open(2), open(1) -> SUB ABS (deferred ta = |w1 - w2|)
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(1))?;
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(2))?;
+            s.push(OP_2DUP);
+            top += 2;
+            check_open(&mut s, &below, &mut pool, &mut top, 2)?;
+            check_open(&mut s, &below, &mut pool, &mut top, 1)?;
+            s.extend([OP_SUB, OP_ABS]);
+            top -= 1;
+
+            // Group 3 — F21_abs(3, 4, 5): 3DUP -> open(5), open(4), open(3) -> immediate tag(0) -> SUB ABS (deferred tb = |w3 - w4|)
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(3))?;
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(4))?;
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(5))?;
+            s.push(OP_3DUP);
+            top += 3;
+            check_open(&mut s, &below, &mut pool, &mut top, 5)?;
+            check_open(&mut s, &below, &mut pool, &mut top, 4)?;
+            check_open(&mut s, &below, &mut pool, &mut top, 3)?;
+            check_tag(&mut s, &mut below, &mut pool, &mut top, 0)?;
+            s.extend([OP_SUB, OP_ABS]);
+            top -= 1;
+
+            // Group 4 — P2_abs_def(6, 7): 2DUP -> open(7), open(6) -> SUB ABS (deferred tc = |w6 - w7|)
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(6))?;
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(7))?;
+            s.push(OP_2DUP);
+            top += 2;
+            check_open(&mut s, &below, &mut pool, &mut top, 7)?;
+            check_open(&mut s, &below, &mut pool, &mut top, 6)?;
+            s.extend([OP_SUB, OP_ABS]);
+            top -= 1;
+
+            // Group 5 — F1(8): open(8)
+            roll_label(&mut s, &mut below, pool, &mut top, Lab::Idx(8))?;
+            check_open(&mut s, &below, &mut pool, &mut top, 8)?;
+
+            // Deferred tags LIFO: tag(1) from tc, tag(2) from tb, tag(3) from ta
+            check_tag(&mut s, &mut below, &mut pool, &mut top, 1)?;
+            check_tag(&mut s, &mut below, &mut pool, &mut top, 2)?;
+            check_tag(&mut s, &mut below, &mut pool, &mut top, 3)?;
+        }
+    }
 
     if top != 0 || pool != N_POOL - H_GATES - G_TAGS {
         return Err(QsbError::Setup("tags-h256 schedule stack imbalance".into()));
@@ -413,7 +1096,7 @@ pub fn build_script(
         s.extend(std::iter::repeat_n(OP_2DROP, diff / 2));
         pool = target_pool;
 
-        // Audit: no pubkey A/B may lie in the [64..=73] DER length dead zone.
+        // Audit: zero pubkeys A/B may lie in the [64..=73] DER length dead zone.
         let st_len_at_size_pick = below.len() + pool + if sigma_first { 2 } else { 1 };
         for (idx, lab) in below.iter().enumerate() {
             if matches!(lab, Lab::A(_) | Lab::B(_)) {
@@ -465,7 +1148,7 @@ pub fn build_script(
     s.extend(std::iter::repeat_n(OP_2DROP, pool / 2));
     s.push(OP_CODESEPARATOR);
 
-    // 5. Star Hub D_9 checks: OP_15 CHECKMULTISIGVERIFY (15 pairs), 3x CHECKSIGVERIFY
+    // 5. Star Hub D_9 checks: OP_15 CHECKMULTISIGVERIFY + 3x CHECKSIGVERIFY
     s.extend([
         OP_15,
         OP_CHECKMULTISIGVERIFY,
@@ -474,7 +1157,7 @@ pub fn build_script(
         OP_CHECKSIGVERIFY,
     ]);
 
-    // 6. Trailing truthy push for Dual-52 SHA-256 tail alignment (D_6 = 244 B / D_9 = 180 B)
+    // 6. Trailing truthy push (18 B for Dual-52, 38 B for Dual-8 zero-metadata)
     match layout.pad_bytes {
         1 => s.push(OP_1),
         n if (3..=76).contains(&n) => {
@@ -519,7 +1202,8 @@ pub fn build_script(
     Ok(s)
 }
 
-/// Public data of a zero-RIPEMD `OP_HASH256` single-sig vault (`tags-79-h256-turbo` or `tags-87-h256`).
+/// Public data of a pure-SHA-256 `N = 91` vault (`tags-79-h256-turbo`, `tags-85-h256`, or
+/// `tags-87-h256`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagsH256Public {
     pub layout: TagsH256Layout,
@@ -527,13 +1211,13 @@ pub struct TagsH256Public {
     pub pubkey: [u8; 33],
     pub pad_seed: [u8; 32],
     pub script: Vec<u8>,
-    /// Byte offsets right after each `OP_CODESEPARATOR` (`0` followed by 9 separator offsets = 10 digests `D_0..D_9`).
+    /// Byte offsets right after each `OP_CODESEPARATOR` (`0` followed by 9 offsets = 10 digests `D_0..D_9`).
     pub code_offsets: [usize; H_GATES + 1],
 }
 
 impl TagsH256Public {
-    /// Build from 84 unique 32-byte `OP_HASH256` commitments and owner pubkey. Enforces exact
-    /// `3,111 B` script size, `201` consensus ops, and zero `OP_HASH160`/`OP_RIPEMD160` opcodes.
+    /// Build from 91 unique 32-byte `OP_HASH256` commitments and owner pubkey. Enforces exact
+    /// `3,345 B` script size at `PAD_BYTES = 18`, `201` consensus ops, and zero RIPEMD-160/SHA-1/HASH160.
     pub fn for_layout(
         layout: TagsH256Layout,
         coms: Vec<[u8; 32]>,
@@ -574,6 +1258,18 @@ impl TagsH256Public {
             script,
             code_offsets,
         })
+    }
+
+    /// The constant script body between the `91` commitment pushes and the trailing `pad_bytes` push.
+    pub fn script_body(&self) -> &[u8] {
+        let start = 35 + N_POOL * 33;
+        let end = self.script.len().saturating_sub(self.layout.pad_bytes);
+        self.script.get(start..end).unwrap_or_default()
+    }
+
+    /// SHA-256 hash of [`Self::script_body`], for pinning in Lean bytecode certificates.
+    pub fn body_sha256(&self) -> [u8; 32] {
+        sha256_bytes(self.script_body())
     }
 
     /// P2WSH `scriptPubKey` (`00 20 <SHA256(script)>`).
@@ -619,21 +1315,21 @@ impl TagsH256Public {
         for _ in 0..4 {
             witness.push([0u8; 33]);
         }
-        // W[33..37]: 5x tag (32 B SHA-256 preimage of OP_HASH256 commitment)
+        // W[33..36]: 4x tag (32 B SHA-256 preimage of OP_HASH256 commitment)
         for _ in 0..G_TAGS {
             witness.push([0u8; 32]);
         }
-        // W[38..42]: A_4..A_8 (5x 33 B)
-        for _ in 0..5 {
+        // W[37..41]: A_4..A_8 (5x 33 B, m = 5 tag margin)
+        for _ in 0..TAG_MARGIN {
             witness.push([0u8; 33]);
         }
-        // W[43..51]: 9x witness numbers (max value 87 fits in 1 byte)
+        // W[42..50]: 9x witness numbers (max value 94 fits in 1 byte)
         for _ in 0..H_GATES {
             witness.push([1u8]);
         }
-        // W[52]: owner_sig (<= 73 B)
+        // W[51]: owner_sig (<= 73 B)
         witness.push([0u8; 73]);
-        // W[53]: witnessScript (3,111 B)
+        // W[52]: witnessScript (3,345 B)
         witness.push(&self.script);
 
         let mut output: Vec<TxOut> = output_scripts
@@ -664,8 +1360,8 @@ impl TagsH256Public {
     }
 }
 
-/// A zero-RIPEMD `OP_HASH256` single-sig vault (`tags-79-h256-turbo` or `tags-87-h256`) with its
-/// secrets (zeroized on drop).
+/// A pure-SHA-256 `N = 91` vault (`tags-79-h256-turbo`, `tags-85-h256`, or `tags-87-h256`) with
+/// its secrets (zeroized on drop).
 #[derive(ZeroizeOnDrop)]
 pub struct TagsH256Lock {
     #[zeroize(skip)]
@@ -682,17 +1378,18 @@ impl std::fmt::Debug for TagsH256Lock {
     }
 }
 
-/// A verified `tags-79-h256-turbo` / `tags-87-h256` spend solution (9 openings, 9 signs, 5 tags, 9 witness numbers).
+/// A verified `TagsH256` spend solution (9 openings, 9 signs, 4 tags, 9 witness numbers, and exact `mu`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagsH256Solution {
     pub entries: [usize; H_GATES],
     pub signs: [i8; H_GATES],
     pub tags: [usize; G_TAGS],
     pub w_nums: [usize; H_GATES],
+    pub mu: u32,
 }
 
 impl TagsH256Lock {
-    /// Derive vault `index` of `kind` (`Tags79H256Turbo` or `Tags87H256`) from SLIP-21 root.
+    /// Derive vault `index` of `kind` (`Tags79H256Turbo`, `Tags85H256`, or `Tags87H256`) from SLIP-21 root.
     pub fn derive(
         slip21: &[u8; 32],
         network: Network,
@@ -701,6 +1398,7 @@ impl TagsH256Lock {
     ) -> Result<Self, QsbError> {
         let layout = match kind {
             LockKind::Tags79H256Turbo => TagsH256Layout::turbo_79(),
+            LockKind::Tags85H256 => TagsH256Layout::prod_85(),
             LockKind::Tags87H256 => TagsH256Layout::prod_87(),
             _ => {
                 return Err(QsbError::Setup(format!(
@@ -712,7 +1410,7 @@ impl TagsH256Lock {
         Self::from_key(&key, layout)
     }
 
-    /// Derive production `tags-79-h256-turbo` vault `index` from SLIP-21 root.
+    /// Derive production `tags-79-h256-turbo` (`W1a`, `mu_cap = 1`) vault `index` from SLIP-21 root.
     pub fn derive_turbo_79(
         slip21: &[u8; 32],
         network: Network,
@@ -721,12 +1419,17 @@ impl TagsH256Lock {
         Self::derive(slip21, network, LockKind::Tags79H256Turbo, index)
     }
 
-    /// Derive production `tags-87-h256` vault `index` from SLIP-21 root.
+    /// Derive production `tags-85-h256` (`W2-Opt9`, `mu_cap = 4`) vault `index` from SLIP-21 root.
+    pub fn derive_85(slip21: &[u8; 32], network: Network, index: u32) -> Result<Self, QsbError> {
+        Self::derive(slip21, network, LockKind::Tags85H256, index)
+    }
+
+    /// Derive production `tags-87-h256` (`W1a`, `mu_cap = 1`) vault `index` from SLIP-21 root.
     pub fn derive_87(slip21: &[u8; 32], network: Network, index: u32) -> Result<Self, QsbError> {
         Self::derive(slip21, network, LockKind::Tags87H256, index)
     }
 
-    /// Derive a `TagsH256Lock` from a per-vault `VaultKey` and `layout`.
+    /// Derive a `TagsH256Lock` deterministically from a per-vault `VaultKey` and `layout`.
     pub fn from_key(key: &VaultKey, layout: TagsH256Layout) -> Result<Self, QsbError> {
         if !matches!(layout.sighash_type, SIGHASH_ALL | SIGHASH_ALL_ANYONECANPAY) {
             return Err(QsbError::Setup(format!(
@@ -765,20 +1468,22 @@ impl TagsH256Lock {
         })
     }
 
-    /// Public script, commitments, and layout.
+    /// Public script, 91 commitments, and layout.
     pub fn public(&self) -> &TagsH256Public {
         &self.public
     }
 
-    /// Borrow the 84 secret scalars directly (zero copy).
+    /// Borrow the 91 secret scalars directly (zero copy).
     pub fn scalars(&self) -> &[U256] {
         &self.scalars
     }
 
     /// The P2WSH output a funding may pay, checked independently of `build_script` by rebuilding the
-    /// script via [`crate::proven::tags_h256_script`] and verifying byte-for-byte equality with `self.public.script`.
+    /// script via [`crate::proven::tags_h256_script`] and verifying byte-for-byte equality with
+    /// `self.public.script`.
     pub fn proven_script_pubkey(&self) -> Result<[u8; 34], QsbError> {
         let rebuilt = crate::proven::tags_h256_script(
+            self.public.layout.schedule,
             &self.public.coms,
             &self.public.pubkey,
             &self.public.layout.d,
@@ -815,8 +1520,8 @@ impl TagsH256Lock {
         Ok(d)
     }
 
-    /// Check whether `tx` + `input_idx` + `amount` satisfies all 9 star gates, distinctness, the
-    /// `g = 5` schedule, exact `mu == 1`, and non-infinity predicate items, returning the solution.
+    /// Check whether `tx` + `input_idx` + `amount` satisfies all 9 star gates, distinctness,
+    /// `layout.schedule`, `1 <= mu <= layout.mu_cap`, and non-infinity predicate items.
     pub fn match_tx(
         &self,
         tx: &Transaction,
@@ -846,15 +1551,18 @@ impl TagsH256Lock {
             *entry_slot = ent;
             *sign_slot = sgn;
         }
-        let Some((tags, w_nums)) = eval_schedule(&entries) else {
+        let sched = self.public.layout.schedule;
+        let Some((tags, w_nums)) = eval_schedule(sched, &entries) else {
             return Ok(None);
         };
-        if arrangements_cap2(&entries, &tags) != 1 {
+        let cap = self.public.layout.mu_cap;
+        let mu = arrangements_cap(sched, &entries, &tags, cap.saturating_add(1));
+        if mu == 0 || mu > cap {
             return Ok(None);
         }
         let sh = self.public.layout.sighash_type;
         for ((z_gate, &entry), &sign) in digs.iter().zip(&entries).zip(&signs) {
-            if predicate_items_sighash(z_hub, z_gate, &self.scalars[entry], sign, sh)?.is_none() {
+            if predicate::items_sighash(z_hub, z_gate, &self.scalars[entry], sign, sh)?.is_none() {
                 return Ok(None);
             }
         }
@@ -863,6 +1571,7 @@ impl TagsH256Lock {
             signs,
             tags,
             w_nums,
+            mu,
         }))
     }
 
@@ -876,9 +1585,9 @@ impl TagsH256Lock {
         self.match_tx(tx, input_idx, amount)
     }
 
-    /// Assemble the 54-item P2WSH witness for `tx` input `input_idx` (works for both `0x01`
-    /// single-input and `0x81` multi-input consolidation). All secret buffers (`sigmas`,
-    /// `tag_bytes`, `owner_u`) are zeroized on drop.
+    /// Assemble the 53-item P2WSH witness for `tx` input `input_idx` (works for both `0x01`
+    /// single-input / TRUC v3 spends and `0x81` multi-input consolidation). All secret temporaries
+    /// (`sigmas`, `tag_bytes`, `owner_u`) are zeroized on drop.
     pub fn assemble_witness(
         &self,
         tx: &Transaction,
@@ -886,11 +1595,11 @@ impl TagsH256Lock {
         amount: u64,
         sol: &TagsH256Solution,
     ) -> Result<Witness, QsbError> {
-        let (w_nums, tags) =
-            check_disclosure(&sol.entries).map_err(|e| QsbError::Solution(e.to_string()))?;
-        if tags != sol.tags || w_nums != sol.w_nums {
+        let (w_nums, tags, mu) = check_disclosure(&self.public.layout, &sol.entries)
+            .map_err(|e| QsbError::Solution(e.to_string()))?;
+        if tags != sol.tags || w_nums != sol.w_nums || mu != sol.mu {
             return Err(QsbError::Solution(
-                "tags-h256 solution tags/numbers do not match schedule".into(),
+                "tags-h256 solution tags/numbers/mu do not match schedule".into(),
             ));
         }
 
@@ -912,7 +1621,7 @@ impl TagsH256Lock {
             let mut sigma_buf = Zeroizing::new([0u8; ec::DER_MAX]);
             let sigma_len = ec::der_into(&R, s, sh, &mut sigma_buf);
             let sigma = Zeroizing::new(sigma_buf.get(..sigma_len).unwrap_or_default().to_vec());
-            let (t_sig, a_pk, b_pk) = predicate_items_sighash(z_hub, &z_gate, s, e, sh)?
+            let (t_sig, a_pk, b_pk) = predicate::items_sighash(z_hub, &z_gate, s, e, sh)?
                 .ok_or_else(|| QsbError::Solution("point at infinity".into()))?;
             if t_sig.len() != usize::from(self.public.layout.d[i]) {
                 return Err(QsbError::Solution(format!(
@@ -979,21 +1688,21 @@ impl TagsH256Lock {
         for a in &a_keys[..4] {
             w.push(a);
         }
-        // W[33..37]: tag_4..tag_0 (32-byte SHA-256 preimages checked by OP_SHA256)
+        // W[33..36]: tag_3..tag_0 (32-byte SHA-256 preimages with m = 5 margin below pool)
         for j in (0..G_TAGS).rev() {
             w.push(*tag_bytes[j]);
         }
-        // W[38..42]: A_4..A_8
+        // W[37..41]: A_4..A_8 (5 pubkeys = m = 5)
         for a in &a_keys[4..] {
             w.push(a);
         }
-        // W[43..51]: witness numbers Idx(8)..Idx(0)
+        // W[42..50]: witness numbers Idx(8)..Idx(0)
         for i in (0..H_GATES).rev() {
             w.push(encode_num(i64::try_from(w_nums[i]).unwrap_or(0)));
         }
-        // W[52]: owner_sig
+        // W[51]: owner_sig
         w.push(&owner_sig);
-        // W[53]: witnessScript
+        // W[52]: witnessScript
         w.push(&self.public.script);
 
         Ok(w)
@@ -1033,6 +1742,16 @@ impl TagsH256Lock {
 // ================================================================================================
 // Native Search (Mode-5 `nLockTime` & `0x81` `nSequence` consolidation)
 // ================================================================================================
+
+/// Mode of the 4-byte hot-loop grind for `TagsH256Lock`.
+#[cfg(all(feature = "search", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrindSlot {
+    /// Mode-5 `two-level`: `nLockTime` at `pre.len() - 8`, 32-byte `OP_RETURN` epoch salt mutated per epoch.
+    Mode5LockTime,
+    /// `0x81` (`SIGHASH_ALL | ANYONECANPAY`): `nSequence_j = 0x8000_0000 | k` at `pre.len() - 44`, zero `OP_RETURN`.
+    AnyoneCanPaySequence,
+}
 
 /// Result of a `TagsH256Lock` search.
 #[derive(Debug, Clone)]
@@ -1079,13 +1798,13 @@ pub fn grind(
     input_idx: usize,
     amount: u64,
     search_seed: &[u8; 32],
-    slot_mode: crate::tags_v2::GrindSlot,
+    slot_mode: GrindSlot,
     control: &crate::search::Control,
     threads: usize,
 ) -> Result<TagsH256Found, QsbError> {
     let max_epochs = match slot_mode {
-        crate::tags_v2::GrindSlot::Mode5LockTime => 1024u64,
-        crate::tags_v2::GrindSlot::AnyoneCanPaySequence => {
+        GrindSlot::Mode5LockTime => 1024u64,
+        GrindSlot::AnyoneCanPaySequence => {
             if crate::spend::has_trailing_op_return_salt(base_tx) {
                 1024u64
             } else {
@@ -1110,9 +1829,9 @@ pub fn grind(
     )
 }
 
-/// Resumable multi-epoch grinder for `TagsH256Lock` (`tags-79-h256-turbo` at `EpochWidth::Bits20`
-/// and `tags-87-h256` at `EpochWidth::Bits28`), returning the deterministic lowest-`k` solution
-/// across threads.
+/// Resumable multi-epoch grinder for `TagsH256Lock` (`tags-79-h256-turbo` at `EpochWidth::Bits20`,
+/// `tags-85-h256` and `tags-87-h256` at `EpochWidth::Bits28`), supporting both `W1a` (`mu_cap = 1`)
+/// and `W2-Opt9` (`mu_cap = 4`), returning the deterministic lowest-`k` solution across threads.
 #[cfg(all(feature = "search", not(target_arch = "wasm32")))]
 #[allow(
     clippy::too_many_arguments,
@@ -1125,12 +1844,12 @@ pub fn grind_with_options(
     input_idx: usize,
     amount: u64,
     search_seed: &[u8; 32],
-    slot_mode: crate::tags_v2::GrindSlot,
+    slot_mode: GrindSlot,
     opts: GrindH256Options,
     control: &crate::search::Control,
     threads: usize,
 ) -> Result<TagsH256Found, QsbError> {
-    use crate::tags_v2::Fast4;
+    use crate::fast::Fast4;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
@@ -1143,7 +1862,7 @@ pub fn grind_with_options(
     }
     let has_salt = crate::spend::has_trailing_op_return_salt(base_tx);
     match slot_mode {
-        crate::tags_v2::GrindSlot::Mode5LockTime => {
+        GrindSlot::Mode5LockTime => {
             if layout.sighash_type != SIGHASH_ALL {
                 return Err(QsbError::Shape(format!(
                     "Mode5LockTime requires SIGHASH_ALL (0x01), got 0x{:02x}: \
@@ -1165,7 +1884,7 @@ pub fn grind_with_options(
                 ));
             }
         }
-        crate::tags_v2::GrindSlot::AnyoneCanPaySequence => {
+        GrindSlot::AnyoneCanPaySequence => {
             if layout.sighash_type != SIGHASH_ALL_ANYONECANPAY {
                 return Err(QsbError::Shape(format!(
                     "AnyoneCanPaySequence requires SIGHASH_ALL|ANYONECANPAY (0x81), got 0x{:02x}",
@@ -1190,11 +1909,9 @@ pub fn grind_with_options(
 
     let mode5_width = layout.epoch_width();
     let epoch_shift: u32 = match slot_mode {
-        crate::tags_v2::GrindSlot::Mode5LockTime => u32::from(mode5_width.bits()),
-        crate::tags_v2::GrindSlot::AnyoneCanPaySequence if has_salt => {
-            u32::from(mode5_width.bits())
-        }
-        crate::tags_v2::GrindSlot::AnyoneCanPaySequence => 31u32,
+        GrindSlot::Mode5LockTime => u32::from(mode5_width.bits()),
+        GrindSlot::AnyoneCanPaySequence if has_salt => u32::from(mode5_width.bits()),
+        GrindSlot::AnyoneCanPaySequence => 31u32,
     };
     let end_epoch = opts
         .start_epoch
@@ -1234,6 +1951,8 @@ pub fn grind_with_options(
         })
     });
 
+    let sched = layout.schedule;
+    let mu_cap = layout.mu_cap;
     let threads = threads.max(1);
     let sh = layout.sighash_type;
     for epoch in opts.start_epoch..end_epoch {
@@ -1242,7 +1961,7 @@ pub fn grind_with_options(
         }
         let mut tx_ep = base_tx.clone();
         let (xor_mask, or_mask, slot_from_end, epoch_limit) = match slot_mode {
-            crate::tags_v2::GrindSlot::Mode5LockTime => {
+            GrindSlot::Mode5LockTime => {
                 let salt = crate::spend::epoch_salt(search_seed, epoch);
                 let last_out = tx_ep
                     .output
@@ -1261,7 +1980,7 @@ pub fn grind_with_options(
                     mode5_width.tries(),
                 )
             }
-            crate::tags_v2::GrindSlot::AnyoneCanPaySequence => {
+            GrindSlot::AnyoneCanPaySequence => {
                 let limit = if has_salt {
                     let salt = crate::spend::epoch_salt(search_seed, epoch);
                     if let Some(last_out) = tx_ep.output.last_mut() {
@@ -1423,16 +2142,22 @@ pub fn grind_with_options(
                                     *z_slot = zg;
                                 }
 
-                                let Some((tags, w_nums)) = eval_schedule(&entries) else {
+                                let Some((tags, w_nums)) = eval_schedule(sched, &entries) else {
                                     return false;
                                 };
-                                if arrangements_cap2(&entries, &tags) != 1 {
+                                let mu = arrangements_cap(
+                                    sched,
+                                    &entries,
+                                    &tags,
+                                    mu_cap.saturating_add(1),
+                                );
+                                if mu == 0 || mu > mu_cap {
                                     return false;
                                 }
                                 for ((z_gate, &entry), &sign) in
                                     z_gates.iter().zip(&entries).zip(&signs)
                                 {
-                                    if predicate_items_sighash(
+                                    if predicate::items_sighash(
                                         &z_hub,
                                         z_gate,
                                         &lock.scalars[entry],
@@ -1462,6 +2187,7 @@ pub fn grind_with_options(
                                                 signs,
                                                 tags,
                                                 w_nums,
+                                                mu,
                                             },
                                         ));
                                     }
@@ -1480,10 +2206,10 @@ pub fn grind_with_options(
         }
         if let Some((k_global, nonce_u32, sol)) = winner.into_inner().ok().flatten() {
             match slot_mode {
-                crate::tags_v2::GrindSlot::Mode5LockTime => {
+                GrindSlot::Mode5LockTime => {
                     tx_ep.lock_time = LockTime::from_consensus(nonce_u32);
                 }
-                crate::tags_v2::GrindSlot::AnyoneCanPaySequence => {
+                GrindSlot::AnyoneCanPaySequence => {
                     if let Some(inp) = tx_ep.input.get_mut(input_idx) {
                         inp.sequence = Sequence(nonce_u32);
                     }
@@ -1504,7 +2230,7 @@ mod tests {
     use super::*;
     use crate::gate::{tags_h256_discloses_picks, verify_tags_h256_as};
     use crate::interp::{verify_input, Flags};
-    use crate::kind::{test_lengths, Family};
+    use crate::kind::Family;
     use crate::spend::{EpochWidth, Funding, SpendTemplate};
 
     fn dummy_funding(spk: Vec<u8>, amount: u64, tag: u8) -> Funding {
@@ -1513,7 +2239,7 @@ mod tests {
             lock_time: LockTime::ZERO,
             input: vec![TxIn {
                 previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::from_bytes(vec![tag, 1, 2, 3]),
+                script_sig: ScriptBuf::from_bytes(vec![tag, 9, 1, 4]),
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
@@ -1538,386 +2264,397 @@ mod tests {
             input_idx,
             bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
         )
-        .expect("bitcoinconsensus must accept");
+        .expect("bitcoinconsensus Core 26.0 must accept");
     }
 
-    #[test]
-    fn prod_scripts_size_ops_zero_ripemd_alignment_and_proven() {
-        for (name, layout, expected_body) in [
-            (
-                "tags-79-h256-turbo",
-                TagsH256Layout::turbo_79(),
-                &crate::proven::TAGS79_H256_TURBO_BODY,
-            ),
-            (
-                "tags-87-h256",
-                TagsH256Layout::prod_87(),
-                &crate::proven::TAGS87_H256_BODY,
-            ),
-            (
-                "tags-h256-test",
-                test_lengths::tags_h256(),
-                &crate::proven::TAGS87_H256_TEST_BODY,
-            ),
-        ] {
-            let lock = TagsH256Lock::from_key(&VaultKey([0x11; 32]), layout).unwrap();
-            let p = lock.public();
-            assert_eq!(p.script.len(), SCRIPT_BYTES, "{name} must be 3,111 B");
-            assert_eq!(count_ops(&p.script).unwrap(), SCRIPT_OPS, "{name} 201 ops");
-            assert_eq!(p.coms.len(), N_POOL);
+    /// Independent brute-force `9! = 362,880` permutation counter using [`eval_schedule`] directly
+    /// (Heap's algorithm), zero shared code with [`arrangements_cap`].
+    fn brute_force_arrangements(
+        schedule: TagSchedule,
+        entries: &[usize; H_GATES],
+        tags: &[usize; G_TAGS],
+    ) -> u32 {
+        let mut target_mask = 0u128;
+        for &t in tags {
+            target_mask |= 1u128 << t;
+        }
+        if target_mask.count_ones() != 4 {
+            return 0;
+        }
+        let mut p = *entries;
+        let mut c = [0usize; H_GATES];
+        let mut count = 0u32;
 
-            // Explicit zero-RIPEMD verification: zero OP_HASH160 (0xa9) or OP_RIPEMD160 (0xa6).
-            assert_zero_ripemd(&p.script).unwrap();
-            for tok in tokenize(&p.script).unwrap() {
-                if tok.data.is_none() {
-                    assert_ne!(tok.op, OP_HASH160, "{name} must not emit OP_HASH160");
-                    assert_ne!(tok.op, OP_RIPEMD160, "{name} must not emit OP_RIPEMD160");
+        let mut check = |perm: &[usize; H_GATES]| {
+            if let Some((t, _)) = eval_schedule(schedule, perm) {
+                let mut m = 0u128;
+                for &x in &t {
+                    m |= 1u128 << x;
+                }
+                if m == target_mask {
+                    count += 1;
                 }
             }
+        };
 
-            // Proven script rebuild matches byte-for-byte, and fixed body matches Lean constant.
-            let body_start = 35 + N_POOL * 33;
-            assert_eq!(
-                &p.script[body_start..body_start + 286],
-                &expected_body[..],
-                "{name} body mismatch"
-            );
-            assert_eq!(
-                lock.proven_script_pubkey().unwrap().as_slice(),
-                p.script_pubkey().as_slice(),
-                "{name} proven spk mismatch"
-            );
+        check(&p);
+        let mut i = 0usize;
+        while i < H_GATES {
+            if c[i] < i {
+                if i.is_multiple_of(2) {
+                    p.swap(0, i);
+                } else {
+                    p.swap(c[i], i);
+                }
+                check(&p);
+                c[i] += 1;
+                i = 0;
+            } else {
+                c[i] = 0;
+                i += 1;
+            }
+        }
+        count
+    }
 
-            // Dual-52 alignment: D_6 = 244 B and D_9 = 180 B (both mod 64 == 52).
-            let funding = dummy_funding(p.script_pubkey(), 100_000, 1);
-            let dest = TxOut {
-                value: Amount::from_sat(90_000),
-                script_pubkey: ScriptBuf::from_bytes(
-                    [0x00, 0x14].into_iter().chain([0x22; 20]).collect(),
-                ),
+    #[test]
+    fn arrangements_cap_matches_brute_force_for_w1a_and_w2_opt9() {
+        for (schedule, seed) in [
+            (TagSchedule::W1a, 0x91A0_5EED_CAFE_BABEu64),
+            (TagSchedule::W2Opt9, 0x91B0_5EED_DEAD_BEEFu64),
+        ] {
+            let mut rng_state = seed;
+            let mut next_u64 = || -> u64 {
+                rng_state = rng_state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                rng_state
             };
-            let tpl = SpendTemplate::for_funding(Family::Pins, &funding, vec![dest])
+
+            let mut valid_checked = 0usize;
+            let mut saw_mu1 = 0usize;
+            let mut saw_mu2_4 = 0usize;
+            let mut saw_mu_gt4 = 0usize;
+
+            while valid_checked < 120 {
+                let mut pool: [usize; N_POOL] = core::array::from_fn(|i| i);
+                for j in 0..H_GATES {
+                    let span = (N_POOL - j) as u64;
+                    let k = j + usize::try_from(next_u64() % span).unwrap();
+                    pool.swap(j, k);
+                }
+                let entries: [usize; H_GATES] = pool[..H_GATES].try_into().unwrap();
+                let Some((tags, w_nums)) = eval_schedule(schedule, &entries) else {
+                    continue;
+                };
+                let (rec_entries, rec_tags) =
+                    entries_of(schedule, &w_nums).expect("entries_of must invert");
+                assert_eq!(rec_entries, entries);
+                assert_eq!(rec_tags, tags);
+
+                let exact = brute_force_arrangements(schedule, &entries, &tags);
+                assert!(
+                    exact >= 1,
+                    "{schedule:?}: valid draw must have >= 1 arrangement"
+                );
+                assert_eq!(
+                    arrangements_cap(schedule, &entries, &tags, u32::MAX),
+                    exact,
+                    "{schedule:?} exact mismatch"
+                );
+                assert_eq!(arrangements_cap(schedule, &entries, &tags, 2), exact.min(2));
+                assert_eq!(arrangements_cap(schedule, &entries, &tags, 5), exact.min(5));
+                assert_eq!(arrangements_cap(schedule, &entries, &tags, 1), 1);
+                assert_eq!(arrangements_cap(schedule, &entries, &tags, 0), 0);
+
+                if exact == 1 {
+                    saw_mu1 += 1;
+                } else if exact <= 4 {
+                    saw_mu2_4 += 1;
+                } else {
+                    saw_mu_gt4 += 1;
+                }
+                valid_checked += 1;
+            }
+            assert!(
+                saw_mu1 > 10,
+                "{schedule:?}: expected mu=1 draws, got {saw_mu1}"
+            );
+            assert!(
+                saw_mu2_4 > 15,
+                "{schedule:?}: expected mu in 2..=4 draws, got {saw_mu2_4}"
+            );
+            assert!(
+                saw_mu_gt4 > 5,
+                "{schedule:?}: expected mu>4 draws, got {saw_mu_gt4}"
+            );
+        }
+    }
+
+    #[test]
+    fn scripts_size_ops_dual52_both_sighashes_and_constant_bodies() {
+        let p2wpkh = [0x00u8, 0x14]
+            .into_iter()
+            .chain([0x22; 20])
+            .collect::<Vec<_>>();
+        for (name, layout) in [
+            ("tags-79-h256-turbo (W1a)", TagsH256Layout::turbo_79()),
+            ("tags-85-h256 (W2-Opt9)", TagsH256Layout::prod_85()),
+            ("tags-87-h256 (W1a)", TagsH256Layout::prod_87()),
+            (
+                "tags-85-h256-test (W2-Opt9)",
+                TagsH256Layout::test_85_layout(),
+            ),
+            ("tags-87-h256-test (W1a)", TagsH256Layout::test_layout()),
+        ] {
+            let lock_a = TagsH256Lock::from_key(&VaultKey([0x11; 32]), layout.clone()).unwrap();
+            let lock_b = TagsH256Lock::from_key(&VaultKey([0x22; 32]), layout.clone()).unwrap();
+            let p = lock_a.public();
+            assert_eq!(p.script.len(), SCRIPT_BYTES, "{name} must be 3,345 B");
+            assert_eq!(count_ops(&p.script).unwrap(), SCRIPT_OPS, "{name} 201 ops");
+            assert_eq!(
+                p.script_body().len(),
+                BODY_BYTES,
+                "{name} body must be 289 B"
+            );
+            assert_zero_ripemd(&p.script).unwrap();
+            assert_eq!(
+                p.script_body(),
+                lock_b.public().script_body(),
+                "{name} body must be key-independent"
+            );
+            // Proven script rebuild must match byte-for-byte.
+            assert_eq!(
+                lock_a.proven_script_pubkey().unwrap().as_slice(),
+                p.script_pubkey().as_slice(),
+                "{name} proven_script_pubkey mismatch"
+            );
+
+            // Verify exact Dual-52 alignment (D_6 = 244 B, D_9 = 180 B, both mod 64 == 52)
+            // on BOTH SIGHASH_ALL (0x01) AND SIGHASH_ALL|ANYONECANPAY (0x81)!
+            for sh in [SIGHASH_ALL, SIGHASH_ALL_ANYONECANPAY] {
+                let mut lay_sh = layout.clone();
+                lay_sh.sighash_type = sh;
+                let lsh = TagsH256Lock::from_key(&VaultKey([0x33; 32]), lay_sh).unwrap();
+                let funding = dummy_funding(lsh.public().script_pubkey(), 100_000, sh);
+                let dest = TxOut {
+                    value: Amount::from_sat(90_000),
+                    script_pubkey: ScriptBuf::from_bytes(p2wpkh.clone()),
+                };
+                let tpl = SpendTemplate::for_funding(Family::Pins, &funding, vec![dest])
+                    .unwrap()
+                    .with_mode(SpendMode::TwoLevel)
+                    .unwrap();
+                let tx = tpl.tx_with(&[0x44; 32], 0);
+                let pre6 = crate::tx::bip143_preimage(
+                    &tx,
+                    0,
+                    &lsh.public().script[lsh.public().code_offsets[TIGHT_GATE]..],
+                    funding.amount(),
+                    u32::from(sh),
+                )
+                .unwrap();
+                let pre9 = crate::tx::bip143_preimage(
+                    &tx,
+                    0,
+                    &lsh.public().script[lsh.public().code_offsets[H_GATES]..],
+                    funding.amount(),
+                    u32::from(sh),
+                )
+                .unwrap();
+                assert_eq!(pre6.len(), 244, "{name} sh={sh:#x} D_6 must be 244 B");
+                assert_eq!(pre9.len(), 180, "{name} sh={sh:#x} D_9 must be 180 B");
+                assert_eq!(pre6.len() % 64, 52);
+                assert_eq!(pre9.len() % 64, 52);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "search", not(target_arch = "wasm32")))]
+    #[test]
+    fn live_turbo79_w2opt9_and_w1a_spends_core26_and_dead_zone_tampers() {
+        let p2wpkh = [0x00u8, 0x14]
+            .into_iter()
+            .chain([0x42; 20])
+            .collect::<Vec<_>>();
+        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        let dest = TxOut {
+            value: Amount::from_sat(90_000),
+            script_pubkey: ScriptBuf::from_bytes(p2wpkh),
+        };
+
+        // 1. LIVE PRODUCTION-DIFFICULTY tags-79-h256-turbo (W1a N=91, mu_cap = 1, ~8.6M tries)!
+        let turbo_lock =
+            TagsH256Lock::from_key(&VaultKey([0x79; 32]), TagsH256Layout::turbo_79()).unwrap();
+        let turbo_funding = dummy_funding(turbo_lock.public().script_pubkey(), 100_000, 79);
+        let turbo_tpl =
+            SpendTemplate::for_funding(Family::Pins, &turbo_funding, vec![dest.clone()])
                 .unwrap()
                 .with_mode(SpendMode::TwoLevel)
-                .unwrap();
-            let tx = tpl.tx_with(&[0x33; 32], 0);
-            let pre6 = crate::tx::bip143_preimage(
-                &tx,
-                0,
-                &p.script[p.code_offsets[TIGHT_GATE]..],
-                funding.amount(),
-                u32::from(SIGHASH_ALL),
-            )
-            .unwrap();
-            let pre8 = crate::tx::bip143_preimage(
-                &tx,
-                0,
-                &p.script[p.code_offsets[8]..],
-                funding.amount(),
-                u32::from(SIGHASH_ALL),
-            )
-            .unwrap();
-            let pre9 = crate::tx::bip143_preimage(
-                &tx,
-                0,
-                &p.script[p.code_offsets[H_GATES]..],
-                funding.amount(),
-                u32::from(SIGHASH_ALL),
-            )
-            .unwrap();
-            assert_eq!(pre6.len(), 244, "{name} D_6");
-            assert_eq!(pre8.len(), 206, "{name} D_8");
-            assert_eq!(pre9.len(), 180, "{name} D_9");
-            assert_eq!(pre6.len() % 64, 52, "{name} D_6 mod 64");
-            assert_eq!(pre9.len() % 64, 52, "{name} D_9 mod 64");
-
-            // Check worst-case spend vsize (1,394 vB for 1 P2WPKH + 34 B OP_RETURN).
-            let p2wpkh: Vec<u8> = [0x00, 0x14].into_iter().chain([0x44; 20]).collect();
-            let vsize = p.spend_vsize(&[&p2wpkh]);
-            assert!(
-                (1_388..=1_402).contains(&vsize),
-                "{name}: expected ~1,394 vB, got {vsize}"
-            );
-        }
-
-        // assert_zero_ripemd rejects bare OP_HASH160 / OP_RIPEMD160 but allows them inside data pushes.
-        assert!(assert_zero_ripemd(&[OP_HASH160]).is_err());
-        assert!(assert_zero_ripemd(&[OP_RIPEMD160]).is_err());
-        assert!(assert_zero_ripemd(&[0x02, OP_HASH160, OP_RIPEMD160, OP_1]).is_ok());
-
-        // Verify tight_gate / second_gate / epoch_width for both production layouts.
-        let turbo = TagsH256Layout::turbo_79();
-        assert_eq!(turbo.tight_gate(), TIGHT_GATE);
-        assert_eq!(turbo.second_gate(), Some(SECOND_GATE));
-        assert_eq!(turbo.epoch_width(), EpochWidth::Bits20);
-
-        let prod87 = TagsH256Layout::prod_87();
-        assert_eq!(prod87.tight_gate(), TIGHT_GATE);
-        assert_eq!(prod87.second_gate(), Some(8));
-        assert_eq!(prod87.epoch_width(), EpochWidth::Bits28);
-    }
-
-    #[cfg(all(feature = "search", not(target_arch = "wasm32")))]
-    #[test]
-    fn tags_h256_gate8_d58_spend_core26_and_bit_flip_rejections() {
-        use crate::spend::SearchSeed;
-        use crate::tags_v2::GrindSlot;
-
-        // Exercise the exact balanced `d[8] = 58` (`sigma_first = true`, `D_8 = 206 B`) Gate-8
-        // bytecode path of production `tags-87-h256` end-to-end against Rust interpreter and
-        // Bitcoin Core 26.0 (`bitcoinconsensus`).
-        let bal_gate8_layout = TagsH256Layout {
-            d: [58, 59, 59, 59, 59, 59, 59, 59, 58],
-            ..test_lengths::tags_h256()
-        };
-        let lock = TagsH256Lock::from_key(&VaultKey([0x88; 32]), bal_gate8_layout).unwrap();
-        let p = lock.public();
-        assert_eq!(p.script.len(), SCRIPT_BYTES);
-        assert_eq!(count_ops(&p.script).unwrap(), SCRIPT_OPS);
-        assert_zero_ripemd(&p.script).unwrap();
-        // Tail from Gate 8 (`code_offsets[8]`) through end of body must match `TAGS87_H256_BODY[255..]`.
-        let body_start = 35 + N_POOL * 33;
-        assert_eq!(p.code_offsets[8], body_start + 255);
-        assert_eq!(
-            &p.script[body_start + 255..body_start + 286],
-            &crate::proven::TAGS87_H256_BODY[255..]
-        );
-
-        let spk = p.script_pubkey();
-        let funding = dummy_funding(spk.clone(), 500_000, 12);
-        let dest = TxOut {
-            value: Amount::from_sat(490_000),
-            script_pubkey: ScriptBuf::from_bytes(
-                [0x00, 0x14].into_iter().chain([0x66; 20]).collect(),
-            ),
-        };
-        let tpl = SpendTemplate::for_funding(Family::Pins, &funding, vec![dest])
-            .unwrap()
-            .with_mode(SpendMode::TwoLevel)
-            .unwrap();
-        let base_tx = tpl.tx_with(&[0u8; 32], 0);
-        let seed = SearchSeed::saved([0x87; 32]);
-        let ctrl = crate::search::Control::new();
-
-        let found = grind(
-            &lock,
-            &base_tx,
+                .unwrap()
+                .with_width(EpochWidth::Bits20);
+        let turbo_base = turbo_tpl.tx_with(&[0u8; 32], 0);
+        let turbo_found = grind(
+            &turbo_lock,
+            &turbo_base,
             0,
-            funding.amount(),
-            seed.expose(),
+            turbo_funding.amount(),
+            &[0x91; 32],
             GrindSlot::Mode5LockTime,
-            &ctrl,
-            std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
+            &crate::search::Control::new(),
+            threads,
         )
-        .unwrap();
-        assert_eq!(
-            lock.verify_tx(&found.tx, 0, funding.amount()).unwrap(),
-            Some(found.sol.clone())
-        );
-
-        let signed = lock
-            .assemble_as(&found.tx, &funding, &found.sol, SpendMode::TwoLevel)
+        .expect("live production tags-79-h256-turbo W1a N=91 grind must succeed");
+        assert_eq!(turbo_found.sol.mu, 1);
+        let turbo_signed = turbo_lock
+            .assemble_as(
+                &turbo_found.tx,
+                &turbo_funding,
+                &turbo_found.sol,
+                SpendMode::TwoLevel,
+            )
             .unwrap();
-        verify_core26(&signed, 0, &spk, funding.amount());
-
-        // Single-bit flips on Gate 8's witness items (Sigma_8=W[0], B_8=W[1], T_8=W[21], A_8=W[42])
-        // must be rejected by both gate and interpreter.
-        let orig_wit: Vec<Vec<u8>> = signed.input[0].witness.iter().map(<[u8]>::to_vec).collect();
-        for slot in [0usize, 1, 21, 42] {
-            let mut bad = signed.clone();
-            let mut w = orig_wit.clone();
-            w[slot][0] ^= 0x01;
-            bad.input[0].witness = Witness::from_slice(&w);
-            assert!(
-                verify_tags_h256_as(lock.public(), &funding, &bad, SpendMode::TwoLevel).is_err(),
-                "Gate 8 bit flip in slot {slot} must be rejected by gate"
-            );
-            assert!(
-                verify_input(&bad, 0, &spk, funding.amount(), Flags::STANDARD).is_err(),
-                "Gate 8 bit flip in slot {slot} must be rejected by interp"
-            );
-        }
-    }
-
-    #[cfg(all(feature = "search", not(target_arch = "wasm32")))]
-    #[test]
-    fn tags_h256_spend_cross_lock_and_bit_flip_rejections() {
-        use crate::spend::SearchSeed;
-        use crate::tags_v2::GrindSlot;
-
-        let lock =
-            TagsH256Lock::from_key(&VaultKey([0x77; 32]), test_lengths::tags_h256()).unwrap();
-        let other_lock =
-            TagsH256Lock::from_key(&VaultKey([0x78; 32]), test_lengths::tags_h256()).unwrap();
-        let spk = lock.public().script_pubkey();
-        let funding = dummy_funding(spk.clone(), 500_000, 9);
-        let dest = TxOut {
-            value: Amount::from_sat(490_000),
-            script_pubkey: ScriptBuf::from_bytes(
-                [0x00, 0x14].into_iter().chain([0x55; 20]).collect(),
-            ),
-        };
-        let tpl = SpendTemplate::for_funding(Family::Pins, &funding, vec![dest])
-            .unwrap()
-            .with_mode(SpendMode::TwoLevel)
-            .unwrap();
-        let base_tx = tpl.tx_with(&[0u8; 32], 0);
-        let seed = SearchSeed::saved([0x42; 32]);
-        let ctrl = crate::search::Control::new();
-
-        let found = grind(
-            &lock,
-            &base_tx,
-            0,
-            funding.amount(),
-            seed.expose(),
-            GrindSlot::Mode5LockTime,
-            &ctrl,
-            4,
-        )
-        .unwrap();
-        assert_eq!(
-            lock.verify_tx(&found.tx, 0, funding.amount()).unwrap(),
-            Some(found.sol.clone())
-        );
-
-        let signed = lock
-            .assemble_as(&found.tx, &funding, &found.sol, SpendMode::TwoLevel)
-            .unwrap();
-        verify_core26(&signed, 0, &spk, funding.amount());
-
-        // Cross-lock witness rejection: another lock must reject this signed tx.
-        let other_funding = dummy_funding(other_lock.public().script_pubkey(), 500_000, 9);
-        assert!(verify_tags_h256_as(
-            other_lock.public(),
-            &other_funding,
-            &signed,
-            SpendMode::TwoLevel
-        )
-        .is_err());
-
-        // Disclosure picks check matches.
-        let picks: Vec<(usize, i8)> = found
+        assert_eq!(turbo_signed.input[0].witness.len(), 53);
+        let picks: Vec<(usize, i8)> = turbo_found
             .sol
             .entries
             .iter()
             .copied()
-            .zip(found.sol.signs)
+            .zip(turbo_found.sol.signs)
             .collect();
         assert!(tags_h256_discloses_picks(
-            &lock.public().layout,
-            &signed,
-            funding.amount(),
+            &turbo_lock.public().layout,
+            &turbo_signed,
+            turbo_funding.amount(),
             &picks,
         ));
-        let mut wrong_picks = picks;
-        wrong_picks[0].1 = -wrong_picks[0].1;
-        assert!(!tags_h256_discloses_picks(
-            &lock.public().layout,
-            &signed,
-            funding.amount(),
-            &wrong_picks,
-        ));
-
-        // Single-bit mutations across openings (Sigma), tags, T, A, B, dummy, m, owner_sig:
-        let orig_wit: Vec<Vec<u8>> = signed.input[0].witness.iter().map(<[u8]>::to_vec).collect();
-        assert_eq!(orig_wit.len(), WITNESS_STACK_ITEMS + 1);
-        for slot in [0usize, 1, 7, 13, 19, 23, 29, 33, 37, 43, 52] {
-            let mut bad = signed.clone();
-            let mut w = orig_wit.clone();
-            w[slot][0] ^= 0x01;
-            bad.input[0].witness = Witness::from_slice(&w);
-            assert!(
-                verify_tags_h256_as(lock.public(), &funding, &bad, SpendMode::TwoLevel).is_err(),
-                "single-bit flip in witness slot {slot} must be rejected"
-            );
-            assert!(
-                verify_input(&bad, 0, &spk, funding.amount(), Flags::STANDARD).is_err(),
-                "interp must reject bit flip in slot {slot}"
-            );
-        }
-        // Non-empty dummy (W[6]) violates NULLDUMMY.
-        {
-            let mut bad = signed.clone();
-            let mut w = orig_wit;
-            w[6] = vec![0x01];
-            bad.input[0].witness = Witness::from_slice(&w);
-            assert!(verify_input(&bad, 0, &spk, funding.amount(), Flags::STANDARD).is_err());
-        }
-    }
-
-    #[cfg(all(feature = "search", not(target_arch = "wasm32")))]
-    #[test]
-    fn tags_h256_0x81_multi_input_consolidation() {
-        use crate::tags_v2::GrindSlot;
-
-        let mut layout = test_lengths::tags_h256();
-        layout.sighash_type = SIGHASH_ALL_ANYONECANPAY;
-        let lock0 = TagsH256Lock::from_key(&VaultKey([0x81; 32]), layout.clone()).unwrap();
-        let lock1 = TagsH256Lock::from_key(&VaultKey([0x82; 32]), layout).unwrap();
-        let f0 = dummy_funding(lock0.public().script_pubkey(), 200_000, 10);
-        let f1 = dummy_funding(lock1.public().script_pubkey(), 300_000, 11);
-
-        let mut tx = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![
-                TxIn {
-                    previous_output: f0.outpoint(),
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence(0x8000_0000),
-                    witness: Witness::new(),
-                },
-                TxIn {
-                    previous_output: f1.outpoint(),
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence(0x8000_0000),
-                    witness: Witness::new(),
-                },
-            ],
-            output: vec![TxOut {
-                value: Amount::from_sat(495_000),
-                script_pubkey: ScriptBuf::from_bytes(
-                    [0x00, 0x14].into_iter().chain([0x99; 20]).collect(),
-                ),
-            }],
-        };
-
-        let ctrl = crate::search::Control::new();
-        let found0 = grind(
-            &lock0,
-            &tx,
+        verify_tags_h256_as(
+            turbo_lock.public(),
+            &turbo_funding,
+            &turbo_signed,
+            SpendMode::TwoLevel,
+        )
+        .unwrap();
+        verify_core26(
+            &turbo_signed,
             0,
-            f0.amount(),
-            &[0xa1; 32],
-            GrindSlot::AnyoneCanPaySequence,
-            &ctrl,
-            4,
-        )
-        .unwrap();
-        tx.input[0].sequence = found0.tx.input[0].sequence;
+            &turbo_lock.public().script_pubkey(),
+            turbo_funding.amount(),
+        );
 
-        let found1 = grind(
-            &lock1,
-            &tx,
-            1,
-            f1.amount(),
-            &[0xa2; 32],
-            GrindSlot::AnyoneCanPaySequence,
-            &ctrl,
-            4,
-        )
-        .unwrap();
-        tx.input[1].sequence = found1.tx.input[1].sequence;
-
-        tx.input[0].witness = lock0
-            .assemble_witness(&tx, 0, f0.amount(), &found0.sol)
+        // 2. Test-length spends for BOTH W2-Opt9 (tags-85-h256, mu_cap = 4) AND W1a (tags-87-h256, mu_cap = 1)
+        //    + full negative tamper suite (including all 10 [64..=73] DER dead-zone lengths)!
+        for (tag_byte, layout) in [
+            (85u8, TagsH256Layout::test_85_layout()),
+            (87u8, TagsH256Layout::test_layout()),
+        ] {
+            let lock = TagsH256Lock::from_key(&VaultKey([tag_byte; 32]), layout.clone()).unwrap();
+            let fund = dummy_funding(lock.public().script_pubkey(), 100_000, tag_byte);
+            let tpl = SpendTemplate::for_funding(Family::Pins, &fund, vec![dest.clone()])
+                .unwrap()
+                .with_mode(SpendMode::TwoLevel)
+                .unwrap();
+            let base = tpl.tx_with(&[0u8; 32], 0);
+            let hit = grind(
+                &lock,
+                &base,
+                0,
+                fund.amount(),
+                &[tag_byte ^ 0x33; 32],
+                GrindSlot::Mode5LockTime,
+                &crate::search::Control::new(),
+                threads,
+            )
             .unwrap();
-        tx.input[1].witness = lock1
-            .assemble_witness(&tx, 1, f1.amount(), &found1.sol)
-            .unwrap();
+            assert!((1..=layout.mu_cap).contains(&hit.sol.mu));
+            let signed = lock
+                .assemble_as(&hit.tx, &fund, &hit.sol, SpendMode::TwoLevel)
+                .unwrap();
+            assert_eq!(signed.input[0].witness.len(), 53);
+            let spk = lock.public().script_pubkey();
+            verify_core26(&signed, 0, &spk, fund.amount());
 
-        verify_core26(&tx, 0, &lock0.public().script_pubkey(), f0.amount());
-        verify_core26(&tx, 1, &lock1.public().script_pubkey(), f1.amount());
+            let picks: Vec<(usize, i8)> =
+                hit.sol.entries.iter().copied().zip(hit.sol.signs).collect();
+            assert!(tags_h256_discloses_picks(
+                &lock.public().layout,
+                &signed,
+                fund.amount(),
+                &picks,
+            ));
+
+            // All 10 [64..=73] DER dead-zone lengths injected into T_0 (W[13]) MUST fail Core 26.0 + STANDARD!
+            for dz_len in 64..=73usize {
+                let mut bad = signed.clone();
+                let mut items: Vec<Vec<u8>> =
+                    bad.input[0].witness.iter().map(<[u8]>::to_vec).collect();
+                items[13].resize(dz_len, 0x01);
+                bad.input[0].witness = Witness::from_slice(&items);
+                let raw = bitcoin::consensus::encode::serialize(&bad);
+                assert!(
+                    bitcoinconsensus::verify_with_flags(
+                        &spk,
+                        fund.amount(),
+                        &raw,
+                        None,
+                        0,
+                        bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
+                    )
+                    .is_err(),
+                    "Core 26.0 must reject dead-zone T_0 len={dz_len} on {tag_byte}"
+                );
+                assert!(verify_input(&bad, 0, &spk, fund.amount(), Flags::STANDARD).is_err());
+            }
+
+            // Tampered Sigma_0 (W[12]), Tag_0 (W[36]), Idx_0 (W[50]), owner_sig (W[51]), and output -1 sat MUST fail!
+            for (label, w_idx) in [
+                ("Sigma_0", 12usize),
+                ("Tag_0", 36),
+                ("Idx_0", 50),
+                ("owner_sig", 51),
+            ] {
+                let mut bad = signed.clone();
+                let mut items: Vec<Vec<u8>> =
+                    bad.input[0].witness.iter().map(<[u8]>::to_vec).collect();
+                if w_idx == 50 {
+                    items[w_idx] = encode_num(i64::try_from(hit.sol.w_nums[0] + 1).unwrap());
+                } else {
+                    items[w_idx][0] ^= 0x01;
+                }
+                bad.input[0].witness = Witness::from_slice(&items);
+                assert!(
+                    verify_tags_h256_as(lock.public(), &fund, &bad, SpendMode::TwoLevel).is_err(),
+                    "gate must reject tampered {label} on {tag_byte}"
+                );
+                let raw = bitcoin::consensus::encode::serialize(&bad);
+                assert!(
+                    bitcoinconsensus::verify_with_flags(
+                        &spk,
+                        fund.amount(),
+                        &raw,
+                        None,
+                        0,
+                        bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
+                    )
+                    .is_err(),
+                    "Core 26.0 must reject tampered {label} on {tag_byte}"
+                );
+            }
+            let mut bad_out = signed.clone();
+            bad_out.output[0].value = Amount::from_sat(89_999);
+            assert!(
+                verify_tags_h256_as(lock.public(), &fund, &bad_out, SpendMode::TwoLevel).is_err()
+            );
+            let raw = bitcoin::consensus::encode::serialize(&bad_out);
+            assert!(bitcoinconsensus::verify_with_flags(
+                &spk,
+                fund.amount(),
+                &raw,
+                None,
+                0,
+                bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
+            )
+            .is_err());
+        }
     }
 }

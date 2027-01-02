@@ -12,9 +12,8 @@
 //! 4. pins aligned (dev): mode 1 with the AES nonce of [`crate::aes`] and the nonce output padded so the nonce starts
 //!    a block of the outputs. The same body as mode 1.
 //! 5. pins epoch (dev, `two-level`): one epoch, up to `2^32` tries (a search scans its first `2^20` for
-//!    `tags-79-h256-turbo`, `2^24` for `tags-80-v2`, `2^28` for other kinds, or `2^32` for a search started before
-//!    narrower widths). hashOutputs is fixed (the
-//!    epoch's salt); try j puts
+//!    `tags-79-h256-turbo`, `2^28` for other kinds, or `2^32` for a search started before narrower widths).
+//!    hashOutputs is fixed (the epoch's salt); try j puts
 //!    the locktime `j ^ mask` into the last 32 bytes of each digest's preimage (hashOutputs' last 24, the locktime,
 //!    the hash type), the digests' slot. No nonce or hashOutputs is hashed per try.
 //!
@@ -29,16 +28,15 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use bitcoin::hashes::Hash;
 use bitcoin::Transaction;
 
-use crate::kind::Family;
+use crate::kind::{Family, LegacyLayout};
 use crate::legacy::{LegacyChoice, LegacyLock};
+use crate::legacy_h256::LegacyH256Lock;
 use crate::pins::PinsLock;
 use crate::predicate::{bounds, distance, lookup, signed_table};
 use crate::script::push;
 use crate::sha256::{self, Sha256};
 use crate::spend::{epoch_mask, epoch_salt, SearchSeed, SpendMode, SpendTemplate};
-use crate::tags_87::Tags87Lock;
 use crate::tags_h256::TagsH256Lock;
-use crate::tags_v2::TagsV2Lock;
 use crate::tx::{
     bip143_preimage, legacy_digest, legacy_preimage, outputs_bytes, varint, SIGHASH_ALL,
 };
@@ -86,8 +84,8 @@ pub enum Topology {
     /// Chain (`0`): position `i` checks `(D_{i+1}, D_i)` (`pins-80`, `mpins-80-dev`, `tags-80`).
     #[default]
     Chain,
-    /// Star (`1`): position `i` checks `(D_h, D_i)` against the shared hub `D_h` (`tags-80-v2`, `tags-87`,
-    /// `tags-79-h256-turbo`, and `tags-87-h256`), with 4-neighbor dual-bank distinct-entry tracking on bank-tagged
+    /// Star (`1`): position `i` checks `(D_h, D_i)` against the shared hub `D_h` (`tags-79-h256-turbo`,
+    /// `tags-85-h256`, and `tags-87-h256`), with 4-neighbor dual-bank distinct-entry tracking on bank-tagged
     /// `kid`s.
     Star,
 }
@@ -480,7 +478,7 @@ impl Job {
         }
     }
 
-    /// Digest pairing topology (`Chain` for pins/mpins/tags/legacy, `Star` for `tags-80-v2` and star locks).
+    /// Digest pairing topology (`Chain` for pins/mpins/tags/legacy, `Star` for pure-SHA-256 star locks).
     pub fn topology(&self) -> Topology {
         match &self.body {
             Body::PinsNonce(p) => p.topology,
@@ -1328,258 +1326,11 @@ impl StarState {
     }
 }
 
-/// Build the sorted bank-tagged `(keys, kid)` union for a `TagsV2Lock`:
-/// `shared` entries (`0..n_shared`) carry [`KID_SHARED`], `bank0_priv` (`n_shared..N_POOL`) carry [`KID_BANK0`],
-/// and `bank1_priv` (`n_shared..N_POOL`) carry [`KID_BANK1`]. Sorted in place in a wiping buffer.
-fn tags_v2_parts(lock: &TagsV2Lock) -> Result<PinsParts, QsbError> {
-    let p = lock.public();
-    let n_shared = p.layout.shared_count();
-    let k_priv = p.layout.k_private;
-    let windows = p
-        .layout
-        .d
-        .iter()
-        .map(|d| Window::of(*d))
-        .collect::<Result<Vec<_>, _>>()?;
-    let b0 = lock.bank_scalars(true);
-    let b1 = lock.bank_scalars(false);
-    let mut rows: Zeroizing<Vec<(U256, u32)>> =
-        Zeroizing::new(Vec::with_capacity(2 * (n_shared + 2 * k_priv)));
-    for (j, s) in b0.iter().enumerate() {
-        let j_u32 = u32::try_from(j).unwrap_or(u32::MAX);
-        let tag = if j < n_shared { KID_SHARED } else { KID_BANK0 };
-        rows.push((*s, tag | (2 * j_u32)));
-        rows.push((s.neg_mod(), tag | (2 * j_u32 + 1)));
-    }
-    for (j, s) in b1.iter().enumerate().skip(n_shared) {
-        let j_u32 = u32::try_from(j).unwrap_or(u32::MAX);
-        rows.push((*s, KID_BANK1 | (2 * j_u32)));
-        rows.push((s.neg_mod(), KID_BANK1 | (2 * j_u32 + 1)));
-    }
-    rows.sort_unstable();
-    let (keys, kid) = split_table(&rows);
-    let mut order: Vec<u32> = (0..crate::tags_v2::H_GATES)
-        .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
-        .collect();
-    order.sort_by_key(|&i| p.layout.d.get(i as usize).copied().unwrap_or(u8::MAX));
-    Ok((windows, keys, kid, order))
-}
-
-fn tags_v2_digest_templates(
-    lock: &TagsV2Lock,
-    tx: &Transaction,
-    amount: u64,
-    back: usize,
-) -> Result<Vec<Template>, QsbError> {
-    let p = lock.public();
-    let sh = u32::from(p.layout.sighash_type);
-    let mut digests = Vec::with_capacity(p.code_offsets.len());
-    for &off in &p.code_offsets {
-        let code = p.script.get(off..).unwrap_or_default();
-        let pre = bip143_preimage(tx, 0, code, amount, sh)?;
-        digests.push(Template::new(&pre, pre.len() - back)?);
-    }
-    Ok(digests)
-}
-
-/// Mode 5 for a `TagsV2Lock` and a `two-level` spend template: full 8-gate star-topology job
-/// (`D_0..D_8`, 8 windows, `order` tightest-first, bank-tagged `kid`s, `topology = Star`).
-pub fn tags_v2_epoch_job(
-    lock: &TagsV2Lock,
-    tpl: &SpendTemplate,
-    seed: &SearchSeed,
-    epoch: u64,
-) -> Result<Job, QsbError> {
-    tpl.expect_family(Family::Pins)?;
-    if tpl.mode() != SpendMode::TwoLevel {
-        return Err(QsbError::Job(
-            "an epoch job is for a two-level spend".into(),
-        ));
-    }
-    let tx = tpl.tx_with(&epoch_salt(seed.expose(), epoch), 0);
-    let p = lock.public();
-    let sh = u32::from(p.layout.sighash_type);
-    let first_off = p.code_offsets.first().copied().unwrap_or(0);
-    let pre = bip143_preimage(
-        &tx,
-        0,
-        p.script.get(first_off..).unwrap_or_default(),
-        tpl.amount,
-        sh,
-    )?;
-    let mut value = [0u8; 32];
-    value.copy_from_slice(pre.get(pre.len() - 32..).unwrap_or(&[0; 32]));
-    let digests = tags_v2_digest_templates(lock, &tx, tpl.amount, 32)?;
-    let (windows, keys, kid, order) = tags_v2_parts(lock)?;
-    Ok(Job {
-        windows,
-        keys,
-        kid,
-        body: Body::PinsEpoch(PinsEpoch {
-            topology: Topology::Star,
-            value,
-            mask: epoch_mask(seed.expose(), epoch),
-            digests,
-            order,
-        }),
-    })
-}
-
-/// Mode 1 (or Mode 4) for a `TagsV2Lock` and a `fresh` / `fresh-aligned` spend template: full 8-gate
-/// star-topology job (`D_0..D_8`, 8 windows, `order` tightest-first, bank-tagged `kid`s, `topology = Star`).
-pub fn tags_v2_nonce_job(
-    lock: &TagsV2Lock,
-    tpl: &SpendTemplate,
-    seed: &SearchSeed,
-) -> Result<Job, QsbError> {
-    tpl.expect_family(Family::Pins)?;
-    let prf = match tpl.mode() {
-        SpendMode::Fresh => NoncePrf::Sha256,
-        SpendMode::FreshAligned => NoncePrf::AesXor,
-        SpendMode::TwoLevel => {
-            return Err(QsbError::Job("a two-level spend runs epoch jobs".into()))
-        }
-    };
-    let tx = tpl.tx(&[0u8; 32]);
-    let outs = outputs_bytes(&tx.output);
-    let outputs = Template::new(&outs, outs.len() - 32)?;
-    let digests = tags_v2_digest_templates(lock, &tx, tpl.amount, 40)?;
-    let (windows, keys, kid, order) = tags_v2_parts(lock)?;
-    Ok(Job {
-        windows,
-        keys,
-        kid,
-        body: Body::PinsNonce(PinsNonce {
-            prf,
-            topology: Topology::Star,
-            seed: *seed.expose(),
-            outputs,
-            digests,
-            order,
-        }),
-    })
-}
-
-/// Build the sorted signed `(keys, kid)` table for a single-bank `Tags87Lock` (`168` signed keys,
+/// Build the sorted signed `(keys, kid)` table for a single-bank `TagsH256Lock` (`182` signed keys,
 /// untagged `kid` so TV7 star-topology treats all entries as belonging to the single bank).
-/// Sorted in place in a wiping buffer.
-fn tags_87_parts(lock: &Tags87Lock) -> Result<PinsParts, QsbError> {
-    let p = lock.public();
-    let windows = p
-        .layout
-        .d
-        .iter()
-        .map(|d| Window::of(*d))
-        .collect::<Result<Vec<_>, _>>()?;
-    let rows = Zeroizing::new(signed_table(lock.scalars()));
-    let (keys, kid) = split_table(&rows);
-    let mut order: Vec<u32> = (0..crate::tags_87::H_GATES)
-        .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
-        .collect();
-    order.sort_by_key(|&i| p.layout.d.get(i as usize).copied().unwrap_or(u8::MAX));
-    Ok((windows, keys, kid, order))
-}
-
-fn tags_87_digest_templates(
-    lock: &Tags87Lock,
-    tx: &Transaction,
-    amount: u64,
-    back: usize,
-) -> Result<Vec<Template>, QsbError> {
-    let p = lock.public();
-    let sh = u32::from(p.layout.sighash_type);
-    let mut digests = Vec::with_capacity(p.code_offsets.len());
-    for &off in &p.code_offsets {
-        let code = p.script.get(off..).unwrap_or_default();
-        let pre = bip143_preimage(tx, 0, code, amount, sh)?;
-        digests.push(Template::new(&pre, pre.len() - back)?);
-    }
-    Ok(digests)
-}
-
-/// Mode 5 for a `Tags87Lock` and a `two-level` spend template: full 9-gate star-topology job
-/// (`D_0..D_9`, 9 windows, `order` tightest-first `[6, 0, 1, 2, 3, 4, 5, 7, 8]`, `168` signed keys, `topology = Star`).
-pub fn tags_87_epoch_job(
-    lock: &Tags87Lock,
-    tpl: &SpendTemplate,
-    seed: &SearchSeed,
-    epoch: u64,
-) -> Result<Job, QsbError> {
-    tpl.expect_family(Family::Pins)?;
-    if tpl.mode() != SpendMode::TwoLevel {
-        return Err(QsbError::Job(
-            "an epoch job is for a two-level spend".into(),
-        ));
-    }
-    let tx = tpl.tx_with(&epoch_salt(seed.expose(), epoch), 0);
-    let p = lock.public();
-    let sh = u32::from(p.layout.sighash_type);
-    let first_off = p.code_offsets.first().copied().unwrap_or(0);
-    let pre = bip143_preimage(
-        &tx,
-        0,
-        p.script.get(first_off..).unwrap_or_default(),
-        tpl.amount,
-        sh,
-    )?;
-    let mut value = [0u8; 32];
-    value.copy_from_slice(pre.get(pre.len() - 32..).unwrap_or(&[0; 32]));
-    let digests = tags_87_digest_templates(lock, &tx, tpl.amount, 32)?;
-    let (windows, keys, kid, order) = tags_87_parts(lock)?;
-    Ok(Job {
-        windows,
-        keys,
-        kid,
-        body: Body::PinsEpoch(PinsEpoch {
-            topology: Topology::Star,
-            value,
-            mask: epoch_mask(seed.expose(), epoch),
-            digests,
-            order,
-        }),
-    })
-}
-
-/// Mode 1 (or Mode 4) for a `Tags87Lock` and a `fresh` / `fresh-aligned` spend template: full 9-gate
-/// star-topology job (`D_0..D_9`, 9 windows, `order` tightest-first, `168` signed keys, `topology = Star`).
-pub fn tags_87_nonce_job(
-    lock: &Tags87Lock,
-    tpl: &SpendTemplate,
-    seed: &SearchSeed,
-) -> Result<Job, QsbError> {
-    tpl.expect_family(Family::Pins)?;
-    let prf = match tpl.mode() {
-        SpendMode::Fresh => NoncePrf::Sha256,
-        SpendMode::FreshAligned => NoncePrf::AesXor,
-        SpendMode::TwoLevel => {
-            return Err(QsbError::Job("a two-level spend runs epoch jobs".into()))
-        }
-    };
-    let tx = tpl.tx(&[0u8; 32]);
-    let outs = outputs_bytes(&tx.output);
-    let outputs = Template::new(&outs, outs.len() - 32)?;
-    let digests = tags_87_digest_templates(lock, &tx, tpl.amount, 40)?;
-    let (windows, keys, kid, order) = tags_87_parts(lock)?;
-    Ok(Job {
-        windows,
-        keys,
-        kid,
-        body: Body::PinsNonce(PinsNonce {
-            prf,
-            topology: Topology::Star,
-            seed: *seed.expose(),
-            outputs,
-            digests,
-            order,
-        }),
-    })
-}
-
-/// Build the sorted signed `(keys, kid)` table for a single-bank `TagsH256Lock` (`168` signed keys,
-/// untagged `kid` so TV7 star-topology treats all entries as belonging to the single bank).
-/// Orders gates by `(d[i], i != tight_gate, Reverse(i))` so both `tags-79-h256-turbo` and
-/// `tags-87-h256` scan Dual-52 `D_6` (`244 B`, `q = 11, r = 0, nb = 1`) first in the GPU/CPU hot
-/// loop, and `tags-87-h256` scans `D_8` (`206 B`, `nb = 1`) second.
+/// Orders gates by `(d[i], i != tight_gate, Reverse(i))` so `tags-79-h256-turbo`, `tags-85-h256`,
+/// and `tags-87-h256` scan Dual-52 `D_6` (`244 B`, `q = 11, r = 0, nb = 1`) first in the GPU/CPU
+/// hot loop, and `tags-85-h256` / `tags-87-h256` scan `D_8` (`206 B`, `nb = 1`) second.
 fn tags_h256_parts(lock: &TagsH256Lock) -> Result<PinsParts, QsbError> {
     let p = lock.public();
     let windows = p
@@ -1621,9 +1372,9 @@ fn tags_h256_digest_templates(
     Ok(digests)
 }
 
-/// Mode 5 for a `TagsH256Lock` (`tags-79-h256-turbo` or `tags-87-h256`) and a `two-level` spend
-/// template: full 9-gate star-topology job (`D_0..D_9`, 9 windows, `order` starting with Dual-52
-/// `D_6` then `second_gate()`, `168` signed keys, `topology = Star`).
+/// Mode 5 for a `TagsH256Lock` (`tags-79-h256-turbo`, `tags-85-h256`, or `tags-87-h256`) and a
+/// `two-level` spend template: full 9-gate star-topology job (`D_0..D_9`, 9 windows, `order`
+/// starting with Dual-52 `D_6` then `second_gate()`, `182` signed keys, `topology = Star`).
 pub fn tags_h256_epoch_job(
     lock: &TagsH256Lock,
     tpl: &SpendTemplate,
@@ -1665,9 +1416,9 @@ pub fn tags_h256_epoch_job(
     })
 }
 
-/// Mode 1 (or Mode 4) for a `TagsH256Lock` (`tags-79-h256-turbo` or `tags-87-h256`) and a `fresh`
-/// / `fresh-aligned` spend template: full 9-gate star-topology job (`D_0..D_9`, 9 windows, `168`
-/// signed keys, `topology = Star`).
+/// Mode 1 (or Mode 4) for a `TagsH256Lock` (`tags-79-h256-turbo`, `tags-85-h256`, or `tags-87-h256`)
+/// and a `fresh` / `fresh-aligned` spend template: full 9-gate star-topology job (`D_0..D_9`, 9
+/// windows, `182` signed keys, `topology = Star`).
 pub fn tags_h256_nonce_job(
     lock: &TagsH256Lock,
     tpl: &SpendTemplate,
@@ -1701,8 +1452,8 @@ pub fn tags_h256_nonce_job(
     })
 }
 
-/// Build a Mode-5 (`PinsEpoch`, `h = 1`) hot-pair job for a star-topology construction (`tags-80-v2`)
-/// comparing `distance(D_hub, D_tight)` against `scalars` within window `d_tight`.
+/// Build a Mode-5 (`PinsEpoch`, `h = 1`) hot-pair job for a star-topology construction comparing
+/// `distance(D_hub, D_tight)` against `scalars` within window `d_tight`.
 /// Runs natively across all 4 backends (CPU x86 SHA-NI, ARM64 SHA-2, iOS Metal GPU, Android Vulkan GPU).
 pub fn star_pair_epoch_job(
     pre_tight: &[u8],
@@ -1747,10 +1498,11 @@ pub fn star_pair_epoch_job(
     })
 }
 
-/// Mode 2 for a legacy lock and a spend template. Refused for a template in any mode but `fresh`: a legacy spend
-/// has no other, and its search would otherwise run `fresh` under another mode's name.
-pub fn legacy_nonce_job(
-    lock: &LegacyLock,
+fn build_legacy_nonce_job(
+    d0: u8,
+    first_code: &[u8],
+    second_code: &[u8],
+    table0: &[(U256, u32)],
     tpl: &SpendTemplate,
     seed: &SearchSeed,
 ) -> Result<Job, QsbError> {
@@ -1761,17 +1513,15 @@ pub fn legacy_nonce_job(
             tpl.mode()
         )));
     }
-    let p = lock.public();
     let tx = tpl.tx(&[0u8; 32]);
     let ht = u32::from(SIGHASH_ALL);
-    let choice = LegacyChoice::default();
-    let pre_w = legacy_preimage(&tx, 0, &p.first_code(0, &choice), ht)?
+    let pre_w = legacy_preimage(&tx, 0, first_code, ht)?
         .ok_or_else(|| QsbError::Job("SIGHASH_ALL has no bug".into()))?;
-    let pre_v = legacy_preimage(&tx, 0, &p.second_code(0), ht)?
+    let pre_v = legacy_preimage(&tx, 0, second_code, ht)?
         .ok_or_else(|| QsbError::Job("SIGHASH_ALL has no bug".into()))?;
-    let (keys, kid) = split_table(&lock.table(0));
+    let (keys, kid) = split_table(table0);
     Ok(Job {
-        windows: vec![Window::of(p.layout.d[0])?],
+        windows: vec![Window::of(d0)?],
         keys,
         kid,
         body: Body::LegacyNonce(LegacyNonce {
@@ -1782,32 +1532,34 @@ pub fn legacy_nonce_job(
     })
 }
 
-/// Mode 3 for repetition `i` (1 to 3) of a legacy lock at the spend `tx`, given the entries earlier repetitions
-/// took; and the free entries in script order (the subset of rank r takes `free[c]` for each c of `unrank(r)`).
-pub fn legacy_subset_job(
-    lock: &LegacyLock,
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared builder for legacy-124 and legacy-124-h256 subset jobs"
+)]
+fn build_legacy_subset_job(
+    layout: &LegacyLayout,
+    dummies: &[[u8; 9]],
+    base: Vec<u8>,
+    second_code: &[u8],
+    table_i: &[(U256, u32)],
     tx: &Transaction,
     i: usize,
     taken: &[usize],
 ) -> Result<(Job, Vec<usize>), QsbError> {
-    let p = lock.public();
     if !(1..4).contains(&i) {
         return Err(QsbError::Job("a subset repetition is 1, 2 or 3".into()));
     }
-    // The head below lays out exactly one input.
     if tx.input.len() != 1 {
         return Err(QsbError::Job("a subset job's spend has one input".into()));
     }
-    let (Some(&t), Some(&d)) = (p.layout.t.get(i - 1), p.layout.d.get(i)) else {
+    let (Some(&t), Some(&d)) = (layout.t.get(i - 1), layout.d.get(i)) else {
         return Err(QsbError::Job("a subset repetition is 1, 2 or 3".into()));
     };
     let ht = u32::from(SIGHASH_ALL);
-    let base = p.first_code(i, &LegacyChoice::default());
-    let free = crate::reference::free_entries(p.layout.k, taken);
+    let free = crate::reference::free_entries(layout.k, taken);
     let mut pos = Vec::with_capacity(free.len());
     for e in &free {
-        let j = p
-            .dummies
+        let j = dummies
             .get(e - 1)
             .ok_or_else(|| QsbError::Job("entry".into()))?;
         let pat = push(j);
@@ -1823,7 +1575,6 @@ pub fn legacy_subset_job(
         };
         pos.push(u32::try_from(at).map_err(|_| QsbError::Job("offset".into()))?);
     }
-    // Script order: entry K is pushed first, so the free entries' offsets ascend as listed.
     if !pos.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
         return Err(QsbError::Job("dummy signatures out of order".into()));
     }
@@ -1840,7 +1591,6 @@ pub fn legacy_subset_job(
     head.extend_from_slice(&input.previous_output.txid.to_byte_array());
     head.extend_from_slice(&input.previous_output.vout.to_le_bytes());
     head.extend(varint(code_len));
-    // The preimage is version, one input, the outpoint, the code with its length, then the tail.
     let tail_at = 4 + 1 + 36 + varint(base.len()).len() + base.len();
     let tail = full.get(tail_at..).unwrap_or_default().to_vec();
     let mut mid = Vec::with_capacity(pos.len());
@@ -1855,8 +1605,8 @@ pub fn legacy_subset_job(
         mid.push(h.state());
         mid_at.push(u32::try_from(boundary).map_err(|_| QsbError::Job("offset".into()))?);
     }
-    let z0 = legacy_digest(tx, 0, &p.second_code(i), ht)?;
-    let (keys, kid) = split_table(&lock.table(i));
+    let z0 = legacy_digest(tx, 0, second_code, ht)?;
+    let (keys, kid) = split_table(table_i);
     let job = Job {
         windows: vec![Window::of(d)?],
         keys,
@@ -1873,4 +1623,81 @@ pub fn legacy_subset_job(
         }),
     };
     Ok((job, free))
+}
+
+/// Mode 2 for a legacy lock and a spend template. Refused for a template in any mode but `fresh`.
+pub fn legacy_nonce_job(
+    lock: &LegacyLock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+) -> Result<Job, QsbError> {
+    let p = lock.public();
+    let choice = LegacyChoice::default();
+    build_legacy_nonce_job(
+        p.layout.d[0],
+        &p.first_code(0, &choice),
+        &p.second_code(0),
+        &lock.table(0),
+        tpl,
+        seed,
+    )
+}
+
+/// Mode 3 for repetition `i` (1 to 3) of a legacy lock at the spend `tx`, given the entries earlier repetitions
+/// took; and the free entries in script order.
+pub fn legacy_subset_job(
+    lock: &LegacyLock,
+    tx: &Transaction,
+    i: usize,
+    taken: &[usize],
+) -> Result<(Job, Vec<usize>), QsbError> {
+    let p = lock.public();
+    build_legacy_subset_job(
+        &p.layout,
+        &p.dummies,
+        p.first_code(i, &LegacyChoice::default()),
+        &p.second_code(i),
+        &lock.table(i),
+        tx,
+        i,
+        taken,
+    )
+}
+
+/// Mode 2 for a zero-RIPEMD `legacy-124-h256` lock and a `fresh` spend template.
+pub fn legacy_h256_nonce_job(
+    lock: &LegacyH256Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+) -> Result<Job, QsbError> {
+    let p = lock.public();
+    let choice = LegacyChoice::default();
+    build_legacy_nonce_job(
+        p.layout.d[0],
+        &p.first_code(0, &choice),
+        &p.second_code(0),
+        &lock.table(0),
+        tpl,
+        seed,
+    )
+}
+
+/// Mode 3 for repetition `i` (1 to 3) of a zero-RIPEMD `legacy-124-h256` lock at `tx`.
+pub fn legacy_h256_subset_job(
+    lock: &LegacyH256Lock,
+    tx: &Transaction,
+    i: usize,
+    taken: &[usize],
+) -> Result<(Job, Vec<usize>), QsbError> {
+    let p = lock.public();
+    build_legacy_subset_job(
+        &p.layout,
+        &p.dummies,
+        p.first_code(i, &LegacyChoice::default()),
+        &p.second_code(i),
+        &lock.table(i),
+        tx,
+        i,
+        taken,
+    )
 }

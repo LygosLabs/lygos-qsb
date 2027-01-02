@@ -37,9 +37,7 @@ fn vectors(name: &str) -> Value {
 fn layout_of(kind: LockKind) -> PinsLayout {
     match kind.layout() {
         Layout::Pins(l) => l,
-        Layout::Legacy(_) | Layout::TagsV2(_) | Layout::Tags87(_) | Layout::TagsH256(_) => {
-            panic!("a pins kind")
-        }
+        Layout::Legacy(_) | Layout::LegacyH256(_) | Layout::TagsH256(_) => panic!("a pins kind"),
     }
 }
 
@@ -147,42 +145,6 @@ fn the_body_matches_the_lean_file() {
     assert_eq!(
         extract_lean_byte_array(
             &dir,
-            "PQSB/Script/TagV2Certificates.lean",
-            "tagV2BodyD80Expected",
-        ),
-        proven::TAGS80V2_BODY,
-        "TAGS80V2_BODY mismatch vs TagV2Certificates.lean",
-    );
-    assert_eq!(
-        extract_lean_byte_array(
-            &dir,
-            "PQSB/Script/TagV2Certificates.lean",
-            "tagV2BodyDTestExpected",
-        ),
-        proven::TAGS80V2_TEST_BODY,
-        "TAGS80V2_TEST_BODY mismatch vs TagV2Certificates.lean",
-    );
-    assert_eq!(
-        extract_lean_byte_array(
-            &dir,
-            "PQSB/Script/Tag87Certificates.lean",
-            "tag87BodyD87Expected",
-        ),
-        proven::TAGS87_BODY,
-        "TAGS87_BODY mismatch vs Tag87Certificates.lean",
-    );
-    assert_eq!(
-        extract_lean_byte_array(
-            &dir,
-            "PQSB/Script/Tag87Certificates.lean",
-            "tag87BodyDTestExpected",
-        ),
-        proven::TAGS87_TEST_BODY,
-        "TAGS87_TEST_BODY mismatch vs Tag87Certificates.lean",
-    );
-    assert_eq!(
-        extract_lean_byte_array(
-            &dir,
             "PQSB/Script/TagsH256Certificates.lean",
             "tags87H256BodyExpected",
         ),
@@ -193,10 +155,28 @@ fn the_body_matches_the_lean_file() {
         extract_lean_byte_array(
             &dir,
             "PQSB/Script/TagsH256Certificates.lean",
+            "tags85H256BodyExpected",
+        ),
+        proven::TAGS85_H256_BODY,
+        "TAGS85_H256_BODY mismatch vs TagsH256Certificates.lean",
+    );
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/TagsH256Certificates.lean",
             "tags87H256TestBodyExpected",
         ),
         proven::TAGS87_H256_TEST_BODY,
         "TAGS87_H256_TEST_BODY mismatch vs TagsH256Certificates.lean",
+    );
+    assert_eq!(
+        extract_lean_byte_array(
+            &dir,
+            "PQSB/Script/TagsH256Certificates.lean",
+            "tags85H256TestBodyExpected",
+        ),
+        proven::TAGS85_H256_TEST_BODY,
+        "TAGS85_H256_TEST_BODY mismatch vs TagsH256Certificates.lean",
     );
     assert_eq!(
         extract_lean_byte_array(
@@ -249,11 +229,12 @@ fn every_derived_vault_rebuilds() {
     // The production derivation of every proven kind, on every network, several indices.
     for kind in [
         LockKind::Tags80,
-        LockKind::Tags80V2,
-        LockKind::Tags87,
         LockKind::Tags79H256Turbo,
+        LockKind::Tags85H256,
         LockKind::Tags87H256,
         LockKind::Pins80,
+        LockKind::Legacy124,
+        LockKind::Legacy124H256,
     ] {
         for network in [Network::Mainnet, Network::Testnet4, Network::Regtest] {
             for index in [0, 1, 77] {
@@ -351,7 +332,7 @@ fn anything_but_the_proven_bytes_is_refused() {
     assert_eq!(&spk[..2], &[0x00, 0x20]);
     assert_eq!(&spk[2..], &sha256::Hash::hash(&good).to_byte_array());
 
-    // Zero-RIPEMD tags-h256 proven script checks: wrong count, wrong pad size, unknown limits refused.
+    // Pure-SHA-256 tags-h256 (N = 91) proven script checks: wrong count, wrong pad size, unknown limits refused.
     let VaultLock::TagsH256(h256_lock) =
         VaultLock::derive(&[3; 32], Network::Regtest, LockKind::Tags79H256Turbo, 4).unwrap()
     else {
@@ -360,6 +341,7 @@ fn anything_but_the_proven_bytes_is_refused() {
     let hp = h256_lock.public();
     assert_eq!(
         proven::tags_h256_script(
+            hp.layout.schedule,
             &hp.coms,
             &hp.pubkey,
             &hp.layout.d,
@@ -370,7 +352,8 @@ fn anything_but_the_proven_bytes_is_refused() {
         hp.script
     );
     assert!(proven::tags_h256_script(
-        &hp.coms[..83],
+        hp.layout.schedule,
+        &hp.coms[..90],
         &hp.pubkey,
         &hp.layout.d,
         hp.layout.pad_bytes,
@@ -378,6 +361,7 @@ fn anything_but_the_proven_bytes_is_refused() {
     )
     .is_err());
     assert!(proven::tags_h256_script(
+        hp.layout.schedule,
         &hp.coms,
         &hp.pubkey,
         &[58, 59, 59, 59, 59, 59, 56, 59, 59],
@@ -386,6 +370,7 @@ fn anything_but_the_proven_bytes_is_refused() {
     )
     .is_err());
     assert!(proven::tags_h256_script(
+        hp.layout.schedule,
         &hp.coms,
         &hp.pubkey,
         &[58, 59, 59, 59, 59, 59, 57, 59, 59],
@@ -393,26 +378,36 @@ fn anything_but_the_proven_bytes_is_refused() {
         &hp.pad_seed
     )
     .is_err());
-    assert!(
-        proven::tags_h256_script(&hp.coms, &hp.pubkey, &hp.layout.d, 17, &hp.pad_seed).is_err()
-    );
-    let VaultLock::TagsH256(h87_lock) =
-        VaultLock::derive(&[3; 32], Network::Regtest, LockKind::Tags87H256, 4).unwrap()
-    else {
-        panic!()
-    };
-    let h87p = h87_lock.public();
-    assert_eq!(
-        proven::tags_h256_script(
-            &h87p.coms,
-            &h87p.pubkey,
-            &h87p.layout.d,
-            h87p.layout.pad_bytes,
-            &h87p.pad_seed
-        )
-        .unwrap(),
-        h87p.script
-    );
+    assert!(proven::tags_h256_script(
+        hp.layout.schedule,
+        &hp.coms,
+        &hp.pubkey,
+        &hp.layout.d,
+        17,
+        &hp.pad_seed
+    )
+    .is_err());
+    for kind in [LockKind::Tags85H256, LockKind::Tags87H256] {
+        let VaultLock::TagsH256(lock) =
+            VaultLock::derive(&[3; 32], Network::Regtest, kind, 4).unwrap()
+        else {
+            panic!()
+        };
+        let p = lock.public();
+        assert_eq!(
+            proven::tags_h256_script(
+                p.layout.schedule,
+                &p.coms,
+                &p.pubkey,
+                &p.layout.d,
+                p.layout.pad_bytes,
+                &p.pad_seed
+            )
+            .unwrap(),
+            p.script,
+            "{kind}"
+        );
+    }
 }
 
 // ---- The count at release ------------------------------------------------

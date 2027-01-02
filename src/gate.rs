@@ -8,21 +8,22 @@
 //! scriptSig under consensus (a padded number still passes there), which changes the txid and not the outpoint
 //! spent: track a legacy spend by the vault's funding outpoint, never by txid alone.
 
+use std::collections::HashMap;
+
 use bitcoin::hashes::{sha256, sha256d, Hash};
 use bitcoin::Transaction;
 
 use crate::interp::{verify_input, Flags};
-use crate::kind::{Family, PinRule, PinsLayout, Tags87Layout, TagsH256Layout, TagsV2Layout};
+use crate::kind::{Family, PinRule, PinsLayout, TagSchedule, TagsH256Layout};
 use crate::legacy::{Lab, LegacyPublic};
+use crate::legacy_h256::LegacyH256Public;
 use crate::pins::{
     arrangements_allowed, check_disclosure, layout_arrangements, PinsPublic,
     MAX_STANDARD_P2WSH_ITEM, MAX_STANDARD_P2WSH_ITEMS, MAX_STANDARD_P2WSH_SCRIPT,
 };
 use crate::script::{decode_num, is_minimal_push, num, tokenize};
 use crate::spend::{check_shape_as, check_shape_paying, check_value, Funding, SpendMode};
-use crate::tags_87::Tags87Public;
 use crate::tags_h256::TagsH256Public;
-use crate::tags_v2::TagsV2Public;
 use crate::QsbError;
 
 /// The interpreter's verdict as the crate's error.
@@ -61,15 +62,15 @@ fn pins_entries(layout: &PinsLayout, idx: &[usize]) -> Option<(Vec<usize>, Vec<u
     Some((entries, tags))
 }
 
-/// What a pins spend discloses, read back from its witness as the script takes it: the position numbers it carries,
-/// and the pool entries opened (by position) and the tags shown (by group) that those numbers select.
+/// What a pins/tags spend discloses, read back from its witness as the script takes it: the position numbers it
+/// carries, and the pool entries opened (by position) and the tags shown that those numbers select.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disclosure {
     /// The witness's position numbers, by position.
     pub numbers: Vec<usize>,
     /// The pool entries opened, by position.
     pub entries: Vec<usize>,
-    /// The tags shown, by group (by pin under the first pin rule).
+    /// The tags shown, by group/order.
     pub tags: Vec<usize>,
 }
 
@@ -77,7 +78,6 @@ pub struct Disclosure {
 /// and tags they select ([`pins_entries`]). Refused where the items are not the layout's count, a number is
 /// negative, or the numbers do not select.
 fn disclosure_of(layout: &PinsLayout, items: &[&[u8]]) -> Result<Disclosure, QsbError> {
-    // Groups from the top: position 0's group is last before the script, the ordinary signature first.
     let h = layout.d.len();
     let group = |i: usize| 5 + usize::from(layout.pin_of(i).is_some());
     let want = 1 + layout.tags_below() + (0..h).map(group).sum::<usize>();
@@ -89,8 +89,6 @@ fn disclosure_of(layout: &PinsLayout, items: &[&[u8]]) -> Result<Disclosure, Qsb
     let mut numbers = vec![0usize; h];
     let mut end = items.len();
     for (i, slot) in numbers.iter_mut().enumerate() {
-        // The number is a group's last item under the first pin rule and tags over groups, and just above the tag
-        // under multi-pins.
         let at = match layout.rule {
             PinRule::First | PinRule::Tags => end - 1,
             PinRule::Multi => end - group(i) + usize::from(layout.pin_of(i).is_some()),
@@ -134,11 +132,7 @@ pub fn recipe_disclosure(layout: &PinsLayout, entries: &[usize]) -> Result<Discl
     })
 }
 
-/// Whether `tx`'s witness discloses exactly what the recipe naming `entries` does under assembly version 1: the same
-/// position numbers, the same entries opened at each position, and the same tags ([`pins_disclosure`],
-/// [`recipe_disclosure`]). Two spends with one unsigned body but another selection disclose different openings: the
-/// body alone never shows them to be the same release. The picks' signs are not compared here: a recipe's identity
-/// takes them too ([`pins_discloses_picks`]). `false` where either side cannot be read.
+/// Whether `tx`'s witness discloses exactly what the recipe naming `entries` does under assembly version 1.
 pub fn pins_discloses(layout: &PinsLayout, tx: &Transaction, entries: &[usize]) -> bool {
     match (
         pins_disclosure(layout, tx),
@@ -149,13 +143,7 @@ pub fn pins_discloses(layout: &PinsLayout, tx: &Transaction, entries: &[usize]) 
     }
 }
 
-/// The sign each position of `tx`'s pins witness takes, read from the public spend alone: with the scalar of the
-/// position's opening (the `s` of its DER) and the digests of the witness script's code from each position's
-/// separator, for a funding worth `amount`, the one sign whose items ([`predicate::items`]: `T`, `A` and `B`) are the
-/// witness's own. A witness the script accepts has that sign at each position, so a recipe naming another sign can
-/// never be assembled over this body (the signer's own check refuses it: `PinsLock::check`). Refused where the
-/// witness doesn't read: the wrong number of items, an opening that isn't DER, a script without a separator per
-/// position, or a position whose items neither sign gives.
+/// The sign each position of `tx`'s pins witness takes, read from the public spend alone.
 pub fn pins_signs(layout: &PinsLayout, tx: &Transaction, amount: u64) -> Result<Vec<i8>, QsbError> {
     let w: Vec<&[u8]> = tx
         .input
@@ -164,7 +152,6 @@ pub fn pins_signs(layout: &PinsLayout, tx: &Transaction, amount: u64) -> Result<
     let Some((script, items)) = w.split_last() else {
         return Err(QsbError::Gate("no witness".into()));
     };
-    // The shape and the groups as the disclosure reads them.
     disclosure_of(layout, items)?;
     let h = layout.d.len();
     let mut codes = vec![0usize];
@@ -183,8 +170,6 @@ pub fn pins_signs(layout: &PinsLayout, tx: &Transaction, amount: u64) -> Result<
     let mut end = items.len();
     let mut signs = Vec::with_capacity(h);
     for i in 0..h {
-        // `T A Sigma B` at the top of the position's group, the number above them under the first pin rule and tags,
-        // below them under multi-pins.
         let top = match layout.rule {
             PinRule::First | PinRule::Tags => end.checked_sub(1),
             PinRule::Multi => Some(end),
@@ -220,8 +205,7 @@ pub fn pins_signs(layout: &PinsLayout, tx: &Transaction, amount: u64) -> Result<
     Ok(signs)
 }
 
-/// The `s` of an opening: `30 L 02 Lr r 02 Ls s` with its hash-type byte, each length exact. `None` where it isn't
-/// that shape or `s` is wider than 32 bytes once a sign byte is taken off.
+/// The `s` of an opening: `30 L 02 Lr r 02 Ls s` with its hash-type byte, each length exact.
 pub(crate) fn opening_scalar(opening: &[u8]) -> Option<crate::u256::U256> {
     let (_, der) = opening.split_last()?;
     let [0x30, total, 0x02, lr, rest @ ..] = der else {
@@ -244,10 +228,7 @@ pub(crate) fn opening_scalar(opening: &[u8]) -> Option<crate::u256::U256> {
     crate::u256::U256::from_be_slice(s)
 }
 
-/// Whether `tx`'s witness discloses exactly the recipe's picks under assembly version 1: [`pins_discloses`] over
-/// their entries, and each position's sign as the witness takes it ([`pins_signs`], for a funding worth `amount`)
-/// is the pick's. A recipe with the right entries and a wrong sign is not this spend: it can never be assembled.
-/// `false` where anything can't be read.
+/// Whether `tx`'s witness discloses exactly the recipe's picks under assembly version 1.
 pub fn pins_discloses_picks(
     layout: &PinsLayout,
     tx: &Transaction,
@@ -260,9 +241,7 @@ pub fn pins_discloses_picks(
         && pins_signs(layout, tx, amount).is_ok_and(|seen| seen == signs)
 }
 
-/// The flags a legacy spend meets: every standard rule that applies to a bare legacy output. Off: `cleanstack`
-/// (the lock leaves items) and `const_scriptcode` (the lock is built on `OP_CODESEPARATOR` and FindAndDelete).
-/// On, among the rest: `low_s`, `strictenc`, `minimaldata`, `sigpushonly`, `nullfail`.
+/// The flags a legacy spend meets: every standard rule that applies to a bare legacy output.
 pub const LEGACY_FLAGS: Flags = Flags {
     cleanstack: false,
     const_scriptcode: false,
@@ -280,7 +259,6 @@ fn check_funding(spk: &[u8], funding: &Funding, tx: &Transaction) -> Result<(), 
 }
 
 /// A pins spend of the vault's `funding`: shape, money, standardness, the arrangement cutoff, consensus and policy.
-/// Returns the nonce it carries. A `fresh` spend only: [`verify_pins_as`] takes the dev modes.
 pub fn verify_pins(
     p: &PinsPublic,
     funding: &Funding,
@@ -289,8 +267,7 @@ pub fn verify_pins(
     verify_pins_as(p, funding, tx, SpendMode::Fresh)
 }
 
-/// [`verify_pins`] for a spend searched in `mode`: the mode's shape ([`check_shape_as`]), every other check the same.
-/// Returns the nonce (a `two-level` spend's salt).
+/// [`verify_pins`] for a spend searched in `mode`.
 pub fn verify_pins_as(
     p: &PinsPublic,
     funding: &Funding,
@@ -319,7 +296,6 @@ pub fn verify_pins_as(
         return Err(QsbError::Gate("the witness is not standard".into()));
     }
     let Disclosure { entries, tags, .. } = disclosure_of(&p.layout, items)?;
-    // Counted over the entries and tags the witness's own numbers select: the openings and tags it discloses.
     let left = layout_arrangements(&p.layout, &entries, &tags);
     if !arrangements_allowed(&p.layout, left) {
         return Err(QsbError::Gate(if p.layout.rule == PinRule::Tags {
@@ -328,9 +304,6 @@ pub fn verify_pins_as(
             format!("leaves {left} arrangements, more than {}", p.cutoff())
         }));
     }
-    // tags-80: the same entries and tags counted a second time, exactly, by the transcription of Lean's
-    // `tagArrangementCount` (crate::lean_count), which shares no code with the capped count above. Every opening leaves
-    // the crate through this gate, so no tags-80 disclosure leaves it unless the definition the proof counts gives one.
     if p.layout.rule == PinRule::Tags {
         let exact = crate::lean_count::tag_arrangement_count(p.layout.n, &entries, &tags);
         if exact != 1 {
@@ -344,230 +317,24 @@ pub fn verify_pins_as(
     Ok(nonce)
 }
 
-/// Read the witness disclosure `(branch_if, Disclosure)` from a `tags-80-v2` witness (excluding `witnessScript`).
-fn tags_v2_disclosure_of(items: &[&[u8]]) -> Result<(bool, Disclosure), QsbError> {
-    if items.len() != crate::tags_v2::WITNESS_STACK_ITEMS {
+/// Read the witness disclosure from a pure-SHA-256 `N = 91` (`W1a` or `W2-Opt9`) witness
+/// (excluding `witnessScript`).
+fn tags_h256_disclosure_of(schedule: TagSchedule, items: &[&[u8]]) -> Result<Disclosure, QsbError> {
+    if items.len() != crate::tags_h256::WITNESS_STACK_ITEMS {
         return Err(QsbError::Gate(
-            "the tags-v2 witness has the wrong number of items".into(),
+            "the tags-h256 witness has the wrong number of items".into(),
         ));
     }
-    let branch_if = match items.get(46).copied() {
-        Some([0x01]) => true,
-        Some([]) => false,
-        _ => {
-            return Err(QsbError::Gate(
-                "tags-v2 branch selector must be minimal ([] or [0x01])".into(),
-            ))
-        }
-    };
-    // W[38..45] hold Idx(7) .. Idx(0) in reverse order.
-    let mut w_nums = [0usize; crate::tags_v2::H_GATES];
+    // W[42..=50] hold Idx(8) .. Idx(0) in reverse order.
+    let mut w_nums = [0usize; crate::tags_h256::H_GATES];
     for (i, slot) in w_nums.iter_mut().enumerate() {
-        let at = 45 - i;
+        let at = 50 - i;
         let n = items.get(at).map_or(-1, |x| decode_num(x));
         *slot = usize::try_from(n)
-            .map_err(|_| QsbError::Gate("a negative tags-v2 position number".into()))?;
+            .map_err(|_| QsbError::Gate("a negative tags-h256 position number".into()))?;
     }
-    let (entries, tags) = crate::tags_v2::entries_of(&w_nums)
-        .ok_or_else(|| QsbError::Gate("the tags-v2 position numbers do not select".into()))?;
-    Ok((
-        branch_if,
-        Disclosure {
-            numbers: w_nums.to_vec(),
-            entries: entries.to_vec(),
-            tags: tags.to_vec(),
-        },
-    ))
-}
-
-/// What `tx`'s witness discloses for a `tags-80-v2` spend: `(branch_if, Disclosure)`.
-pub fn tags_v2_disclosure(tx: &Transaction) -> Result<(bool, Disclosure), QsbError> {
-    let w: Vec<&[u8]> = tx
-        .input
-        .first()
-        .map_or_default(|i| i.witness.iter().collect());
-    let Some((_, items)) = w.split_last() else {
-        return Err(QsbError::Gate("no witness".into()));
-    };
-    tags_v2_disclosure_of(items)
-}
-
-/// The sign each position of `tx`'s `tags-80-v2` witness takes over star-topology digests `(D_i, D_8)`.
-pub fn tags_v2_signs(
-    layout: &TagsV2Layout,
-    tx: &Transaction,
-    amount: u64,
-) -> Result<Vec<i8>, QsbError> {
-    // Exact witness indices for (Sigma_i, T_i, A_i, B_i) in tags-v2's 48-item stack:
-    const POSITIONS: [(usize, usize, usize, usize); crate::tags_v2::H_GATES] = [
-        (11, 12, 25, 24), // gate 0
-        (10, 13, 26, 23), // gate 1
-        (9, 14, 27, 22),  // gate 2
-        (8, 15, 28, 21),  // gate 3
-        (7, 16, 29, 20),  // gate 4
-        (4, 17, 34, 5),   // gate 5
-        (2, 18, 35, 3),   // gate 6
-        (0, 36, 37, 1),   // gate 7
-    ];
-    let w: Vec<&[u8]> = tx
-        .input
-        .first()
-        .map_or_default(|i| i.witness.iter().collect());
-    let Some((script, items)) = w.split_last() else {
-        return Err(QsbError::Gate("no witness".into()));
-    };
-    tags_v2_disclosure_of(items)?;
-    let mut codes = vec![0usize];
-    codes.extend(crate::script::separators_after(script)?);
-    if codes.len() != crate::tags_v2::H_GATES + 1 {
-        return Err(QsbError::Gate("a separator per position".into()));
-    }
-    let dig = codes
-        .iter()
-        .map(|at| {
-            let code = script.get(*at..).unwrap_or_default();
-            crate::tx::bip143_digest(tx, 0, code, amount, u32::from(layout.sighash_type))
-        })
-        .collect::<Result<Vec<[u8; 32]>, QsbError>>()?;
-    let Some(z_hub) = dig.get(crate::tags_v2::H_GATES) else {
-        return Err(QsbError::Gate("missing hub digest".into()));
-    };
-    let mut signs = Vec::with_capacity(crate::tags_v2::H_GATES);
-    for (i, &(si, ti, ai, bi)) in POSITIONS.iter().enumerate() {
-        let (Some(&opening), Some(&t), Some(&a), Some(&b)) =
-            (items.get(si), items.get(ti), items.get(ai), items.get(bi))
-        else {
-            return Err(QsbError::Gate(format!("gate {i}: item missing")));
-        };
-        let s = opening_scalar(opening)
-            .ok_or_else(|| QsbError::Gate(format!("gate {i}: the opening isn't DER")))?;
-        let Some(zi) = dig.get(i) else {
-            return Err(QsbError::Gate("gate digest".into()));
-        };
-        let mut taken = Vec::new();
-        for e in [1i8, -1] {
-            if let Some((te, ae, be)) =
-                crate::tags_v2::predicate_items_sighash(z_hub, zi, &s, e, layout.sighash_type)?
-            {
-                if te.as_slice() == t && ae.as_slice() == a && be.as_slice() == b {
-                    taken.push(e);
-                }
-            }
-        }
-        let [e] = taken.as_slice() else {
-            return Err(QsbError::Gate(format!(
-                "gate {i}: the items are neither sign's"
-            )));
-        };
-        signs.push(*e);
-    }
-    Ok(signs)
-}
-
-/// Whether `tx`'s `tags-80-v2` witness discloses exactly `(branch_if, picks)` (`(entry, sign)` for
-/// gates `0..8`) with strict cross-bank `has_private`, canonical branch, and `mu == 1`.
-pub fn tags_v2_discloses_picks(
-    layout: &TagsV2Layout,
-    tx: &Transaction,
-    amount: u64,
-    picks: &[(usize, i8)],
-    branch_if: bool,
-) -> bool {
-    let entries: Vec<usize> = picks.iter().map(|(j, _)| *j).collect();
-    let signs: Vec<i8> = picks.iter().map(|(_, e)| *e).collect();
-    let Ok((seen_branch_if, seen)) = tags_v2_disclosure(tx) else {
-        return false;
-    };
-    let Ok((w_nums, tags)) = crate::tags_v2::check_disclosure(layout, &entries, branch_if) else {
-        return false;
-    };
-    seen_branch_if == branch_if
-        && seen.numbers == w_nums
-        && seen.entries == entries
-        && seen.tags == tags
-        && tags_v2_signs(layout, tx, amount).is_ok_and(|s| s == signs)
-}
-
-/// Verify a Standard Lock v2 (`tags-80-v2`) spend in `mode`: shape, funding, standardness, minimal branch
-/// selector, strict cross-bank `has_private`, exact `mu == 1`, consensus, and policy. Returns the nonce/salt.
-pub fn verify_tags_v2_as(
-    p: &TagsV2Public,
-    funding: &Funding,
-    tx: &Transaction,
-    mode: SpendMode,
-) -> Result<[u8; 32], QsbError> {
-    let nonce = check_shape_as(tx, Family::Pins, funding.outpoint(), mode)?;
-    let spk = p.script_pubkey();
-    check_funding(&spk, funding, tx)?;
-    let w: Vec<&[u8]> = tx
-        .input
-        .first()
-        .map_or_default(|i| i.witness.iter().collect());
-    let Some((script, items)) = w.split_last() else {
-        return Err(QsbError::Gate("no witness".into()));
-    };
-    if *script != p.script.as_slice() {
-        return Err(QsbError::Gate(
-            "the witness script is not the vault's".into(),
-        ));
-    }
-    crate::tags_v2::check_witness_standard(script, items)?;
-    let (branch_if, Disclosure { entries, tags, .. }) = tags_v2_disclosure_of(items)?;
-    let entries_arr: [usize; crate::tags_v2::H_GATES] = entries
-        .as_slice()
-        .try_into()
-        .map_err(|_| QsbError::Gate("tags-v2 entry count".into()))?;
-    let tags_arr: [usize; crate::tags_v2::G_TAGS] = tags
-        .as_slice()
-        .try_into()
-        .map_err(|_| QsbError::Gate("tags-v2 tag count".into()))?;
-    if !crate::tags_v2::has_private(&entries_arr, &tags_arr, p.layout.shared_count()) {
-        return Err(QsbError::Gate(
-            "tags-v2 disclosure uses no private bank entry or tag".into(),
-        ));
-    }
-    if !crate::tags_v2::branch_is_canonical(&entries_arr, branch_if, p.layout.shared_count()) {
-        return Err(QsbError::Gate(
-            "tags-v2 all-shared-entries disclosure must use canonical branch 0".into(),
-        ));
-    }
-    let left = crate::tags_v2::arrangements_cap2(&entries_arr, &tags_arr);
-    if left != 1 {
-        return Err(QsbError::Gate(format!(
-            "tags-v2 disclosure leaves {left} arrangements (2 means 2 or more), not exactly one"
-        )));
-    }
-    run(tx, &spk, funding.amount(), Flags::CONSENSUS, "consensus")?;
-    run(tx, &spk, funding.amount(), Flags::STANDARD, "policy")?;
-    Ok(nonce)
-}
-
-/// Verify a `fresh` Standard Lock v2 (`tags-80-v2`) spend.
-pub fn verify_tags_v2(
-    p: &TagsV2Public,
-    funding: &Funding,
-    tx: &Transaction,
-) -> Result<[u8; 32], QsbError> {
-    verify_tags_v2_as(p, funding, tx, SpendMode::Fresh)
-}
-
-/// Read the witness disclosure from a `tags-87` witness (excluding `witnessScript`).
-fn tags_87_disclosure_of(items: &[&[u8]]) -> Result<Disclosure, QsbError> {
-    if items.len() != crate::tags_87::WITNESS_STACK_ITEMS {
-        return Err(QsbError::Gate(
-            "the tags-87 witness has the wrong number of items".into(),
-        ));
-    }
-    // W[43..=51] hold Idx(8) .. Idx(0) in reverse order.
-    let mut w_nums = [0usize; crate::tags_87::H_GATES];
-    for (i, slot) in w_nums.iter_mut().enumerate() {
-        let at = 51 - i;
-        let n = items.get(at).map_or(-1, |x| decode_num(x));
-        *slot = usize::try_from(n)
-            .map_err(|_| QsbError::Gate("a negative tags-87 position number".into()))?;
-    }
-    let (entries, tags) = crate::tags_87::entries_of(&w_nums)
-        .ok_or_else(|| QsbError::Gate("the tags-87 position numbers do not select".into()))?;
+    let (entries, tags) = crate::tags_h256::entries_of(schedule, &w_nums)
+        .ok_or_else(|| QsbError::Gate("the tags-h256 position numbers do not select".into()))?;
     Ok(Disclosure {
         numbers: w_nums.to_vec(),
         entries: entries.to_vec(),
@@ -575,8 +342,11 @@ fn tags_87_disclosure_of(items: &[&[u8]]) -> Result<Disclosure, QsbError> {
     })
 }
 
-/// What `tx`'s witness discloses for a `tags-87` spend.
-pub fn tags_87_disclosure(tx: &Transaction) -> Result<Disclosure, QsbError> {
+/// What `tx`'s witness discloses for a pure-SHA-256 `tags-79-h256-turbo` / `tags-85-h256` / `tags-87-h256` spend.
+pub fn tags_h256_disclosure(
+    layout: &TagsH256Layout,
+    tx: &Transaction,
+) -> Result<Disclosure, QsbError> {
     let w: Vec<&[u8]> = tx
         .input
         .first()
@@ -584,152 +354,10 @@ pub fn tags_87_disclosure(tx: &Transaction) -> Result<Disclosure, QsbError> {
     let Some((_, items)) = w.split_last() else {
         return Err(QsbError::Gate("no witness".into()));
     };
-    tags_87_disclosure_of(items)
+    tags_h256_disclosure_of(layout.schedule, items)
 }
 
-/// The sign each position of `tx`'s `tags-87` witness takes over star-topology digests `(D_i, D_9)`.
-pub fn tags_87_signs(
-    layout: &Tags87Layout,
-    tx: &Transaction,
-    amount: u64,
-) -> Result<Vec<i8>, QsbError> {
-    let w: Vec<&[u8]> = tx
-        .input
-        .first()
-        .map_or_default(|i| i.witness.iter().collect());
-    let Some((script, items)) = w.split_last() else {
-        return Err(QsbError::Gate("no witness".into()));
-    };
-    tags_87_disclosure_of(items)?;
-    let mut codes = vec![0usize];
-    codes.extend(crate::script::separators_after(script)?);
-    if codes.len() != crate::tags_87::H_GATES + 1 {
-        return Err(QsbError::Gate("a separator per position".into()));
-    }
-    let dig = codes
-        .iter()
-        .map(|at| {
-            let code = script.get(*at..).unwrap_or_default();
-            crate::tx::bip143_digest(tx, 0, code, amount, u32::from(layout.sighash_type))
-        })
-        .collect::<Result<Vec<[u8; 32]>, QsbError>>()?;
-    let Some(z_hub) = dig.get(crate::tags_87::H_GATES) else {
-        return Err(QsbError::Gate("missing hub digest".into()));
-    };
-    let mut signs = Vec::with_capacity(crate::tags_87::H_GATES);
-    for (i, &(si, ti, ai, bi)) in crate::tags_87::WITNESS_POSITIONS.iter().enumerate() {
-        let (Some(&opening), Some(&t), Some(&a), Some(&b)) =
-            (items.get(si), items.get(ti), items.get(ai), items.get(bi))
-        else {
-            return Err(QsbError::Gate(format!("gate {i}: item missing")));
-        };
-        let s = opening_scalar(opening)
-            .ok_or_else(|| QsbError::Gate(format!("gate {i}: the opening isn't DER")))?;
-        let Some(zi) = dig.get(i) else {
-            return Err(QsbError::Gate("gate digest".into()));
-        };
-        let mut taken = Vec::new();
-        for e in [1i8, -1] {
-            if let Some((te, ae, be)) =
-                crate::tags_v2::predicate_items_sighash(z_hub, zi, &s, e, layout.sighash_type)?
-            {
-                if te.as_slice() == t && ae.as_slice() == a && be.as_slice() == b {
-                    taken.push(e);
-                }
-            }
-        }
-        let [e] = taken.as_slice() else {
-            return Err(QsbError::Gate(format!(
-                "gate {i}: the items are neither sign's"
-            )));
-        };
-        signs.push(*e);
-    }
-    Ok(signs)
-}
-
-/// Whether `tx`'s `tags-87` witness discloses exactly `picks` (`(entry, sign)` for gates `0..9`)
-/// with exact `mu == 1`.
-pub fn tags_87_discloses_picks(
-    layout: &Tags87Layout,
-    tx: &Transaction,
-    amount: u64,
-    picks: &[(usize, i8)],
-) -> bool {
-    let entries: Vec<usize> = picks.iter().map(|(j, _)| *j).collect();
-    let signs: Vec<i8> = picks.iter().map(|(_, e)| *e).collect();
-    let Ok(seen) = tags_87_disclosure(tx) else {
-        return false;
-    };
-    let Ok((w_nums, tags)) = crate::tags_87::check_disclosure(&entries) else {
-        return false;
-    };
-    seen.numbers == w_nums
-        && seen.entries == entries
-        && seen.tags == tags
-        && tags_87_signs(layout, tx, amount).is_ok_and(|s| s == signs)
-}
-
-/// Verify a Standard+ Lock (`tags-87`) spend in `mode`: shape, funding, standardness, exact `mu == 1`,
-/// consensus, and policy. Returns the nonce/salt.
-pub fn verify_tags_87_as(
-    p: &Tags87Public,
-    funding: &Funding,
-    tx: &Transaction,
-    mode: SpendMode,
-) -> Result<[u8; 32], QsbError> {
-    let nonce = check_shape_as(tx, Family::Pins, funding.outpoint(), mode)?;
-    let spk = p.script_pubkey();
-    check_funding(&spk, funding, tx)?;
-    let w: Vec<&[u8]> = tx
-        .input
-        .first()
-        .map_or_default(|i| i.witness.iter().collect());
-    let Some((script, items)) = w.split_last() else {
-        return Err(QsbError::Gate("no witness".into()));
-    };
-    if *script != p.script.as_slice() {
-        return Err(QsbError::Gate(
-            "the witness script is not the vault's".into(),
-        ));
-    }
-    crate::tags_87::check_witness_standard(script, items)?;
-    let Disclosure { entries, tags, .. } = tags_87_disclosure_of(items)?;
-    let entries_arr: [usize; crate::tags_87::H_GATES] = entries
-        .as_slice()
-        .try_into()
-        .map_err(|_| QsbError::Gate("tags-87 entry count".into()))?;
-    let tags_arr: [usize; crate::tags_87::G_TAGS] = tags
-        .as_slice()
-        .try_into()
-        .map_err(|_| QsbError::Gate("tags-87 tag count".into()))?;
-    let left = crate::tags_87::arrangements_cap2(&entries_arr, &tags_arr);
-    if left != 1 {
-        return Err(QsbError::Gate(format!(
-            "tags-87 disclosure leaves {left} arrangements (2 means 2 or more), not exactly one"
-        )));
-    }
-    run(tx, &spk, funding.amount(), Flags::CONSENSUS, "consensus")?;
-    run(tx, &spk, funding.amount(), Flags::STANDARD, "policy")?;
-    Ok(nonce)
-}
-
-/// Verify a `fresh` Standard+ Lock (`tags-87`) spend.
-pub fn verify_tags_87(
-    p: &Tags87Public,
-    funding: &Funding,
-    tx: &Transaction,
-) -> Result<[u8; 32], QsbError> {
-    verify_tags_87_as(p, funding, tx, SpendMode::Fresh)
-}
-
-/// What `tx`'s witness discloses for a zero-RIPEMD `tags-79-h256-turbo` / `tags-87-h256` spend.
-pub fn tags_h256_disclosure(tx: &Transaction) -> Result<Disclosure, QsbError> {
-    tags_87_disclosure(tx)
-}
-
-/// The sign each position of `tx`'s `tags-79-h256-turbo` / `tags-87-h256` witness takes over
-/// star-topology digests `(D_i, D_9)`.
+/// The sign each position of `tx`'s `TagsH256` witness takes over star-topology digests `(D_i, D_9)`.
 pub fn tags_h256_signs(
     layout: &TagsH256Layout,
     tx: &Transaction,
@@ -742,7 +370,7 @@ pub fn tags_h256_signs(
     let Some((script, items)) = w.split_last() else {
         return Err(QsbError::Gate("no witness".into()));
     };
-    tags_87_disclosure_of(items)?;
+    tags_h256_disclosure_of(layout.schedule, items)?;
     let mut codes = vec![0usize];
     codes.extend(crate::script::separators_after(script)?);
     if codes.len() != crate::tags_h256::H_GATES + 1 {
@@ -759,7 +387,7 @@ pub fn tags_h256_signs(
         return Err(QsbError::Gate("missing hub digest".into()));
     };
     let mut signs = Vec::with_capacity(crate::tags_h256::H_GATES);
-    for (i, &(si, ti, ai, bi)) in crate::tags_87::WITNESS_POSITIONS.iter().enumerate() {
+    for (i, &(si, ti, ai, bi)) in crate::tags_h256::WITNESS_POSITIONS.iter().enumerate() {
         let (Some(&opening), Some(&t), Some(&a), Some(&b)) =
             (items.get(si), items.get(ti), items.get(ai), items.get(bi))
         else {
@@ -773,7 +401,7 @@ pub fn tags_h256_signs(
         let mut taken = Vec::new();
         for e in [1i8, -1] {
             if let Some((te, ae, be)) =
-                crate::tags_v2::predicate_items_sighash(z_hub, zi, &s, e, layout.sighash_type)?
+                crate::predicate::items_sighash(z_hub, zi, &s, e, layout.sighash_type)?
             {
                 if te.as_slice() == t && ae.as_slice() == a && be.as_slice() == b {
                     taken.push(e);
@@ -790,8 +418,8 @@ pub fn tags_h256_signs(
     Ok(signs)
 }
 
-/// Whether `tx`'s `tags-79-h256-turbo` / `tags-87-h256` witness discloses exactly `picks`
-/// (`(entry, sign)` for gates `0..9`) with exact `mu == 1`.
+/// Whether `tx`'s `TagsH256` witness discloses exactly `picks` (`(entry, sign)` for gates `0..9`)
+/// with `1 <= mu <= layout.mu_cap`.
 pub fn tags_h256_discloses_picks(
     layout: &TagsH256Layout,
     tx: &Transaction,
@@ -800,10 +428,10 @@ pub fn tags_h256_discloses_picks(
 ) -> bool {
     let entries: Vec<usize> = picks.iter().map(|(j, _)| *j).collect();
     let signs: Vec<i8> = picks.iter().map(|(_, e)| *e).collect();
-    let Ok(seen) = tags_h256_disclosure(tx) else {
+    let Ok(seen) = tags_h256_disclosure(layout, tx) else {
         return false;
     };
-    let Ok((w_nums, tags)) = crate::tags_h256::check_disclosure(&entries) else {
+    let Ok((w_nums, tags, _)) = crate::tags_h256::check_disclosure(layout, &entries) else {
         return false;
     };
     seen.numbers == w_nums
@@ -812,18 +440,14 @@ pub fn tags_h256_discloses_picks(
         && tags_h256_signs(layout, tx, amount).is_ok_and(|s| s == signs)
 }
 
-/// Verify a zero-RIPEMD `tags-79-h256-turbo` / `tags-87-h256` spend in `mode`: shape, funding,
-/// standardness, exact `mu == 1`, explicit 32-byte `OP_HASH256` opening + 32-byte `OP_SHA256`
-/// deferred tag checks, consensus, and policy. Returns the nonce/salt.
-pub fn verify_tags_h256_as(
+/// Shared witness, disclosure, commitment, consensus, and policy check for both v2 and TRUC v3
+/// `TagsH256` spends.
+pub(crate) fn verify_tags_h256_witness_and_script(
     p: &TagsH256Public,
     funding: &Funding,
     tx: &Transaction,
-    mode: SpendMode,
-) -> Result<[u8; 32], QsbError> {
-    let nonce = check_shape_as(tx, Family::Pins, funding.outpoint(), mode)?;
+) -> Result<(), QsbError> {
     let spk = p.script_pubkey();
-    check_funding(&spk, funding, tx)?;
     let w: Vec<&[u8]> = tx
         .input
         .first()
@@ -837,8 +461,8 @@ pub fn verify_tags_h256_as(
         ));
     }
     crate::tags_h256::assert_zero_ripemd(script)?;
-    crate::tags_87::check_witness_standard(script, items)?;
-    let Disclosure { entries, tags, .. } = tags_87_disclosure_of(items)?;
+    crate::tags_h256::check_witness_standard(script, items)?;
+    let Disclosure { entries, tags, .. } = tags_h256_disclosure_of(p.layout.schedule, items)?;
     let entries_arr: [usize; crate::tags_h256::H_GATES] = entries
         .as_slice()
         .try_into()
@@ -847,14 +471,20 @@ pub fn verify_tags_h256_as(
         .as_slice()
         .try_into()
         .map_err(|_| QsbError::Gate("tags-h256 tag count".into()))?;
-    let left = crate::tags_h256::arrangements_cap2(&entries_arr, &tags_arr);
-    if left != 1 {
+    let cap = p.layout.mu_cap;
+    let left = crate::tags_h256::arrangements_cap(
+        p.layout.schedule,
+        &entries_arr,
+        &tags_arr,
+        cap.saturating_add(1),
+    );
+    if left == 0 || left > cap {
         return Err(QsbError::Gate(format!(
-            "tags-h256 disclosure leaves {left} arrangements (2 means 2 or more), not exactly one"
+            "tags-h256 disclosure leaves {left} arrangements (cap is {cap})"
         )));
     }
     // Verify 32-byte OP_HASH256 openings against pool commitments.
-    for (i, &(si, _, _, _)) in crate::tags_87::WITNESS_POSITIONS.iter().enumerate() {
+    for (i, &(si, _, _, _)) in crate::tags_h256::WITNESS_POSITIONS.iter().enumerate() {
         let Some(&opening) = items.get(si) else {
             return Err(QsbError::Gate(format!("gate {i}: missing opening")));
         };
@@ -870,9 +500,9 @@ pub fn verify_tags_h256_as(
             )));
         }
     }
-    // Verify 32-byte OP_SHA256 deferred tags (W[33..=37] hold tag_4..tag_0 in reverse order).
+    // Verify 32-byte OP_SHA256 tags (W[33..=36] hold tag_3..tag_0 in reverse order).
     for (j, &t_idx) in tags_arr.iter().enumerate() {
-        let Some(&tag_pre) = items.get(37 - j) else {
+        let Some(&tag_pre) = items.get(36 - j) else {
             return Err(QsbError::Gate(format!("tag {j}: missing witness item")));
         };
         let Some(expected_com) = p.coms.get(t_idx) else {
@@ -886,10 +516,26 @@ pub fn verify_tags_h256_as(
     }
     run(tx, &spk, funding.amount(), Flags::CONSENSUS, "consensus")?;
     run(tx, &spk, funding.amount(), Flags::STANDARD, "policy")?;
+    Ok(())
+}
+
+/// Verify a pure-SHA-256 `tags-79-h256-turbo` / `tags-85-h256` / `tags-87-h256` spend in `mode`:
+/// shape, funding, standardness, schedule + `1 <= mu <= mu_cap`, explicit 32-byte `OP_HASH256`
+/// opening + 32-byte `OP_SHA256` tag checks, consensus, and policy. Returns the nonce/salt.
+pub fn verify_tags_h256_as(
+    p: &TagsH256Public,
+    funding: &Funding,
+    tx: &Transaction,
+    mode: SpendMode,
+) -> Result<[u8; 32], QsbError> {
+    let nonce = check_shape_as(tx, Family::Pins, funding.outpoint(), mode)?;
+    let spk = p.script_pubkey();
+    check_funding(&spk, funding, tx)?;
+    verify_tags_h256_witness_and_script(p, funding, tx)?;
     Ok(nonce)
 }
 
-/// Verify a `fresh` zero-RIPEMD `tags-79-h256-turbo` / `tags-87-h256` spend.
+/// Verify a `fresh` pure-SHA-256 `tags-79-h256-turbo` / `tags-85-h256` / `tags-87-h256` spend.
 pub fn verify_tags_h256(
     p: &TagsH256Public,
     funding: &Funding,
@@ -898,22 +544,10 @@ pub fn verify_tags_h256(
     verify_tags_h256_as(p, funding, tx, SpendMode::Fresh)
 }
 
-/// A legacy spend of the vault's `funding`: shape, money, canonical items, consensus and the standard rules that
-/// apply to it ([`LEGACY_FLAGS`]; the output itself is not standard, so a legacy spend goes to a miner directly).
-/// Returns the nonce.
-pub fn verify_legacy(
-    p: &LegacyPublic,
-    funding: &Funding,
-    tx: &Transaction,
-) -> Result<[u8; 32], QsbError> {
-    verify_legacy_paying(p, funding, tx, None)
-}
-
-/// [`verify_legacy`] for a spend whose payment `vault` pays its new legacy vault (the rest of a partial spend): that
-/// output a bare vault script ([`crate::spend::check_shape_paying`]), every other check the same. `None` is
-/// [`verify_legacy`].
-pub fn verify_legacy_paying(
-    p: &LegacyPublic,
+fn verify_legacy_common(
+    script: &[u8],
+    labels: &[Lab],
+    limits: &HashMap<Lab, i64>,
     funding: &Funding,
     tx: &Transaction,
     vault: Option<usize>,
@@ -925,22 +559,18 @@ pub fn verify_legacy_paying(
         SpendMode::Fresh,
         vault,
     )?;
-    check_funding(&p.script, funding, tx)?;
+    check_funding(script, funding, tx)?;
     let Some(input) = tx.input.first() else {
         return Err(QsbError::Gate("no input".into()));
     };
     if !input.witness.is_empty() {
         return Err(QsbError::Gate("a legacy spend carries no witness".into()));
     }
-    // Consensus takes a number pushed with padding, or a scalar index past its clamp (`OP_MIN` folds it back to the
-    // same scalar), either of which changes the spend's txid: the gate takes only the shortest push of every item
-    // and no number above what an honest spend can carry.
     let tokens = tokenize(input.script_sig.as_bytes())
         .map_err(|e| QsbError::Gate(format!("scriptSig: {e}")))?;
-    let labels = p.witness_labels();
     let ss = input.script_sig.as_bytes();
     let canonical = tokens.len() == labels.len()
-        && tokens.iter().zip(&labels).all(|(t, lab)| {
+        && tokens.iter().zip(labels).all(|(t, lab)| {
             let bytes = ss.get(t.pos..t.pos + t.len).unwrap_or_default();
             let number = match (t.op, t.data) {
                 (0x00, _) => Some(0),
@@ -948,7 +578,7 @@ pub fn verify_legacy_paying(
                 (_, Some(d)) if d.len() <= 4 => Some(decode_num(d)),
                 _ => None,
             };
-            let limit = p.limits.get(lab);
+            let limit = limits.get(lab);
             let in_range = |v: i64| limit.is_some_and(|max| (0..=*max).contains(&v));
             t.op <= 0x60
                 && is_minimal_push(t)
@@ -964,13 +594,49 @@ pub fn verify_legacy_paying(
             "the scriptSig is not the shortest pushes of its items, each number in range".into(),
         ));
     }
-    run(
-        tx,
-        &p.script,
-        funding.amount(),
-        Flags::CONSENSUS,
-        "consensus",
-    )?;
-    run(tx, &p.script, funding.amount(), LEGACY_FLAGS, "policy")?;
+    run(tx, script, funding.amount(), Flags::CONSENSUS, "consensus")?;
+    run(tx, script, funding.amount(), LEGACY_FLAGS, "policy")?;
     Ok(nonce)
+}
+
+/// A legacy spend of the vault's `funding`: shape, money, canonical items, consensus and the standard rules that
+/// apply to it ([`LEGACY_FLAGS`]). Returns the nonce.
+pub fn verify_legacy(
+    p: &LegacyPublic,
+    funding: &Funding,
+    tx: &Transaction,
+) -> Result<[u8; 32], QsbError> {
+    verify_legacy_paying(p, funding, tx, None)
+}
+
+/// [`verify_legacy`] for a spend whose payment `vault` pays its new legacy vault (the rest of a partial spend).
+pub fn verify_legacy_paying(
+    p: &LegacyPublic,
+    funding: &Funding,
+    tx: &Transaction,
+    vault: Option<usize>,
+) -> Result<[u8; 32], QsbError> {
+    let labels = p.witness_labels();
+    verify_legacy_common(&p.script, &labels, &p.limits, funding, tx, vault)
+}
+
+/// A zero-RIPEMD `legacy-124-h256` spend of the vault's `funding`.
+pub fn verify_legacy_h256(
+    p: &LegacyH256Public,
+    funding: &Funding,
+    tx: &Transaction,
+) -> Result<[u8; 32], QsbError> {
+    verify_legacy_h256_paying(p, funding, tx, None)
+}
+
+/// [`verify_legacy_h256`] for a spend whose payment `vault` pays its new legacy vault.
+pub fn verify_legacy_h256_paying(
+    p: &LegacyH256Public,
+    funding: &Funding,
+    tx: &Transaction,
+    vault: Option<usize>,
+) -> Result<[u8; 32], QsbError> {
+    crate::legacy_h256::assert_zero_ripemd_sha1(&p.script)?;
+    let labels = p.witness_labels();
+    verify_legacy_common(&p.script, &labels, &p.limits, funding, tx, vault)
 }

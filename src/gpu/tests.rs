@@ -1801,7 +1801,7 @@ fn the_check_needs_the_cpus_candidates_in_every_mode() {
         assert!((8..=248).contains(&hits), "mode {}: {hits}", job.mode());
         modes.push(job.mode());
     }
-    assert_eq!(modes, [1, 5, 5, 5, 5, 5, 2, 3]);
+    assert_eq!(modes, [1, 5, 5, 5, 5, 2, 3, 2, 3]);
     let mut b = LqsbGpuBackend {
         ctx: std::ptr::null_mut(),
         table_version: TABLE_VERSION,
@@ -2002,101 +2002,23 @@ fn model_epoch_template_digest_matches_template_across_all_64_alignments() {
     }
 }
 
-/// TV7 star-topology `tags-80-v2` jobs (Mode 5 epoch, Mode 1 fresh, Mode 4 aligned) at both real and test
-/// lengths: verify full 8-gate star header (`topology = 1`, `order = [5, 6, 0, 1, 2, 3, 4, 7]`, 9 templates,
-/// 310 bank-tagged keys), round-trip serialization, and exact bit-for-bit parity across `Model`, `Job::try_index`,
-/// and `fast::Plan`.
-#[test]
-fn model_agrees_on_tags_v2_star_jobs() {
-    use crate::spend::SpendMode;
-    use crate::tags_v2::TagsV2Lock;
-
-    for real in [false, true] {
-        let layout = if real {
-            crate::kind::TagsV2Layout::opt_v2()
-        } else {
-            test_lengths::tags_v2()
-        };
-        let lock = TagsV2Lock::from_key(&VaultKey([0x33; 32]), layout).unwrap();
-        let seed = SearchSeed::saved([0x44; 32]);
-
-        let epoch_tpl = mode_template(SpendMode::TwoLevel);
-        let j_epoch = job::tags_v2_epoch_job(&lock, &epoch_tpl, &seed, 0).unwrap();
-        assert_eq!(j_epoch.topology(), job::Topology::Star);
-        assert_eq!(j_epoch.windows.len(), 8);
-        assert_eq!(j_epoch.keys.len(), 310);
-        let Body::PinsEpoch(ref ep) = j_epoch.body else {
-            unreachable!()
-        };
-        assert_eq!(ep.digests.len(), 9);
-        if real {
-            assert_eq!(ep.order, vec![5, 6, 0, 1, 2, 3, 4, 7]);
-        }
-        assert_eq!(Job::from_bytes(&j_epoch.to_bytes()).unwrap(), j_epoch);
-
-        let tab = table(&j_epoch).unwrap();
-        let words: Vec<u32> = tab
-            .chunks(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        assert_eq!(words[2], TABLE_VERSION);
-        assert_eq!(words[13], 1);
-        assert_eq!(words[14] as usize + 310, words[15] as usize);
-        assert_eq!(words[15] as usize + BKT_WORDS, words[12] as usize);
-        assert_eq!(words[12] as usize + NEAR_WORDS, words.len());
-
-        let fresh_tpl = template(Family::Pins);
-        let j_fresh = job::tags_v2_nonce_job(&lock, &fresh_tpl, &seed).unwrap();
-        assert_eq!(j_fresh.topology(), job::Topology::Star);
-        assert_eq!(Job::from_bytes(&j_fresh.to_bytes()).unwrap(), j_fresh);
-
-        let aligned_tpl = mode_template(SpendMode::FreshAligned);
-        let j_aligned = job::tags_v2_nonce_job(&lock, &aligned_tpl, &seed).unwrap();
-        assert_eq!(j_aligned.topology(), job::Topology::Star);
-        assert_eq!(Job::from_bytes(&j_aligned.to_bytes()).unwrap(), j_aligned);
-
-        let ks_epoch: Vec<u64> = (0..64).chain([(1 << 32) - 2, (1 << 32) - 1]).collect();
-        agree(&wide(&j_epoch), &ks_epoch);
-        agree(&j_epoch, &(0..512).collect::<Vec<_>>());
-        // Verify fast::Plan agrees with Job::try_index on widened star epoch and nonce jobs.
-        for j in [&j_epoch, &j_fresh, &j_aligned] {
-            let wj = wide(j);
-            let plan = crate::fast::Plan::new(&wj);
-            let mut fast_out = Vec::new();
-            plan.run(&wj, 0, 64, &mut fast_out);
-            let def: Vec<Hit> = (0..64).filter_map(|k| wj.try_index(k)).collect();
-            assert_eq!(fast_out, def, "fast::Plan vs try_index mode {}", j.mode());
-            agree(&wj, &(0..64).collect::<Vec<_>>());
-        }
-    }
-}
-
 /// Dual-bank overlapping-window soundness test for TV7 star-topology cold check:
-/// constructs a real `tags-80-v2` vault and deliberately places a colliding `bank0_priv` and `bank1_priv`
-/// scalar inside the SAME `d = 59` (and `d = 58`) window at a candidate try — including cases where the
-/// OTHER bank's scalar is strictly closer to `x` than the valid bank's scalar (which a naive 2-neighbor
-/// check would reject!) — and verifies 0 false negatives across TV7 `Model`, `Job::try_index`, `fast::Plan`,
-/// and CPU `TagsV2Lock::match_tx`.
+/// deliberately places a colliding `bank0` and `bank1` scalar inside the SAME `d = 59` (and
+/// `d = 58`) window at a candidate try — including cases where the OTHER bank's scalar is
+/// strictly closer to `x` than the valid bank's scalar (which a naive 2-neighbor check would
+/// reject!) — and verifies 0 false negatives across TV7 `Model`, `Job::try_index`, and `fast::Plan`.
 #[test]
 fn dual_bank_overlapping_window_star_cold_check_zero_false_negatives() {
     use crate::predicate::{bounds, distance};
     use crate::spend::SpendMode;
-    use crate::tags_v2::{TagsV2Lock, H_GATES, N_SHARED};
+    use crate::tags_h256::{TagsH256Lock, H_GATES};
 
-    let layout = test_lengths::tags_v2();
-    let lock = TagsV2Lock::from_key(&VaultKey([0x77; 32]), layout).unwrap();
+    const SYNTH_SHARED: usize = 40;
+    let lock = TagsH256Lock::from_key(&VaultKey([0x77; 32]), test_lengths::tags_h256()).unwrap();
     let tpl = mode_template(SpendMode::TwoLevel);
     let seed = SearchSeed::saved([0x42; 32]);
-    let job0 = job::tags_v2_epoch_job(&lock, &tpl, &seed, 0).unwrap();
+    let job0 = job::tags_h256_epoch_job(&lock, &tpl, &seed, 0).unwrap();
 
-    // 1. Direct deterministic overlap test on the TV7 Model, Job::try_index, and fast::Plan:
-    //    For try k = 0 of a real tags-80-v2 epoch job, compute its 9 digests D_0..D_8, then dial
-    //    synthetic bank-tagged keys so that:
-    //    - gate 5 (d = 57) hits a bank1_priv key (or shared key),
-    //    - gate 6 (d = 58) and gate 0 (d = 59) EACH have BOTH a bank0_priv key AND a bank1_priv key
-    //      inside the window, with bank0_priv placed CLOSER to `x` (and another colliding decoy on the
-    //      same side so bank1_priv sits at `lo - 2` or `lo + 1`),
-    //    - all 8 gates have distinct valid entries in bank 1 (and in a second run, in bank 0!).
     let Body::PinsEpoch(ref ep) = job0.body else {
         unreachable!()
     };
@@ -2129,33 +2051,28 @@ fn dual_bank_overlapping_window_star_cold_check_zero_false_negatives() {
         };
         let mut rows: Vec<(U256, u32)> = Vec::new();
         for (g, &x) in xs.iter().enumerate() {
-            let entry = (N_SHARED + g) as u32;
+            let entry = (SYNTH_SHARED + g) as u32;
             match g {
-                // Gate 0 (d=59): place OTHER bank closer on the BELOW side (lo - 1) and TARGET bank
-                // farther on the SAME BELOW side (lo - 2)! A 2-neighbor check {lo-1, lo} misses lo-2!
+                // Gate 0 (d=59): OTHER bank closer on BELOW side (lo - 1), TARGET bank at lo - 2.
                 0 => {
                     rows.push((x.sub_mod(&off_small), other_tag | (2 * entry)));
                     rows.push((x.sub_mod(&off_mid), target_tag | (2 * entry + 1)));
                 }
-                // Gate 6 (d=58): place OTHER bank closer on the ABOVE side (lo) and TARGET bank
-                // farther on the SAME ABOVE side (lo + 1)! A 2-neighbor check {lo-1, lo} misses lo+1!
+                // Gate 6 (d=58): OTHER bank closer on ABOVE side (lo), TARGET bank at lo + 1.
                 6 => {
                     rows.push((x.add_mod(&off_58_near), other_tag | (2 * entry)));
                     rows.push((x.add_mod(&off_58_far), target_tag | (2 * entry + 1)));
                 }
-                // Gate 5 (d=57): shared key (both banks survive gate 5 so overlap is tested at gates 6 and 0!)
-                5 => {
+                // Gate 8 (d=57): shared key so both banks survive the tightest gate.
+                8 => {
                     rows.push((
                         x.add_mod(&a57.add_mod(&U256::from_u64(7))),
                         job::KID_SHARED | (2 * g as u32),
                     ));
                 }
-                // Gate 1: force OTHER bank to fail via duplicate entry while TARGET bank uses fresh entry
+                // Gate 1: OTHER bank duplicates gate 0's entry while TARGET bank uses fresh entry.
                 1 => {
-                    rows.push((
-                        x.add_mod(&off_small),
-                        other_tag | (2 * N_SHARED as u32), // duplicates gate 0's entry in OTHER bank!
-                    ));
+                    rows.push((x.add_mod(&off_small), other_tag | (2 * SYNTH_SHARED as u32)));
                     rows.push((x.sub_mod(&off_mid), target_tag | (2 * entry)));
                 }
                 _ => {
@@ -2174,12 +2091,13 @@ fn dual_bank_overlapping_window_star_cold_check_zero_false_negatives() {
             Window::of(59).unwrap(),
             Window::of(59).unwrap(),
             Window::of(59).unwrap(),
-            Window::of(57).unwrap(),
+            Window::of(59).unwrap(),
             Window::of(58).unwrap(),
             Window::of(59).unwrap(),
+            Window::of(57).unwrap(),
         ];
         if let Body::PinsEpoch(ref mut e) = j.body {
-            e.order = vec![5, 6, 0, 1, 2, 3, 4, 7];
+            e.order = vec![8, 6, 0, 1, 2, 3, 4, 5, 7];
         }
 
         let def = j.try_index(0);
@@ -2201,135 +2119,21 @@ fn dual_bank_overlapping_window_star_cold_check_zero_false_negatives() {
             "fast::Plan must match try_index for bank {target_bank}"
         );
     }
-
-    // 2. End-to-end verification on real TagsV2Lock::match_tx (both banks): every solution found by
-    //    search::tags_v2 MUST be returned by TV7 Model with 0 false negatives, and agree bit-for-bit
-    //    with lock.match_tx!
-    let ctrl = Control::new();
-    let Outcome::Found(found) = search::tags_v2(&lock, &tpl, &seed, None, &ctrl, &opts()).unwrap()
-    else {
-        panic!("expected search::tags_v2 to find a spend at test lengths");
-    };
-    let width = tpl.width();
-    let (epoch, local_k) = width.split(found.k);
-    let win_job = job::tags_v2_epoch_job(&lock, &tpl, &seed, epoch).unwrap();
-    let model_hit = model_hits(&win_job, [u64::from(local_k)].into_iter())[0];
-    let def_hit = win_job.try_index(u64::from(local_k));
-    assert!(
-        model_hit.is_some(),
-        "TV7 Model must find the winning tags-80-v2 spend"
-    );
-    assert_eq!(model_hit, def_hit);
-    let matched = lock
-        .match_tx(&found.tx, 0, tpl.amount, None)
-        .unwrap()
-        .expect("lock.match_tx must confirm the winning spend");
-    assert_eq!(matched, found.sol);
 }
 
-/// TV7 star-topology `tags-87` jobs (Mode 5 epoch, Mode 1 fresh, Mode 4 aligned) at both real and test
-/// lengths: verify full 9-gate star header (`topology = 1`, `order = [6, 0, 1, 2, 3, 4, 5, 7, 8]`,
-/// 10 templates `D_0..D_9`, 168 signed keys), round-trip serialization, exact bit-for-bit parity across
-/// TV7 `Model`, `Job::try_index`, and `fast::Plan`, and end-to-end `search::tags_87` / `Tags87Lock::match_tx`.
-#[test]
-fn model_agrees_on_tags_87_star_jobs() {
-    use crate::spend::SpendMode;
-    use crate::tags_87::Tags87Lock;
-
-    for real in [false, true] {
-        let layout = if real {
-            crate::kind::Tags87Layout::prod()
-        } else {
-            test_lengths::tags_87()
-        };
-        let lock = Tags87Lock::from_key(&VaultKey([0x55; 32]), layout).unwrap();
-        let seed = SearchSeed::saved([0x66; 32]);
-
-        let epoch_tpl = mode_template(SpendMode::TwoLevel);
-        let j_epoch = job::tags_87_epoch_job(&lock, &epoch_tpl, &seed, 0).unwrap();
-        assert_eq!(j_epoch.topology(), job::Topology::Star);
-        assert_eq!(j_epoch.windows.len(), 9);
-        assert_eq!(j_epoch.keys.len(), 168);
-        let Body::PinsEpoch(ref ep) = j_epoch.body else {
-            unreachable!()
-        };
-        assert_eq!(ep.digests.len(), 10);
-        if real {
-            assert_eq!(ep.order, vec![6, 0, 1, 2, 3, 4, 5, 7, 8]);
-        }
-        assert_eq!(Job::from_bytes(&j_epoch.to_bytes()).unwrap(), j_epoch);
-
-        let tab = table(&j_epoch).unwrap();
-        let words: Vec<u32> = tab
-            .chunks(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        assert_eq!(words[2], TABLE_VERSION);
-        assert_eq!(words[13], 1);
-        assert_eq!(words[14] as usize + 168, words[15] as usize);
-        assert_eq!(words[15] as usize + BKT_WORDS, words[12] as usize);
-        assert_eq!(words[12] as usize + NEAR_WORDS, words.len());
-
-        let fresh_tpl = template(Family::Pins);
-        let j_fresh = job::tags_87_nonce_job(&lock, &fresh_tpl, &seed).unwrap();
-        assert_eq!(j_fresh.topology(), job::Topology::Star);
-        assert_eq!(Job::from_bytes(&j_fresh.to_bytes()).unwrap(), j_fresh);
-
-        let aligned_tpl = mode_template(SpendMode::FreshAligned);
-        let j_aligned = job::tags_87_nonce_job(&lock, &aligned_tpl, &seed).unwrap();
-        assert_eq!(j_aligned.topology(), job::Topology::Star);
-        assert_eq!(Job::from_bytes(&j_aligned.to_bytes()).unwrap(), j_aligned);
-
-        let ks_epoch: Vec<u64> = (0..64).chain([(1 << 32) - 2, (1 << 32) - 1]).collect();
-        agree(&wide(&j_epoch), &ks_epoch);
-        agree(&j_epoch, &(0..512).collect::<Vec<_>>());
-        for j in [&j_epoch, &j_fresh, &j_aligned] {
-            let wj = wide(j);
-            let plan = crate::fast::Plan::new(&wj);
-            let mut fast_out = Vec::new();
-            plan.run(&wj, 0, 64, &mut fast_out);
-            let def: Vec<Hit> = (0..64).filter_map(|k| wj.try_index(k)).collect();
-            assert_eq!(fast_out, def, "fast::Plan vs try_index mode {}", j.mode());
-            agree(&wj, &(0..64).collect::<Vec<_>>());
-        }
-
-        if !real {
-            let ctrl = Control::new();
-            let Outcome::Found(found) =
-                search::tags_87(&lock, &epoch_tpl, &seed, None, &ctrl, &opts()).unwrap()
-            else {
-                panic!("expected search::tags_87 to find a spend at test lengths");
-            };
-            let width = epoch_tpl.width();
-            let (epoch, local_k) = width.split(found.k);
-            let win_job = job::tags_87_epoch_job(&lock, &epoch_tpl, &seed, epoch).unwrap();
-            let model_hit = model_hits(&win_job, [u64::from(local_k)].into_iter())[0];
-            let def_hit = win_job.try_index(u64::from(local_k));
-            assert!(
-                model_hit.is_some(),
-                "TV7 Model must find the winning tags-87 spend"
-            );
-            assert_eq!(model_hit, def_hit);
-            let matched = lock
-                .match_tx(&found.tx, 0, epoch_tpl.amount)
-                .unwrap()
-                .expect("lock.match_tx must confirm the winning spend");
-            assert_eq!(matched, found.sol);
-        }
-    }
-}
-
-/// TV7 star-topology `tags-79-h256-turbo` and `tags-87-h256` jobs (Mode 5 epoch, Mode 1 fresh,
-/// Mode 4 aligned) at both production and test lengths: verify full 9-gate star header
-/// (`topology = 1`, `order[0] == 6` Dual-52 `D_6`, `order[1] == 0` for `tags-79-h256-turbo` and
-/// `order[1] == 8` `D_8 = 206 B` / `order[2] == 0` for `tags-87-h256`, 10 templates `D_0..D_9`,
-/// 168 signed keys), round-trip serialization, TV7 table build, exact bit-for-bit parity across
-/// TV7 `Model`, `Job::try_index`, and `fast::Plan`, and end-to-end `search::tags_h256` /
-/// `TagsH256Lock::match_tx`.
+/// TV7 star-topology `tags-79-h256-turbo` (`W1a`), `tags-85-h256` (`W2-Opt9`), and `tags-87-h256`
+/// (`W1a`) jobs (Mode 5 epoch, Mode 1 fresh, Mode 4 aligned) at both production and test lengths:
+/// verify full 9-gate star header (`topology = 1`, `order[0] == 6` Dual-52 `D_6`, `order[1] == 0`
+/// for `tags-79-h256-turbo` and `order[1] == 8` `D_8 = 206 B` / `order[2] == 0` for `tags-85-h256`
+/// and `tags-87-h256`, 10 templates `D_0..D_9`, 182 signed keys), round-trip serialization, TV7
+/// table build, exact bit-for-bit parity across TV7 `Model`, `Job::try_index`, and `fast::Plan`,
+/// and end-to-end `search::tags_h256` / `TagsH256Lock::match_tx`.
 #[test]
 fn model_agrees_on_tags_h256_star_jobs() {
     use crate::spend::{EpochWidth, SpendMode};
     use crate::tags_h256::TagsH256Lock;
+
+    const EXPECTED_KEYS: usize = 2 * crate::tags_h256::N_POOL; // 182 signed keys
 
     for (name, layout, is_test, expected_width, expected_second) in [
         (
@@ -2340,6 +2144,13 @@ fn model_agrees_on_tags_h256_star_jobs() {
             Some(0u32),
         ),
         (
+            "tags-85-h256",
+            crate::kind::TagsH256Layout::prod_85(),
+            false,
+            EpochWidth::Bits28,
+            Some(8u32),
+        ),
+        (
             "tags-87-h256",
             crate::kind::TagsH256Layout::prod_87(),
             false,
@@ -2347,7 +2158,14 @@ fn model_agrees_on_tags_h256_star_jobs() {
             Some(8u32),
         ),
         (
-            "tags-h256-test",
+            "tags-85-h256-test",
+            test_lengths::tags_85_h256(),
+            true,
+            EpochWidth::Bits28,
+            None,
+        ),
+        (
+            "tags-87-h256-test",
             test_lengths::tags_h256(),
             true,
             EpochWidth::Bits28,
@@ -2361,16 +2179,15 @@ fn model_agrees_on_tags_h256_star_jobs() {
         let j_epoch = job::tags_h256_epoch_job(&lock, &epoch_tpl, &seed, 0).unwrap();
         assert_eq!(j_epoch.topology(), job::Topology::Star, "{name}");
         assert_eq!(j_epoch.windows.len(), 9, "{name}");
-        assert_eq!(j_epoch.keys.len(), 168, "{name}");
+        assert_eq!(j_epoch.keys.len(), EXPECTED_KEYS, "{name}");
         let Body::PinsEpoch(ref ep) = j_epoch.body else {
             unreachable!()
         };
         assert_eq!(ep.digests.len(), 10, "{name}");
         if let Some(sec) = expected_second {
-            // Both production kinds MUST scan Dual-52 D_6 first, then their shortest secondary gate.
             assert_eq!(ep.order[0], 6, "{name}: D_6 must be scanned first");
             assert_eq!(ep.order[1], sec, "{name}: D_{sec} must be scanned second");
-            if name == "tags-87-h256" {
+            if matches!(name, "tags-85-h256" | "tags-87-h256") {
                 assert_eq!(ep.order[2], 0, "{name}: D_0 must be scanned third");
             }
         }
@@ -2383,10 +2200,13 @@ fn model_agrees_on_tags_h256_star_jobs() {
             .collect();
         assert_eq!(words[2], TABLE_VERSION, "{name}");
         assert_eq!(words[13], 1, "{name} star topology");
-        assert_eq!(words[14] as usize + 168, words[15] as usize, "{name}");
+        assert_eq!(
+            words[14] as usize + EXPECTED_KEYS,
+            words[15] as usize,
+            "{name}"
+        );
         assert_eq!(words[15] as usize + BKT_WORDS, words[12] as usize, "{name}");
         assert_eq!(words[12] as usize + NEAR_WORDS, words.len(), "{name}");
-        // Verify Dual-52 descriptor alignment on D_6 (desc 7) and Hub D_9 (desc 10), and nb == 1 on D_8 (desc 9).
         let desc = |i: usize| {
             (
                 words[DESC_AT + DESC_LEN * i + 1],
@@ -2441,7 +2261,7 @@ fn model_agrees_on_tags_h256_star_jobs() {
             let Outcome::Found(found) =
                 search::tags_h256(&lock, &epoch_tpl, &seed, None, &ctrl, &opts()).unwrap()
             else {
-                panic!("expected search::tags_h256 to find a spend at test lengths");
+                panic!("expected search::tags_h256 to find a spend at test lengths for {name}");
             };
             let width = epoch_tpl.width();
             let (epoch, local_k) = width.split(found.k);
@@ -2450,7 +2270,7 @@ fn model_agrees_on_tags_h256_star_jobs() {
             let def_hit = win_job.try_index(u64::from(local_k));
             assert!(
                 model_hit.is_some(),
-                "TV7 Model must find the winning tags-h256 spend"
+                "TV7 Model must find the winning {name} spend"
             );
             assert_eq!(model_hit, def_hit);
             let matched = lock
@@ -2460,6 +2280,50 @@ fn model_agrees_on_tags_h256_star_jobs() {
             assert_eq!(matched, found.sol);
         }
     }
+}
+
+/// TV7 parity for zero-RIPEMD `legacy-124-h256` Mode 2 (nonce) and Mode 3 (subset) jobs.
+#[test]
+fn model_agrees_on_legacy_h256_jobs() {
+    use crate::legacy_h256::LegacyH256Lock;
+
+    let VaultLock::LegacyH256(lock) =
+        VaultLock::derive(&[0x59; 32], Network::Regtest, LockKind::Legacy124H256, 0).unwrap()
+    else {
+        unreachable!()
+    };
+    let tpl = template(Family::Legacy);
+    let seed = SearchSeed::saved([0x69; 32]);
+    let j_nonce = job::legacy_h256_nonce_job(&lock, &tpl, &seed).unwrap();
+    let (j_sub, _) = job::legacy_h256_subset_job(&lock, &tpl.tx(&[0x77; 32]), 1, &[]).unwrap();
+    for j in [&j_nonce, &j_sub] {
+        assert_eq!(Job::from_bytes(&j.to_bytes()).unwrap(), *j);
+        let wj = wide(j);
+        let plan = crate::fast::Plan::new(&wj);
+        let mut fast_out = Vec::new();
+        plan.run(&wj, 0, 64, &mut fast_out);
+        let def: Vec<Hit> = (0..64).filter_map(|k| wj.try_index(k)).collect();
+        assert_eq!(fast_out, def, "legacy-124-h256 mode {}", j.mode());
+        agree(&wj, &(0..64).collect::<Vec<_>>());
+    }
+
+    // End-to-end test-length legacy_h256 search parity.
+    let test_layout = test_lengths::legacy_h256();
+    let test_lock = LegacyH256Lock::new(
+        test_layout.clone(),
+        crate::derive::fixtures::legacy_h256(&VaultKey([0x79; 32]), &test_layout).unwrap(),
+    )
+    .unwrap();
+    let Outcome::Found(found) =
+        search::legacy_h256(&test_lock, &tpl, &seed, None, &Control::new(), &opts()).unwrap()
+    else {
+        panic!("expected search::legacy_h256 to find a spend at test lengths");
+    };
+    let j_hit = job::legacy_h256_nonce_job(&test_lock, &tpl, &seed).unwrap();
+    assert_eq!(
+        model_hits(&j_hit, [found.k].into_iter())[0],
+        j_hit.try_index(found.k)
+    );
 }
 
 #[test]
@@ -2472,6 +2336,30 @@ fn embedded_shaders_match_table_version() {
         VULKAN_SOURCE.contains(&format!("const uint TABLE_VERSION = {TABLE_VERSION}u;")),
         "vulkan/search.comp TABLE_VERSION mismatch"
     );
+    for needle in [
+        "GL_KHR_shader_subgroup_ballot",
+        "constant_id = 19) const uint FC_ROLL_PASS",
+        "constant_id = 20) const uint FC_MOBILE_L1I",
+        "constant_id = 21) const uint FC_SUBGROUP_BALLOT",
+        "subgroupBallot(",
+    ] {
+        assert!(
+            VULKAN_SOURCE.contains(needle),
+            "vulkan/search.comp missing Wave-2 feature: {needle}"
+        );
+    }
+    for needle in [
+        "simd_ballot(",
+        "kernel void lqsb_pins_epoch_dual52_pass1(",
+        "kernel void lqsb_pins_epoch_dual52_pass1_shm16(",
+        "kernel void lqsb_dual52_prep_indirect(",
+        "kernel void lqsb_pins_epoch_dual52_pass2(",
+    ] {
+        assert!(
+            METAL_SOURCE.contains(needle),
+            "metal/search.metal missing Wave-2 2-pass kernel/op: {needle}"
+        );
+    }
 }
 
 mod combined;

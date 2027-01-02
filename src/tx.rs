@@ -11,6 +11,9 @@ use crate::QsbError;
 /// SIGHASH_ALL.
 pub const SIGHASH_ALL: u8 = 0x01;
 
+/// `SIGHASH_ALL | SIGHASH_ANYONECANPAY` for `O(k)` multi-input consolidation without `OP_RETURN`.
+pub const SIGHASH_ALL_ANYONECANPAY: u8 = 0x81;
+
 /// Core returns `uint256::ONE` for SIGHASH_SINGLE past the last output: its first byte is 1, and secp256k1 reads
 /// those 32 bytes as the big-endian message 2^248.
 pub const SIGHASH_SINGLE_BUG: [u8; 32] = {

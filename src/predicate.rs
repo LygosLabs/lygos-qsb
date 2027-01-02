@@ -82,6 +82,17 @@ pub fn is_sign(e: i8) -> bool {
 /// compressed. `None` when a key would be the point at infinity (`items` in `predicate.py`). Refuses a sign other
 /// than 1 or -1. It does not check T's length: callers check `sign_of(...) == e` first.
 pub fn items(z0: &[u8; 32], z1: &[u8; 32], s: &U256, e: i8) -> Result<Option<Items>, QsbError> {
+    items_sighash(z0, z1, s, e, crate::tx::SIGHASH_ALL)
+}
+
+/// Same as [`items`], generalized to an explicit `sighash_type` byte (e.g. `0x01` or `0x81`).
+pub fn items_sighash(
+    z0: &[u8; 32],
+    z1: &[u8; 32],
+    s: &U256,
+    e: i8,
+    sighash_type: u8,
+) -> Result<Option<Items>, QsbError> {
     if !is_sign(e) {
         return Err(QsbError::Solution(format!("{e} is not a sign")));
     }
@@ -99,7 +110,7 @@ pub fn items(z0: &[u8; 32], z1: &[u8; 32], s: &U256, e: i8) -> Result<Option<Ite
         return Ok(None);
     }
     Ok(Some((
-        ec::der(&R, &fold(&t), 1),
+        ec::der(&R, &fold(&t), sighash_type),
         ec::mul_g(&a)?,
         ec::mul_g(&b)?,
     )))

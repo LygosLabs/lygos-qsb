@@ -19,6 +19,7 @@
 use bitcoin::Transaction;
 
 use crate::legacy::{LegacyChoice, LegacyLock};
+use crate::legacy_h256::LegacyH256Lock;
 use crate::pins::{Pick, PinsLock};
 use crate::predicate::{self, bounds, id_parts};
 use crate::spend::{SearchSeed, SpendTemplate};
@@ -167,6 +168,103 @@ pub fn legacy(
         let mut taken: Vec<usize> = Vec::new();
         for i in 1..4 {
             let (got, tries) = legacy_subset(lock, &tx, i, &taken)?;
+            subset_tries[i - 1] += tries;
+            let Some((sub, j)) = got else {
+                continue 'nonce;
+            };
+            taken.extend(&sub);
+            choice.pick[i] = j;
+            choice.subs[i - 1] = sub;
+        }
+        return Ok(Some(LegacyFound {
+            k,
+            tx,
+            choice,
+            subset_tries,
+        }));
+    }
+    Ok(None)
+}
+
+/// Repetition 0 at this transaction for a zero-RIPEMD `legacy-124-h256` lock: its scalar, or `None`.
+pub fn legacy_h256_nonce_hit(
+    lock: &LegacyH256Lock,
+    tx: &Transaction,
+) -> Result<Option<usize>, QsbError> {
+    let p = lock.public();
+    let (z1, z0) = p.digests(tx, 0, &LegacyChoice::default())?;
+    let (a, l) = bounds(p.layout.d[0])?;
+    let Some(id) = predicate::lookup(&lock.table(0), &predicate::distance(&z0, &z1), &a, &l) else {
+        return Ok(None);
+    };
+    let (j, e) = id_parts(id);
+    Ok(lock.items_at(0, j, e, &z0, &z1)?.then_some(j))
+}
+
+/// The first subset of repetition `i` (1..=3) at `tx` for a zero-RIPEMD `legacy-124-h256` lock,
+/// lexicographic in script order, with its scalar; and the subsets tried.
+pub fn legacy_h256_subset(
+    lock: &LegacyH256Lock,
+    tx: &Transaction,
+    i: usize,
+    taken: &[usize],
+) -> Result<SubsetHit, QsbError> {
+    let p = lock.public();
+    let t = p.layout.t[i - 1];
+    let free = free_entries(p.layout.k, taken);
+    let (a, l) = bounds(p.layout.d[i])?;
+    let table = lock.table(i);
+    let z0 = crate::tx::legacy_digest(tx, 0, &p.second_code(i), u32::from(crate::tx::SIGHASH_ALL))?;
+    let mut idx: Vec<usize> = (0..t).collect();
+    let mut tries = 0u64;
+    if free.len() < t {
+        return Ok((None, 0));
+    }
+    loop {
+        tries += 1;
+        let sub: Vec<usize> = idx.iter().map(|x| free[*x]).collect();
+        let mut choice = LegacyChoice::default();
+        choice.subs[i - 1].clone_from(&sub);
+        let z1 = crate::tx::legacy_digest(
+            tx,
+            0,
+            &p.first_code(i, &choice),
+            u32::from(crate::tx::SIGHASH_ALL),
+        )?;
+        if let Some(id) = predicate::lookup(&table, &predicate::distance(&z0, &z1), &a, &l) {
+            let (j, e) = id_parts(id);
+            if lock.items_at(i, j, e, &z0, &z1)? {
+                let mut sorted = sub;
+                sorted.sort_unstable();
+                return Ok((Some((sorted, j)), tries));
+            }
+        }
+        if !next_combination(&mut idx, free.len()) {
+            return Ok((None, tries));
+        }
+    }
+}
+
+/// The first zero-RIPEMD `legacy-124-h256` spend from nonce index `start`, trying at most `limit` nonces.
+pub fn legacy_h256(
+    lock: &LegacyH256Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    start: u64,
+    limit: u64,
+) -> Result<Option<LegacyFound>, QsbError> {
+    tpl.expect_family(crate::kind::Family::Legacy)?;
+    let mut subset_tries = [0u64; 3];
+    'nonce: for k in start..start.saturating_add(limit) {
+        let tx = tpl.tx(&seed.nonce(k));
+        let Some(j0) = legacy_h256_nonce_hit(lock, &tx)? else {
+            continue;
+        };
+        let mut choice = LegacyChoice::default();
+        choice.pick[0] = j0;
+        let mut taken: Vec<usize> = Vec::new();
+        for i in 1..4 {
+            let (got, tries) = legacy_h256_subset(lock, &tx, i, &taken)?;
             subset_tries[i - 1] += tries;
             let Some((sub, j)) = got else {
                 continue 'nonce;

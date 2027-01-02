@@ -8,7 +8,7 @@
 //! commitments distinct, and for legacy none reading as a strict DER signature. Espresso draws from the operating
 //! system; here every draw comes from a keyed stream so a seed restores the vault.
 
-use bitcoin::hashes::{hash160, hmac, sha1, sha256, sha512, Hash, HashEngine};
+use bitcoin::hashes::{hash160, hmac, sha1, sha256, sha256d, sha512, Hash, HashEngine};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::kind::{LegacyLayout, LockKind, PinsLayout};
@@ -381,6 +381,16 @@ pub fn pins_commitment(s: &U256) -> [u8; 20] {
     with_opening(s, |o| hash160::Hash::hash(o).to_byte_array())
 }
 
+/// A zero-weak-hash legacy scalar commitment (`legacy-124-h256`), `SHA256(Sigma)`.
+pub fn legacy_h256_scalar_commitment(s: &U256) -> [u8; 32] {
+    with_opening(s, |o| sha256::Hash::hash(o).to_byte_array())
+}
+
+/// A zero-weak-hash legacy list entry commitment (`legacy-124-h256`), `HASH256(SHA256(x)) = SHA256^3(x)`.
+pub fn legacy_h256_list_commitment(x: &[u8; 32]) -> [u8; 32] {
+    sha256d::Hash::hash(&sha256::Hash::hash(x).to_byte_array()).to_byte_array()
+}
+
 /// Legacy secrets from a vault key, for a layout the caller vouches for: [`crate::legacy::LegacyLock::derive`] takes
 /// the kind's own.
 pub(crate) fn legacy(key: &VaultKey, layout: &LegacyLayout) -> Result<LegacySecrets, QsbError> {
@@ -407,6 +417,38 @@ pub(crate) fn legacy(key: &VaultKey, layout: &LegacyLayout) -> Result<LegacySecr
         scalars: vectors,
         list,
         key: cosig_key(key, "legacy")?,
+    })
+}
+
+/// Zero-weak-hash legacy secrets (`legacy-124-h256`) from a vault key, using 32-byte `OP_SHA256` /
+/// `OP_HASH256` commitments with strict uniqueness and non-DER checks.
+pub(crate) fn legacy_h256(
+    key: &VaultKey,
+    layout: &LegacyLayout,
+) -> Result<LegacySecrets, QsbError> {
+    let d_max = layout.d.iter().copied().max().unwrap_or(59);
+    let (_, l) = bounds(d_max)?;
+    let mut seen = std::collections::HashSet::<[u8; 32]>::new();
+    let mut vectors: [Vec<U256>; 4] = Default::default();
+    for (i, (slot, count)) in vectors.iter_mut().zip(layout.n).enumerate() {
+        *slot = vector(key, &format!("legacy-h256/v{i}"), &l, count, |s| {
+            let c = legacy_h256_scalar_commitment(s);
+            !is_strict_der(&c) && seen.insert(c)
+        })?;
+    }
+    let mut stream = Stream::new(key, "legacy-h256/list");
+    let mut list = Vec::with_capacity(layout.k);
+    while list.len() < layout.k {
+        let x = stream.block()?;
+        let c = legacy_h256_list_commitment(&x);
+        if !is_strict_der(&c) && seen.insert(c) {
+            list.push(*x);
+        }
+    }
+    Ok(LegacySecrets {
+        scalars: vectors,
+        list,
+        key: cosig_key(key, "legacy-h256")?,
     })
 }
 
@@ -458,6 +500,11 @@ pub mod fixtures {
     /// Legacy secrets for any layout.
     pub fn legacy(key: &VaultKey, layout: &LegacyLayout) -> Result<LegacySecrets, QsbError> {
         super::legacy(key, layout)
+    }
+
+    /// Zero-weak-hash legacy (`legacy-124-h256`) secrets for any layout.
+    pub fn legacy_h256(key: &VaultKey, layout: &LegacyLayout) -> Result<LegacySecrets, QsbError> {
+        super::legacy_h256(key, layout)
     }
 
     /// Pins secrets for any layout.

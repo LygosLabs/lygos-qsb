@@ -1325,6 +1325,178 @@ impl Lanes {
     }
 }
 
+/// Architecture-dispatched 4-byte slot scanner (`nLockTime` or `nSequence`) shared by star-topology
+/// native grinders (`tags_h256`): uses 2-lane register-resident SHA-NI on x86-64, 4-lane ARMv8 SHA-2
+/// on little-endian AArch64, and portable 4-lane `EpochFast` elsewhere.
+pub(crate) enum Fast4 {
+    #[cfg(target_arch = "x86_64")]
+    X86(crate::fast_x86::X86EpochFast),
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Arm(crate::fast_arm::ArmFast),
+    Portable(EpochFast),
+}
+
+impl Fast4 {
+    pub(crate) fn from_preimage(pre: &[u8], slot_off: usize) -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        if crate::sha256::backend() == crate::sha256::Backend::ShaNi {
+            if let Some(xf) = crate::fast_x86::X86EpochFast::from_preimage_4byte(pre, slot_off) {
+                return Some(Self::X86(xf));
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if crate::sha256::backend() == crate::sha256::Backend::ArmSha2 {
+            if let Some(af) = crate::fast_arm::ArmFast::from_preimage_4byte(pre, slot_off) {
+                return Some(Self::Arm(af));
+            }
+        }
+        EpochFast::from_preimage_4byte(pre, slot_off).map(Self::Portable)
+    }
+
+    pub(crate) fn digest_one(&self, val_le: [u8; 4]) -> [u8; 32] {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::X86(x) => {
+                // SAFETY: X86 variant is only constructed after backend() confirmed ShaNi.
+                #[allow(
+                    unsafe_code,
+                    reason = "x86-64 SHA-NI fast path; backend() confirmed ShaNi"
+                )]
+                unsafe {
+                    x.digest_one(val_le)
+                }
+            }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            Self::Arm(a) => {
+                // SAFETY: Arm variant is only constructed after backend() confirmed ArmSha2.
+                #[allow(
+                    unsafe_code,
+                    reason = "ARMv8 SHA-256 fast path; backend() confirmed ArmSha2"
+                )]
+                unsafe {
+                    a.digest_one(val_le)
+                }
+            }
+            Self::Portable(p) => p.digest(val_le),
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors X86EpochFast::scan_pair_4byte for hot-loop star-pair scanning"
+    )]
+    pub(crate) fn scan_pair<F>(
+        d_tight: &Self,
+        d_hub: &Self,
+        filter: &Filter,
+        stage2: Option<(&Stage2, u32)>,
+        sec_gate: Option<(&Self, u32)>,
+        xor_mask: u32,
+        or_mask: u32,
+        a: u64,
+        b: u64,
+        best_k: &std::sync::atomic::AtomicU64,
+        on_hit: F,
+    ) -> u64
+    where
+        F: FnMut(u64, [u8; 4], [u8; 32], [u8; 32]) -> bool,
+    {
+        match (d_tight, d_hub) {
+            #[cfg(target_arch = "x86_64")]
+            (Self::X86(t), Self::X86(h)) => {
+                let sec = match sec_gate {
+                    Some((Self::X86(s), r)) => Some((s, r)),
+                    _ => None,
+                };
+                // SAFETY: X86 variant is only constructed after backend() confirmed ShaNi.
+                #[allow(
+                    unsafe_code,
+                    reason = "x86-64 SHA-NI fast path; backend() confirmed ShaNi"
+                )]
+                unsafe {
+                    crate::fast_x86::X86EpochFast::scan_pair_4byte(
+                        t, h, filter, stage2, sec, xor_mask, or_mask, a, b, best_k, on_hit,
+                    )
+                }
+            }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            (Self::Arm(t), Self::Arm(h)) => {
+                let sec = match sec_gate {
+                    Some((Self::Arm(s), r)) => Some((s, r)),
+                    _ => None,
+                };
+                // SAFETY: Arm variant is only constructed after backend() confirmed ArmSha2.
+                #[allow(
+                    unsafe_code,
+                    reason = "ARMv8 SHA-256 fast path; backend() confirmed ArmSha2"
+                )]
+                unsafe {
+                    crate::fast_arm::ArmFast::scan_pair_4byte(
+                        t, h, filter, stage2, sec, xor_mask, or_mask, a, b, best_k, on_hit,
+                    )
+                }
+            }
+            (Self::Portable(t), Self::Portable(h)) => {
+                let sec = match sec_gate {
+                    Some((Self::Portable(s), r)) => Some((s, r)),
+                    _ => None,
+                };
+                EpochFast::scan_pair_4byte(
+                    t, h, filter, stage2, sec, xor_mask, or_mask, a, b, best_k, on_hit,
+                )
+            }
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_endian = "little")
+            ))]
+            _ => {
+                use std::sync::atomic::Ordering;
+                let mut on_hit = on_hit;
+                let mut b = b;
+                let mut k = a;
+                let mut scanned = 0u64;
+                while k < b {
+                    if scanned.is_multiple_of(1 << 14) {
+                        let cap = best_k.load(Ordering::Relaxed);
+                        if k >= cap {
+                            break;
+                        }
+                        b = b.min(cap);
+                    }
+                    let val_le =
+                        ((u32::try_from(k).unwrap_or(u32::MAX) ^ xor_mask) | or_mask).to_le_bytes();
+                    let zt = d_tight.digest_one(val_le);
+                    let zh = d_hub.digest_one(val_le);
+                    scanned += 1;
+                    let hub_top = u32::from_be_bytes([zh[0], zh[1], zh[2], zh[3]]);
+                    let tight_top = u32::from_be_bytes([zt[0], zt[1], zt[2], zt[3]]);
+                    if filter.pass_top32(hub_top, tight_top) {
+                        if let Some((s2, rad0)) = stage2 {
+                            if !s2.pass(rad0, hub_top, tight_top) {
+                                k = k.saturating_add(1);
+                                continue;
+                            }
+                            if let Some((d_sec, rad1)) = sec_gate {
+                                let zs = d_sec.digest_one(val_le);
+                                let sec_top = u32::from_be_bytes([zs[0], zs[1], zs[2], zs[3]]);
+                                if !s2.pass(rad1, hub_top, sec_top) {
+                                    k = k.saturating_add(1);
+                                    continue;
+                                }
+                            }
+                        }
+                        if on_hit(k, val_le, zt, zh) {
+                            return scanned;
+                        }
+                    }
+                    k = k.saturating_add(1);
+                }
+                scanned
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EpochFast, Fast, Filter, Stage2};

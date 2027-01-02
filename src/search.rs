@@ -26,14 +26,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use bitcoin::Transaction;
 
 use crate::job::{self, unrank, Body, Hit, Job};
+use crate::kind::LegacyLayout;
 use crate::legacy::{LegacyChoice, LegacyLock};
+use crate::legacy_h256::LegacyH256Lock;
 use crate::pins::PinsLock;
 use crate::predicate::{self, bounds, id_parts};
 use crate::reference::{LegacyFound, PinsFound};
 use crate::spend::{EpochWidth, SearchSeed, SpendMode, SpendTemplate};
-use crate::tags_87::{Tags87Found, Tags87Lock};
 use crate::tags_h256::{TagsH256Found, TagsH256Lock};
-use crate::tags_v2::{TagsV2Found, TagsV2Lock};
+use crate::u256::U256;
 use crate::QsbError;
 
 /// Shared with the caller while a search runs: cancel it, and read the tries done.
@@ -701,332 +702,7 @@ pub fn pins_on(
     }
 }
 
-/// Search for a Standard Lock v2 (`tags-80-v2`) spend on the CPU.
-pub fn tags_v2(
-    lock: &TagsV2Lock,
-    tpl: &SpendTemplate,
-    seed: &SearchSeed,
-    resume: Option<&Checkpoint>,
-    control: &Control,
-    opts: &Options,
-) -> Result<Outcome<TagsV2Found>, QsbError> {
-    opts.check()?;
-    tags_v2_on(
-        &Cpu(*opts),
-        lock,
-        tpl,
-        seed,
-        resume,
-        control,
-        opts.max_nonces,
-    )
-}
-
-struct TagsV2Jobs<'a> {
-    lock: &'a TagsV2Lock,
-    tpl: &'a SpendTemplate,
-    seed: &'a SearchSeed,
-    cur: Option<(Job, u64)>,
-}
-
-impl TagsV2Jobs<'_> {
-    fn id(&mut self) -> Result<[u8; 32], QsbError> {
-        let job = match self.tpl.mode() {
-            SpendMode::TwoLevel => job::tags_v2_epoch_job(self.lock, self.tpl, self.seed, 0)?,
-            SpendMode::Fresh | SpendMode::FreshAligned => {
-                job::tags_v2_nonce_job(self.lock, self.tpl, self.seed)?
-            }
-        };
-        let id = job.id();
-        self.cur = Some((job, 0));
-        Ok(id)
-    }
-
-    fn at(&mut self, k: u64) -> Result<(&Job, u64, u64), QsbError> {
-        let width = self.tpl.width();
-        let start = match self.tpl.mode() {
-            SpendMode::TwoLevel => width.start_of(k),
-            SpendMode::Fresh | SpendMode::FreshAligned => 0,
-        };
-        if self.cur.as_ref().is_none_or(|(_, s)| *s != start) {
-            let epoch = width.split(start).0;
-            let job = match self.tpl.mode() {
-                SpendMode::TwoLevel => {
-                    job::tags_v2_epoch_job(self.lock, self.tpl, self.seed, epoch)?
-                }
-                SpendMode::Fresh | SpendMode::FreshAligned => {
-                    job::tags_v2_nonce_job(self.lock, self.tpl, self.seed)?
-                }
-            };
-            self.cur = Some((job, start));
-        }
-        let (job, start) = self
-            .cur
-            .as_ref()
-            .ok_or_else(|| QsbError::Search("no job".into()))?;
-        let space = match self.tpl.mode() {
-            SpendMode::TwoLevel => job.space().min(width.tries()),
-            SpendMode::Fresh | SpendMode::FreshAligned => job.space(),
-        };
-        Ok((job, *start, start.saturating_add(space)))
-    }
-
-    fn width(&self) -> Option<EpochWidth> {
-        (self.tpl.mode() == SpendMode::TwoLevel).then(|| self.tpl.width())
-    }
-}
-
-/// Search for a Standard Lock v2 (`tags-80-v2`) spend on any [`Engine`] (CPU, Metal/Vulkan GPU, or Combined),
-/// supporting `Fresh`, `FreshAligned`, and `TwoLevel` modes with checkpointing and cancellation.
-pub fn tags_v2_on(
-    engine: &dyn Engine,
-    lock: &TagsV2Lock,
-    tpl: &SpendTemplate,
-    seed: &SearchSeed,
-    resume: Option<&Checkpoint>,
-    control: &Control,
-    max_nonces: u64,
-) -> Result<Outcome<TagsV2Found>, QsbError> {
-    let (nonce_batch, _) = check_engine(engine, max_nonces)?;
-    tpl.expect_family(crate::kind::Family::Pins)?;
-    if tpl.mode() == SpendMode::TwoLevel
-        && tpl.width() != EpochWidth::Bits24
-        && lock.public().layout.level != "test"
-    {
-        return Err(QsbError::Shape(format!(
-            "tags-80-v2 TwoLevel search requires EpochWidth::Bits24 (got {:?}); \
-             use SpendTemplate::for_kind(LockKind::Tags80V2, ...) or .with_width(EpochWidth::Bits24)",
-            tpl.width()
-        )));
-    }
-
-    let mut jobs = TagsV2Jobs {
-        lock,
-        tpl,
-        seed,
-        cur: None,
-    };
-    let id = jobs.id()?;
-    let width = jobs.width();
-    let mut k = 0u64;
-    let mut done0 = 0u64;
-    if let Some(c) = resume {
-        if c.job != id || c.stage.is_some() || c.mode != tpl.mode() || c.width != width {
-            return Err(QsbError::Checkpoint(
-                "the checkpoint is another search's".into(),
-            ));
-        }
-        k = c.next_k;
-        done0 = c.done;
-    }
-    let base = control.done();
-    loop {
-        let ckp = |k: u64| Checkpoint {
-            job: id,
-            mode: tpl.mode(),
-            width,
-            next_k: k,
-            stage: None,
-            done: done0 + control.done() - base,
-        };
-        if control.is_cancelled() {
-            return Ok(Outcome::Cancelled(ckp(k)));
-        }
-        if k >= max_nonces {
-            return Ok(Outcome::Exhausted(ckp(k)));
-        }
-        let (job, start, job_end) = jobs.at(k)?;
-        let end = k.saturating_add(nonce_batch).min(max_nonces).min(job_end);
-        let scanned = engine.scan(job, k - start, end - start, control)?;
-        let after = scanned
-            .resume(k - start, end - start)
-            .map(|n| n + start)
-            .map_err(|n| n + start);
-        let reached = after.unwrap_or_else(|r| r);
-        let mut indices: Vec<u64> = scanned
-            .hits
-            .iter()
-            .map(|hit| hit.index.saturating_add(start))
-            .filter(|index| (k..reached).contains(index))
-            .collect();
-        indices.sort_unstable();
-        indices.dedup();
-        for index in indices {
-            let tx = tpl.tx_at(seed, index);
-            if let Some(sol) = lock.match_tx(&tx, 0, tpl.amount, None)? {
-                return Ok(Outcome::Found(TagsV2Found { k: index, tx, sol }));
-            }
-        }
-        match after {
-            Ok(next) => k = next,
-            Err(at) => return Ok(Outcome::Cancelled(ckp(at))),
-        }
-    }
-}
-
-/// Search for a Standard+ Lock (`tags-87`) spend on the CPU.
-pub fn tags_87(
-    lock: &Tags87Lock,
-    tpl: &SpendTemplate,
-    seed: &SearchSeed,
-    resume: Option<&Checkpoint>,
-    control: &Control,
-    opts: &Options,
-) -> Result<Outcome<Tags87Found>, QsbError> {
-    opts.check()?;
-    tags_87_on(
-        &Cpu(*opts),
-        lock,
-        tpl,
-        seed,
-        resume,
-        control,
-        opts.max_nonces,
-    )
-}
-
-struct Tags87Jobs<'a> {
-    lock: &'a Tags87Lock,
-    tpl: &'a SpendTemplate,
-    seed: &'a SearchSeed,
-    cur: Option<(Job, u64)>,
-}
-
-impl Tags87Jobs<'_> {
-    fn id(&mut self) -> Result<[u8; 32], QsbError> {
-        let job = match self.tpl.mode() {
-            SpendMode::TwoLevel => job::tags_87_epoch_job(self.lock, self.tpl, self.seed, 0)?,
-            SpendMode::Fresh | SpendMode::FreshAligned => {
-                job::tags_87_nonce_job(self.lock, self.tpl, self.seed)?
-            }
-        };
-        let id = job.id();
-        self.cur = Some((job, 0));
-        Ok(id)
-    }
-
-    fn at(&mut self, k: u64) -> Result<(&Job, u64, u64), QsbError> {
-        let width = self.tpl.width();
-        let start = match self.tpl.mode() {
-            SpendMode::TwoLevel => width.start_of(k),
-            SpendMode::Fresh | SpendMode::FreshAligned => 0,
-        };
-        if self.cur.as_ref().is_none_or(|(_, s)| *s != start) {
-            let epoch = width.split(start).0;
-            let job = match self.tpl.mode() {
-                SpendMode::TwoLevel => {
-                    job::tags_87_epoch_job(self.lock, self.tpl, self.seed, epoch)?
-                }
-                SpendMode::Fresh | SpendMode::FreshAligned => {
-                    job::tags_87_nonce_job(self.lock, self.tpl, self.seed)?
-                }
-            };
-            self.cur = Some((job, start));
-        }
-        let (job, start) = self
-            .cur
-            .as_ref()
-            .ok_or_else(|| QsbError::Search("no job".into()))?;
-        let space = match self.tpl.mode() {
-            SpendMode::TwoLevel => job.space().min(width.tries()),
-            SpendMode::Fresh | SpendMode::FreshAligned => job.space(),
-        };
-        Ok((job, *start, start.saturating_add(space)))
-    }
-
-    fn width(&self) -> Option<EpochWidth> {
-        (self.tpl.mode() == SpendMode::TwoLevel).then(|| self.tpl.width())
-    }
-}
-
-/// Search for a Standard+ Lock (`tags-87`) spend on any [`Engine`] (CPU, Metal/Vulkan GPU, or Combined),
-/// supporting `Fresh`, `FreshAligned`, and `TwoLevel` modes with checkpointing and cancellation.
-pub fn tags_87_on(
-    engine: &dyn Engine,
-    lock: &Tags87Lock,
-    tpl: &SpendTemplate,
-    seed: &SearchSeed,
-    resume: Option<&Checkpoint>,
-    control: &Control,
-    max_nonces: u64,
-) -> Result<Outcome<Tags87Found>, QsbError> {
-    let (nonce_batch, _) = check_engine(engine, max_nonces)?;
-    tpl.expect_family(crate::kind::Family::Pins)?;
-    if tpl.mode() == SpendMode::TwoLevel
-        && !matches!(tpl.width(), EpochWidth::Bits28 | EpochWidth::Bits24)
-        && lock.public().layout.level != "test"
-    {
-        return Err(QsbError::Shape(format!(
-            "tags-87 TwoLevel search requires EpochWidth::Bits28 (or Bits24); got {:?}",
-            tpl.width()
-        )));
-    }
-
-    let mut jobs = Tags87Jobs {
-        lock,
-        tpl,
-        seed,
-        cur: None,
-    };
-    let id = jobs.id()?;
-    let width = jobs.width();
-    let mut k = 0u64;
-    let mut done0 = 0u64;
-    if let Some(c) = resume {
-        if c.job != id || c.stage.is_some() || c.mode != tpl.mode() || c.width != width {
-            return Err(QsbError::Checkpoint(
-                "the checkpoint is another search's".into(),
-            ));
-        }
-        k = c.next_k;
-        done0 = c.done;
-    }
-    let base = control.done();
-    loop {
-        let ckp = |k: u64| Checkpoint {
-            job: id,
-            mode: tpl.mode(),
-            width,
-            next_k: k,
-            stage: None,
-            done: done0 + control.done() - base,
-        };
-        if control.is_cancelled() {
-            return Ok(Outcome::Cancelled(ckp(k)));
-        }
-        if k >= max_nonces {
-            return Ok(Outcome::Exhausted(ckp(k)));
-        }
-        let (job, start, job_end) = jobs.at(k)?;
-        let end = k.saturating_add(nonce_batch).min(max_nonces).min(job_end);
-        let scanned = engine.scan(job, k - start, end - start, control)?;
-        let after = scanned
-            .resume(k - start, end - start)
-            .map(|n| n + start)
-            .map_err(|n| n + start);
-        let reached = after.unwrap_or_else(|r| r);
-        let mut indices: Vec<u64> = scanned
-            .hits
-            .iter()
-            .map(|hit| hit.index.saturating_add(start))
-            .filter(|index| (k..reached).contains(index))
-            .collect();
-        indices.sort_unstable();
-        indices.dedup();
-        for index in indices {
-            let tx = tpl.tx_at(seed, index);
-            if let Some(sol) = lock.match_tx(&tx, 0, tpl.amount)? {
-                return Ok(Outcome::Found(Tags87Found { k: index, tx, sol }));
-            }
-        }
-        match after {
-            Ok(next) => k = next,
-            Err(at) => return Ok(Outcome::Cancelled(ckp(at))),
-        }
-    }
-}
-
-/// Search for a zero-RIPEMD `tags-79-h256-turbo` / `tags-87-h256` spend on the CPU.
+/// Search for a pure-SHA-256 `tags-79-h256-turbo` / `tags-85-h256` / `tags-87-h256` spend on the CPU.
 pub fn tags_h256(
     lock: &TagsH256Lock,
     tpl: &SpendTemplate,
@@ -1101,10 +777,10 @@ impl TagsH256Jobs<'_> {
     }
 }
 
-/// Search for a zero-RIPEMD `tags-79-h256-turbo` / `tags-87-h256` spend on any [`Engine`]
+/// Search for a zero-RIPEMD `tags-79-h256-turbo` / `tags-85-h256` / `tags-87-h256` spend on any [`Engine`]
 /// (CPU, Metal/Vulkan GPU, or Combined), supporting `Fresh`, `FreshAligned`, and `TwoLevel`
 /// modes with checkpointing and cancellation. Enforces `EpochWidth::Bits20` for non-test
-/// `tags-79-h256-turbo` and `EpochWidth::Bits28 | Bits24 | Bits20` for non-test `tags-87-h256`.
+/// `tags-79-h256-turbo` and `EpochWidth::Bits28 | Bits24 | Bits20` for non-test `tags-85-h256` and `tags-87-h256`.
 pub fn tags_h256_on(
     engine: &dyn Engine,
     lock: &TagsH256Lock,
@@ -1132,7 +808,8 @@ pub fn tags_h256_on(
             EpochWidth::Bits28 | EpochWidth::Bits24 | EpochWidth::Bits20
         ) {
             return Err(QsbError::Shape(format!(
-                "tags-87-h256 TwoLevel search requires EpochWidth::Bits28, Bits24, or Bits20; got {:?}",
+                "{} TwoLevel search requires EpochWidth::Bits28, Bits24, or Bits20; got {:?}",
+                lock.public().layout.kind_label,
                 tpl.width()
             )));
         }
@@ -1202,18 +879,129 @@ pub fn tags_h256_on(
     }
 }
 
+/// Shared interface for searching both `LegacyLock` (`legacy-124`) and `LegacyH256Lock`
+/// (`legacy-124-h256`) on any [`Engine`].
+trait LegacySearchable {
+    fn layout(&self) -> &LegacyLayout;
+    fn digests(
+        &self,
+        tx: &Transaction,
+        i: usize,
+        choice: &LegacyChoice,
+    ) -> Result<([u8; 32], [u8; 32]), QsbError>;
+    fn table(&self, i: usize) -> zeroize::Zeroizing<Vec<(U256, u32)>>;
+    fn items_at(
+        &self,
+        i: usize,
+        j: usize,
+        e: i8,
+        z0: &[u8; 32],
+        z1: &[u8; 32],
+    ) -> Result<bool, QsbError>;
+    fn nonce_hit(&self, tx: &Transaction) -> Result<Option<usize>, QsbError>;
+    fn nonce_job(&self, tpl: &SpendTemplate, seed: &SearchSeed) -> Result<Job, QsbError>;
+    fn subset_job(
+        &self,
+        tx: &Transaction,
+        i: usize,
+        taken: &[usize],
+    ) -> Result<(Job, Vec<usize>), QsbError>;
+}
+
+impl LegacySearchable for LegacyLock {
+    fn layout(&self) -> &LegacyLayout {
+        &self.public().layout
+    }
+    fn digests(
+        &self,
+        tx: &Transaction,
+        i: usize,
+        choice: &LegacyChoice,
+    ) -> Result<([u8; 32], [u8; 32]), QsbError> {
+        self.public().digests(tx, i, choice)
+    }
+    fn table(&self, i: usize) -> zeroize::Zeroizing<Vec<(U256, u32)>> {
+        self.table(i)
+    }
+    fn items_at(
+        &self,
+        i: usize,
+        j: usize,
+        e: i8,
+        z0: &[u8; 32],
+        z1: &[u8; 32],
+    ) -> Result<bool, QsbError> {
+        self.items_at(i, j, e, z0, z1)
+    }
+    fn nonce_hit(&self, tx: &Transaction) -> Result<Option<usize>, QsbError> {
+        crate::reference::legacy_nonce_hit(self, tx)
+    }
+    fn nonce_job(&self, tpl: &SpendTemplate, seed: &SearchSeed) -> Result<Job, QsbError> {
+        job::legacy_nonce_job(self, tpl, seed)
+    }
+    fn subset_job(
+        &self,
+        tx: &Transaction,
+        i: usize,
+        taken: &[usize],
+    ) -> Result<(Job, Vec<usize>), QsbError> {
+        job::legacy_subset_job(self, tx, i, taken)
+    }
+}
+
+impl LegacySearchable for LegacyH256Lock {
+    fn layout(&self) -> &LegacyLayout {
+        &self.public().layout
+    }
+    fn digests(
+        &self,
+        tx: &Transaction,
+        i: usize,
+        choice: &LegacyChoice,
+    ) -> Result<([u8; 32], [u8; 32]), QsbError> {
+        self.public().digests(tx, i, choice)
+    }
+    fn table(&self, i: usize) -> zeroize::Zeroizing<Vec<(U256, u32)>> {
+        self.table(i)
+    }
+    fn items_at(
+        &self,
+        i: usize,
+        j: usize,
+        e: i8,
+        z0: &[u8; 32],
+        z1: &[u8; 32],
+    ) -> Result<bool, QsbError> {
+        self.items_at(i, j, e, z0, z1)
+    }
+    fn nonce_hit(&self, tx: &Transaction) -> Result<Option<usize>, QsbError> {
+        crate::reference::legacy_h256_nonce_hit(self, tx)
+    }
+    fn nonce_job(&self, tpl: &SpendTemplate, seed: &SearchSeed) -> Result<Job, QsbError> {
+        job::legacy_h256_nonce_job(self, tpl, seed)
+    }
+    fn subset_job(
+        &self,
+        tx: &Transaction,
+        i: usize,
+        taken: &[usize],
+    ) -> Result<(Job, Vec<usize>), QsbError> {
+        job::legacy_h256_subset_job(self, tx, i, taken)
+    }
+}
+
 /// Repetition i's candidate subset of `rank` checked against the transaction: `(sorted entries, scalar)`.
-fn check_subset(
-    lock: &LegacyLock,
+fn check_subset<L: LegacySearchable>(
+    lock: &L,
     tx: &Transaction,
     i: usize,
     free: &[usize],
     rank: u64,
 ) -> Result<Option<(Vec<usize>, usize)>, QsbError> {
-    let p = lock.public();
+    let layout = lock.layout();
     let (Some(t), Some(d)) = (
-        i.checked_sub(1).and_then(|r| p.layout.t.get(r)),
-        p.layout.d.get(i),
+        i.checked_sub(1).and_then(|r| layout.t.get(r)),
+        layout.d.get(i),
     ) else {
         return Err(QsbError::Job("a subset repetition is 1, 2 or 3".into()));
     };
@@ -1225,7 +1013,7 @@ fn check_subset(
     if let Some(s) = choice.subs.get_mut(i - 1) {
         s.clone_from(&sub);
     }
-    let (z1, z0) = p.digests(tx, i, &choice)?;
+    let (z1, z0) = lock.digests(tx, i, &choice)?;
     let (a, l) = bounds(*d)?;
     let Some(id) = predicate::lookup(&lock.table(i), &predicate::distance(&z0, &z1), &a, &l) else {
         return Ok(None);
@@ -1246,10 +1034,10 @@ enum Subsets {
 }
 
 /// Repetitions `st.i ..= 3` of nonce `st.k` at `tx`, from rank `st.next_rank`.
-fn subsets(
+fn subsets<L: LegacySearchable>(
     engine: &dyn Engine,
     subset_batch: u64,
-    lock: &LegacyLock,
+    lock: &L,
     tx: &Transaction,
     st: Stage,
     control: &Control,
@@ -1266,10 +1054,8 @@ fn subsets(
             return Err(QsbError::Checkpoint("a repetition outside 1 to 3".into()));
         }
         let taken: Vec<usize> = choice.subs.iter().take(i - 1).flatten().copied().collect();
-        let (sjob, free) = job::legacy_subset_job(lock, tx, i, &taken)?;
+        let (sjob, free) = lock.subset_job(tx, i, &taken)?;
         let space = sjob.space();
-        // Only a resumed stage starts past rank 0, and a search stops only below the space: a rank at or past it is
-        // not one this search stored, and scanning from it would drop the nonce unsearched.
         if rank != 0 && rank >= space {
             return Err(QsbError::Checkpoint(
                 "the stage's next rank is past its repetition's subsets".into(),
@@ -1311,8 +1097,6 @@ fn subsets(
             }
             match after {
                 Ok(next) => rank = next,
-                // Stopped part way (a cancel, the engine's own pause): resume from the first rank not scanned, which
-                // lies below the space.
                 Err(at) => return stop(choice, at),
             }
         }
@@ -1331,12 +1115,9 @@ fn subsets(
     }
 }
 
-/// Whether a stored stage is one this search could have stopped at: the checkpoint's next nonce follows it, nothing
-/// past repetition `i - 1` is filled, the finished repetitions' entries are distinct, in range and sorted, and each
-/// finished repetition (0 included) passes at the stage's nonce with its scalar. A stage that fails any of it is
-/// refused, not searched from.
-fn check_stage(
-    lock: &LegacyLock,
+/// Whether a stored stage is one this search could have stopped at.
+fn check_stage<L: LegacySearchable>(
+    lock: &L,
     tpl: &SpendTemplate,
     seed: &SearchSeed,
     next_k: u64,
@@ -1347,50 +1128,31 @@ fn check_stage(
             "the stage is not one this search stops at".into(),
         ))
     };
-    let p = lock.public();
+    let layout = lock.layout();
     let ch = &st.choice;
     if !(1..4).contains(&st.i) || st.k.checked_add(1) != Some(next_k) {
         return bad();
     }
-    // Repetitions st.i and later: untouched.
     let later_empty = ch.pick.iter().skip(st.i).all(|j| *j == 0)
         && ch.subs.iter().skip(st.i - 1).all(Vec::is_empty);
-    // Repetitions 1 .. st.i - 1: t entries each, sorted, in 1..=K, distinct across repetitions.
     let mut entries = std::collections::HashSet::new();
-    let subs_ok = ch
-        .subs
-        .iter()
-        .zip(p.layout.t)
-        .take(st.i - 1)
-        .all(|(sub, t)| {
-            sub.len() == t
-                && sub.windows(2).all(|w| matches!(w, [a, b] if a < b))
-                && sub
-                    .iter()
-                    .all(|e| (1..=p.layout.k).contains(e) && entries.insert(*e))
-        });
-    let picks_ok = ch
-        .pick
-        .iter()
-        .zip(p.layout.n)
-        .take(st.i)
-        .all(|(j, n)| *j < n);
+    let subs_ok = ch.subs.iter().zip(layout.t).take(st.i - 1).all(|(sub, t)| {
+        sub.len() == t
+            && sub.windows(2).all(|w| matches!(w, [a, b] if a < b))
+            && sub
+                .iter()
+                .all(|e| (1..=layout.k).contains(e) && entries.insert(*e))
+    });
+    let picks_ok = ch.pick.iter().zip(layout.n).take(st.i).all(|(j, n)| *j < n);
     if !(later_empty && subs_ok && picks_ok) {
         return bad();
     }
     let tx = tpl.tx(&seed.nonce(st.k));
-    if crate::reference::legacy_nonce_hit(lock, &tx)? != ch.pick.first().copied() {
+    if lock.nonce_hit(&tx)? != ch.pick.first().copied() {
         return bad();
     }
-    for (r, (j, d)) in ch
-        .pick
-        .iter()
-        .zip(p.layout.d)
-        .enumerate()
-        .take(st.i)
-        .skip(1)
-    {
-        let (z1, z0) = p.digests(&tx, r, ch)?;
+    for (r, (j, d)) in ch.pick.iter().zip(layout.d).enumerate().take(st.i).skip(1) {
+        let (z1, z0) = lock.digests(&tx, r, ch)?;
         let (a, l) = bounds(d)?;
         let Some(id) = predicate::lookup(&lock.table(r), &predicate::distance(&z0, &z1), &a, &l)
         else {
@@ -1402,6 +1164,112 @@ fn check_stage(
         }
     }
     Ok(())
+}
+
+fn legacy_generic_on<L: LegacySearchable>(
+    engine: &dyn Engine,
+    lock: &L,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    resume: Option<&Checkpoint>,
+    control: &Control,
+    max_nonces: u64,
+) -> Result<Outcome<LegacyFound>, QsbError> {
+    let (nonce_batch, subset_batch) = check_engine(engine, max_nonces)?;
+    let job = lock.nonce_job(tpl, seed)?;
+    let id = job.id();
+    let (mut k, mut stage, done0) = match resume {
+        Some(c) if c.job == id && c.mode == SpendMode::Fresh => {
+            if let Some(st) = &c.stage {
+                check_stage(lock, tpl, seed, c.next_k, st)?;
+            }
+            (c.next_k, c.stage.clone(), c.done)
+        }
+        Some(_) => {
+            return Err(QsbError::Checkpoint(
+                "the checkpoint is another search's".into(),
+            ))
+        }
+        None => (0, None, 0),
+    };
+    let base = control.done();
+    let mut subset_tries = [0u64; 3];
+    let ckp = |k: u64, stage: Option<Stage>| Checkpoint {
+        job: id,
+        mode: SpendMode::Fresh,
+        width: None,
+        next_k: k,
+        stage,
+        done: done0 + control.done() - base,
+    };
+    loop {
+        if let Some(st) = stage.take() {
+            let at = st.k;
+            if at >= max_nonces {
+                return Ok(Outcome::Exhausted(ckp(at.saturating_add(1), Some(st))));
+            }
+            let tx = tpl.tx(&seed.nonce(at));
+            match subsets(
+                engine,
+                subset_batch,
+                lock,
+                &tx,
+                st,
+                control,
+                &mut subset_tries,
+            )? {
+                Subsets::Found(choice) => {
+                    return Ok(Outcome::Found(LegacyFound {
+                        k: at,
+                        tx,
+                        choice,
+                        subset_tries,
+                    }))
+                }
+                Subsets::Cancelled(st) => {
+                    return Ok(Outcome::Cancelled(ckp(at.saturating_add(1), Some(st))))
+                }
+                Subsets::Exhausted => k = at.saturating_add(1),
+            }
+        }
+        if control.is_cancelled() {
+            return Ok(Outcome::Cancelled(ckp(k, None)));
+        }
+        if k >= max_nonces {
+            return Ok(Outcome::Exhausted(ckp(k, None)));
+        }
+        let end = k.saturating_add(nonce_batch).min(max_nonces);
+        let scanned = engine.scan(&job, k, end, control)?;
+        let after = scanned.resume(k, end);
+        let reached = after.unwrap_or_else(|r| r);
+        let mut next = reached;
+        let mut passed = false;
+        for hit in scanned.hits {
+            if hit.index < k || hit.index >= reached {
+                continue;
+            }
+            let tx = tpl.tx(&seed.nonce(hit.index));
+            if let Some(j0) = lock.nonce_hit(&tx)? {
+                let mut choice = LegacyChoice::default();
+                choice.pick[0] = j0;
+                stage = Some(Stage {
+                    k: hit.index,
+                    i: 1,
+                    choice,
+                    next_rank: 0,
+                });
+                next = hit.index.saturating_add(1);
+                passed = true;
+                break;
+            }
+        }
+        if !passed {
+            if let Err(at) = after {
+                return Ok(Outcome::Cancelled(ckp(at, None)));
+            }
+        }
+        k = next;
+    }
 }
 
 /// The legacy search from a checkpoint (or from nonce 0), on the CPU.
@@ -1435,102 +1303,39 @@ pub fn legacy_on(
     control: &Control,
     max_nonces: u64,
 ) -> Result<Outcome<LegacyFound>, QsbError> {
-    let (nonce_batch, subset_batch) = check_engine(engine, max_nonces)?;
-    let job = job::legacy_nonce_job(lock, tpl, seed)?;
-    let id = job.id();
-    let (mut k, mut stage, done0) = match resume {
-        Some(c) if c.job == id && c.mode == SpendMode::Fresh => {
-            if let Some(st) = &c.stage {
-                check_stage(lock, tpl, seed, c.next_k, st)?;
-            }
-            (c.next_k, c.stage.clone(), c.done)
-        }
-        Some(_) => {
-            return Err(QsbError::Checkpoint(
-                "the checkpoint is another search's".into(),
-            ))
-        }
-        None => (0, None, 0),
-    };
-    let base = control.done();
-    let mut subset_tries = [0u64; 3];
-    let ckp = |k: u64, stage: Option<Stage>| Checkpoint {
-        job: id,
-        mode: SpendMode::Fresh,
-        width: None,
-        next_k: k,
-        stage,
-        done: done0 + control.done() - base,
-    };
-    loop {
-        if let Some(st) = stage.take() {
-            let at = st.k;
-            // A stage stored under a larger cap, its nonce past this one: nothing past the cap is returned, and the
-            // stage is kept, so a resume under a larger cap goes on from it.
-            if at >= max_nonces {
-                return Ok(Outcome::Exhausted(ckp(at.saturating_add(1), Some(st))));
-            }
-            let tx = tpl.tx(&seed.nonce(at));
-            match subsets(
-                engine,
-                subset_batch,
-                lock,
-                &tx,
-                st,
-                control,
-                &mut subset_tries,
-            )? {
-                Subsets::Found(choice) => {
-                    return Ok(Outcome::Found(LegacyFound {
-                        k: at,
-                        tx,
-                        choice,
-                        subset_tries,
-                    }))
-                }
-                Subsets::Cancelled(st) => {
-                    return Ok(Outcome::Cancelled(ckp(at.saturating_add(1), Some(st))))
-                }
-                Subsets::Exhausted => k = at.saturating_add(1),
-            }
-        }
-        // The nonce: the next batch, its candidates in order; the first that passes goes to its subsets.
-        if control.is_cancelled() {
-            return Ok(Outcome::Cancelled(ckp(k, None)));
-        }
-        if k >= max_nonces {
-            return Ok(Outcome::Exhausted(ckp(k, None)));
-        }
-        let end = k.saturating_add(nonce_batch).min(max_nonces);
-        let scanned = engine.scan(&job, k, end, control)?;
-        let after = scanned.resume(k, end);
-        let reached = after.unwrap_or_else(|r| r);
-        let mut next = reached;
-        let mut passed = false;
-        for hit in scanned.hits {
-            if hit.index < k || hit.index >= reached {
-                continue;
-            }
-            let tx = tpl.tx(&seed.nonce(hit.index));
-            if let Some(j0) = crate::reference::legacy_nonce_hit(lock, &tx)? {
-                let mut choice = LegacyChoice::default();
-                choice.pick[0] = j0;
-                stage = Some(Stage {
-                    k: hit.index,
-                    i: 1,
-                    choice,
-                    next_rank: 0,
-                });
-                next = hit.index.saturating_add(1);
-                passed = true;
-                break;
-            }
-        }
-        if !passed {
-            if let Err(at) = after {
-                return Ok(Outcome::Cancelled(ckp(at, None)));
-            }
-        }
-        k = next;
-    }
+    legacy_generic_on(engine, lock, tpl, seed, resume, control, max_nonces)
+}
+
+/// The zero-RIPEMD `legacy-124-h256` search from a checkpoint (or from nonce 0), on the CPU.
+pub fn legacy_h256(
+    lock: &LegacyH256Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    resume: Option<&Checkpoint>,
+    control: &Control,
+    opts: &Options,
+) -> Result<Outcome<LegacyFound>, QsbError> {
+    opts.check()?;
+    legacy_h256_on(
+        &Cpu(*opts),
+        lock,
+        tpl,
+        seed,
+        resume,
+        control,
+        opts.max_nonces,
+    )
+}
+
+/// The zero-RIPEMD `legacy-124-h256` search from a checkpoint (or from nonce 0), on `engine`.
+pub fn legacy_h256_on(
+    engine: &dyn Engine,
+    lock: &LegacyH256Lock,
+    tpl: &SpendTemplate,
+    seed: &SearchSeed,
+    resume: Option<&Checkpoint>,
+    control: &Control,
+    max_nonces: u64,
+) -> Result<Outcome<LegacyFound>, QsbError> {
+    legacy_generic_on(engine, lock, tpl, seed, resume, control, max_nonces)
 }

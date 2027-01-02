@@ -37,11 +37,15 @@ use crate::spend::{SearchSeed, SpendMode, SpendTemplate};
 use crate::u256::{N, U256};
 use crate::{Network, QsbError};
 
-/// The Metal kernel's source, for Apple hosts to compile.
+/// The Metal kernel's source, for Apple hosts to compile (`TABLE_VERSION = 7`, including
+/// 1-pass `lqsb_pins_epoch_dual52[_shm16|_shm17]` and 2-pass `lqsb_pins_epoch_dual52_pass1[_shm16]`,
+/// `lqsb_dual52_prep_indirect`, and `lqsb_pins_epoch_dual52_pass2` with `simd_ballot`).
 pub const METAL_SOURCE: &str = include_str!("../metal/search.metal");
 
 /// The Vulkan 1.1 compute shader's GLSL 450 source, for Linux, Windows, and Android hosts to
-/// compile via `glslc`.
+/// compile via `glslc` / `glslangValidator -V --target-env vulkan1.1` (`TABLE_VERSION = 7`,
+/// specialization constants `0..=3, 12..=21` including `FC_ROLL_PASS`, `FC_MOBILE_L1I`, and
+/// `FC_SUBGROUP_BALLOT`).
 pub const VULKAN_SOURCE: &str = include_str!("../vulkan/search.comp");
 
 /// The table's magic, its first 8 bytes.
@@ -923,18 +927,18 @@ fn check_jobs() -> Result<Vec<Job>, QsbError> {
     let vault = |kind| VaultLock::derive(&[0x51; 32], Network::Regtest, kind, 0);
     let (
         VaultLock::Pins(pins),
-        VaultLock::TagsV2(tags_v2),
-        VaultLock::Tags87(plus),
         VaultLock::TagsH256(turbo79),
+        VaultLock::TagsH256(h256_85),
         VaultLock::TagsH256(h256_87),
         VaultLock::Legacy(legacy),
+        VaultLock::LegacyH256(legacy_h256),
     ) = (
         vault(LockKind::Tags80)?,
-        vault(LockKind::Tags80V2)?,
-        vault(LockKind::Tags87)?,
         vault(LockKind::Tags79H256Turbo)?,
+        vault(LockKind::Tags85H256)?,
         vault(LockKind::Tags87H256)?,
         vault(LockKind::Legacy124)?,
+        vault(LockKind::Legacy124H256)?,
     )
     else {
         return Err(QsbError::Job("a check vault of another family".into()));
@@ -953,12 +957,13 @@ fn check_jobs() -> Result<Vec<Job>, QsbError> {
     let mut jobs = vec![
         job::pins_nonce_job(&pins, &fresh, &seed)?,
         job::pins_epoch_job(&pins, &epoch, &seed, 0)?,
-        job::tags_v2_epoch_job(&tags_v2, &epoch, &seed, 0)?,
-        job::tags_87_epoch_job(&plus, &epoch, &seed, 0)?,
         job::tags_h256_epoch_job(&turbo79, &epoch, &seed, 0)?,
+        job::tags_h256_epoch_job(&h256_85, &epoch, &seed, 0)?,
         job::tags_h256_epoch_job(&h256_87, &epoch, &seed, 0)?,
         job::legacy_nonce_job(&legacy, &old, &seed)?,
         job::legacy_subset_job(&legacy, &old.tx(&[0x51; 32]), 1, &[])?.0,
+        job::legacy_h256_nonce_job(&legacy_h256, &old, &seed)?,
+        job::legacy_h256_subset_job(&legacy_h256, &old.tx(&[0x51; 32]), 1, &[])?.0,
     ];
     for job in &mut jobs {
         // Keys are about 2^256 / n apart. A pins try must pass every position, so each takes most distances; the

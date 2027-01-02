@@ -10,8 +10,8 @@
 //!
 //! Two more ways to search a SegWit spend are for development only ([`SpendMode`],
 //! docs/business-logic/quantum-vaults.md, Experimental spend modes): `fresh-aligned` pads the `OP_RETURN` so the nonce starts
-//! a SHA-256 block and draws it from AES ([`crate::aes`]), and `two-level` fixes a salt per epoch (`2^24` tries for
-//! `tags-80-v2`, `2^28` for other kinds, `2^32` for searches started before narrower widths) and moves the locktime
+//! a SHA-256 block and draws it from AES ([`crate::aes`]), and `two-level` fixes a salt per epoch (`2^20` tries for
+//! `tags-79-h256-turbo`, `2^28` for other kinds, `2^32` for searches started before narrower widths) and moves the locktime
 //! instead. Production spends are `fresh`.
 
 use bitcoin::absolute::LockTime;
@@ -158,9 +158,8 @@ pub const EPOCH_TRIES: u64 = 1 << 32;
 /// A `two-level` search's epoch width: how many tries share one salt and mask. Try `k` of the search is rank
 /// `k mod 2^bits` of epoch `k >> bits`, and its locktime is `rank ^ mask` with the epoch's full 32-bit mask. The width
 /// is fixed when a search starts and stored with it: [`EpochWidth::for_kind`] picks [`EpochWidth::Bits20`] for
-/// `tags-79-h256-turbo`, [`EpochWidth::Bits24`] for `tags-80-v2`, and [`EpochWidth::Bits28`] for other kinds; a search
-/// started at a wider width keeps that width until it ends, and anything stored without a width reads as
-/// [`EpochWidth::Bits32`].
+/// `tags-79-h256-turbo` and [`EpochWidth::Bits28`] for all other kinds; a search started at a wider width keeps that
+/// width until it ends, and anything stored without a width reads as [`EpochWidth::Bits32`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
 )]
@@ -168,15 +167,14 @@ pub const EPOCH_TRIES: u64 = 1 << 32;
 pub enum EpochWidth {
     /// `2^32` tries an epoch: every `two-level` search started before the narrower widths.
     Bits32,
-    /// `2^28` tries an epoch: every new `pins-80`, `tags-80`, `tags-87`, and `tags-87-h256` search. The proof's extra
-    /// loss is smaller at this width (docs/business-logic/quantum-vaults.md, Experimental spend modes).
+    /// `2^28` tries an epoch: every new `pins-80`, `tags-80`, `tags-85-h256`, and `tags-87-h256` search. The proof's
+    /// extra loss is smaller at this width (docs/business-logic/quantum-vaults.md, Experimental spend modes).
     #[default]
     Bits28,
-    /// `2^24` tries an epoch: every new `tags-80-v2` search. Cuts `TwoLevel` epoch loss from `3.238` bits (`2^28`)
-    /// down to `0.405` bits proven (`79.60` b) / `0.281` bits effective (`79.72` b).
+    /// `2^24` tries an epoch: narrower custom epoch width retained for checkpoint compatibility.
     Bits24,
     /// `2^20` tries an epoch: every new `tags-79-h256-turbo` search. Keeps `TwoLevel` epoch loss below `0.2` bits
-    /// at `~10.88M` expected tries.
+    /// at `~8.6M` expected tries.
     Bits20,
 }
 
@@ -184,17 +182,17 @@ impl EpochWidth {
     /// The width a search stored without one ran at.
     pub const LEGACY: Self = Self::Bits32;
 
-    /// The epoch width a new `two-level` search for `kind` uses: [`Self::Bits20`] for `tags-79-h256-turbo`,
-    /// [`Self::Bits24`] for `tags-80-v2`, and [`Self::Bits28`] for all other kinds.
+    /// The epoch width a new `two-level` search for `kind` uses: [`Self::Bits20`] for `tags-79-h256-turbo`
+    /// and [`Self::Bits28`] for all other kinds.
     pub const fn for_kind(kind: LockKind) -> Self {
         match kind {
             LockKind::Tags79H256Turbo => Self::Bits20,
-            LockKind::Tags80V2 => Self::Bits24,
             LockKind::Legacy124
+            | LockKind::Legacy124H256
             | LockKind::Pins80
             | LockKind::Mpins80Dev
             | LockKind::Tags80
-            | LockKind::Tags87
+            | LockKind::Tags85H256
             | LockKind::Tags87H256 => Self::Bits28,
         }
     }
@@ -573,8 +571,7 @@ impl SpendTemplate {
     }
 
     /// Build a template for `kind`, automatically setting its [`Family`] and recommended
-    /// [`EpochWidth::for_kind`] (`Bits20` for `tags-79-h256-turbo`, `Bits24` for `tags-80-v2`,
-    /// `Bits28` for other kinds).
+    /// [`EpochWidth::for_kind`] (`Bits20` for `tags-79-h256-turbo`, `Bits28` for all other kinds).
     pub fn for_kind(
         kind: LockKind,
         funding: &Funding,

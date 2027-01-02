@@ -102,6 +102,17 @@ fn one(kind: LockKind, run: u64, mode: SpendMode, opts: &Options) -> Result<Run,
             gate::verify_legacy(lock.public(), &funding, &signed)?;
             f.k
         }
+        VaultLock::LegacyH256(lock) => {
+            let funding = fund(&lock.public().script)?;
+            let tpl = template(kind, &funding)?;
+            let Outcome::Found(f) = search::legacy_h256(&lock, &tpl, &seed, None, &control, opts)?
+            else {
+                return Err(QsbError::Job("cancelled".into()));
+            };
+            let signed = lock.assemble(&f.tx, &funding, &f.choice)?;
+            gate::verify_legacy_h256(lock.public(), &funding, &signed)?;
+            f.k
+        }
         VaultLock::Pins(lock) => {
             let funding = fund(&lock.public().script_pubkey())?;
             let tpl = template(kind, &funding)?.with_mode(mode)?;
@@ -110,28 +121,6 @@ fn one(kind: LockKind, run: u64, mode: SpendMode, opts: &Options) -> Result<Run,
             };
             let signed = lock.assemble_as(&f.tx, &funding, &f.sol, mode)?;
             gate::verify_pins_as(lock.public(), &funding, &signed, mode)?;
-            f.k
-        }
-        VaultLock::TagsV2(lock) => {
-            let funding = fund(&lock.public().script_pubkey())?;
-            let tpl = template(kind, &funding)?.with_mode(mode)?;
-            let Outcome::Found(f) = search::tags_v2(&lock, &tpl, &seed, None, &control, opts)?
-            else {
-                return Err(QsbError::Job("cancelled".into()));
-            };
-            let signed = lock.assemble_as(&f.tx, &funding, &f.sol, mode)?;
-            gate::verify_tags_v2_as(lock.public(), &funding, &signed, mode)?;
-            f.k
-        }
-        VaultLock::Tags87(lock) => {
-            let funding = fund(&lock.public().script_pubkey())?;
-            let tpl = template(kind, &funding)?.with_mode(mode)?;
-            let Outcome::Found(f) = search::tags_87(&lock, &tpl, &seed, None, &control, opts)?
-            else {
-                return Err(QsbError::Job("cancelled".into()));
-            };
-            let signed = lock.assemble_as(&f.tx, &funding, &f.sol, mode)?;
-            gate::verify_tags_87_as(lock.public(), &funding, &signed, mode)?;
             f.k
         }
         VaultLock::TagsH256(lock) => {
@@ -173,26 +162,6 @@ fn segwit_rate_jobs(
                 job::pins_epoch_job(&lock, &two_tpl, seed, 0)?,
             )
         }
-        VaultLock::TagsV2(lock) => {
-            let tpl = template(kind, &fund(&lock.public().script_pubkey())?)?;
-            let two_tpl = tpl.clone().with_mode(SpendMode::TwoLevel)?;
-            (
-                "tags-80-v2 nonce (fresh)",
-                "tags-80-v2 epoch (two-level)",
-                job::tags_v2_nonce_job(&lock, &tpl, seed)?,
-                job::tags_v2_epoch_job(&lock, &two_tpl, seed, 0)?,
-            )
-        }
-        VaultLock::Tags87(lock) => {
-            let tpl = template(kind, &fund(&lock.public().script_pubkey())?)?;
-            let two_tpl = tpl.clone().with_mode(SpendMode::TwoLevel)?;
-            (
-                "tags-87 nonce (fresh)",
-                "tags-87 epoch (two-level)",
-                job::tags_87_nonce_job(&lock, &tpl, seed)?,
-                job::tags_87_epoch_job(&lock, &two_tpl, seed, 0)?,
-            )
-        }
         VaultLock::TagsH256(lock) => {
             let tpl = template(kind, &fund(&lock.public().script_pubkey())?)?;
             let two_tpl = tpl.clone().with_mode(SpendMode::TwoLevel)?;
@@ -200,6 +169,10 @@ fn segwit_rate_jobs(
                 LockKind::Tags79H256Turbo => (
                     "tags-79-h256-turbo nonce (fresh)",
                     "tags-79-h256-turbo epoch (two-level)",
+                ),
+                LockKind::Tags85H256 => (
+                    "tags-85-h256 nonce (fresh)",
+                    "tags-85-h256 epoch (two-level)",
                 ),
                 _ => (
                     "tags-87-h256 nonce (fresh)",
@@ -213,7 +186,9 @@ fn segwit_rate_jobs(
                 job::tags_h256_epoch_job(&lock, &two_tpl, seed, 0)?,
             )
         }
-        VaultLock::Legacy(_) => return Err(QsbError::Job("expected SegWit kind".into())),
+        VaultLock::Legacy(_) | VaultLock::LegacyH256(_) => {
+            return Err(QsbError::Job("expected SegWit kind".into()))
+        }
     };
     Ok([(fresh_label, fresh_job, 0, N), (two_label, two_job, 0, N)])
 }
@@ -223,9 +198,8 @@ fn rates(opts: &Options) -> Result<(), QsbError> {
     let mut jobs = Vec::new();
     for kind in [
         LockKind::Tags79H256Turbo,
+        LockKind::Tags85H256,
         LockKind::Tags87H256,
-        LockKind::Tags80V2,
-        LockKind::Tags87,
         LockKind::Tags80,
         LockKind::Pins80,
     ] {
@@ -245,6 +219,26 @@ fn rates(opts: &Options) -> Result<(), QsbError> {
     jobs.push((
         "legacy-124 subset (rep 1)",
         job::legacy_subset_job(&legacy, &tx, 1, &[])?.0,
+        0,
+        50_000_000,
+    ));
+    let VaultLock::LegacyH256(legacy_h256) = vault(LockKind::Legacy124H256)? else {
+        return Err(QsbError::Job("legacy-124-h256".into()));
+    };
+    let tpl_h = template(
+        LockKind::Legacy124H256,
+        &fund(&legacy_h256.public().script)?,
+    )?;
+    let tx_h = tpl_h.tx(&[7; 32]);
+    jobs.push((
+        "legacy-124-h256 nonce",
+        job::legacy_h256_nonce_job(&legacy_h256, &tpl_h, &seed)?,
+        0,
+        200_000_000,
+    ));
+    jobs.push((
+        "legacy-124-h256 subset (rep 1)",
+        job::legacy_h256_subset_job(&legacy_h256, &tx_h, 1, &[])?.0,
         0,
         50_000_000,
     ));
@@ -308,12 +302,12 @@ fn sizes() -> Result<(), QsbError> {
     };
     let shipped = [
         LockKind::Tags79H256Turbo,
+        LockKind::Tags85H256,
         LockKind::Tags87H256,
-        LockKind::Tags80V2,
-        LockKind::Tags87,
         LockKind::Tags80,
         LockKind::Pins80,
         LockKind::Legacy124,
+        LockKind::Legacy124H256,
     ];
     println!(
         "{:<20} {:>10} {:>10} {:>13} {:>14}",
@@ -322,13 +316,12 @@ fn sizes() -> Result<(), QsbError> {
     for kind in shipped {
         let script = match vault(kind)? {
             VaultLock::Legacy(l) => l.public().script.clone(),
+            VaultLock::LegacyH256(l) => l.public().script.clone(),
             VaultLock::Pins(l) => l.public().script.clone(),
-            VaultLock::TagsV2(l) => l.public().script.clone(),
-            VaultLock::Tags87(l) => l.public().script.clone(),
             VaultLock::TagsH256(l) => l.public().script.clone(),
         };
         let (static_ops, consensus_ops) = count_script_ops(&script);
-        let mode = if kind == LockKind::Legacy124 {
+        let mode = if kind.family() == lygos_qsb::kind::Family::Legacy {
             SpendMode::Fresh
         } else {
             SpendMode::TwoLevel
