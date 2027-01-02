@@ -2246,9 +2246,8 @@ pub fn ot_evaluator_respond(
     let mut u_cols = Vec::with_capacity(OT_BASE_COUNT);
     let mut t_cols = Vec::with_capacity(OT_BASE_COUNT);
 
-    for i in 0..OT_BASE_COUNT {
+    for (i, &(r0_b, r1_b)) in query.items.iter().enumerate().take(OT_BASE_COUNT) {
         let idx = i as u16;
-        let (r0_b, r1_b) = query.items[i];
         let r0_pt = PublicKey::from_slice(&r0_b)
             .map_err(|_| MultisigError::Wire("invalid Base-OT R0 point".into()))?;
         let r1_pt = PublicKey::from_slice(&r1_b)
