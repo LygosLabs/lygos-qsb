@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/blind-gpu-and-multisig]
   pull_request:
 
 permissions:
@@ -36,13 +36,13 @@ jobs:
 
       - name: Clippy (production lib)
         run: |
-          cargo clippy --lib -- -D warnings
-          cargo clippy --lib --features test-lengths -- -D warnings
-          cargo clippy --target wasm32-unknown-unknown --no-default-features -- -D warnings
+          cargo clippy --workspace --lib -- -D warnings
+          cargo clippy -p lygos-qsb --lib --features test-lengths -- -D warnings
+          cargo clippy -p lygos-qsb --target wasm32-unknown-unknown --no-default-features -- -D warnings
 
       - name: Clippy (tests & examples)
         run: >-
-          cargo clippy --tests --examples --benches --
+          cargo clippy --workspace --tests --examples --benches --
           -D warnings
           -A unknown_lints
           -A clippy::unwrap_used
@@ -56,15 +56,17 @@ jobs:
         run: cargo clippy --manifest-path proofs/pqsb-lean/scripts/tags80-bridge/Cargo.toml -- -D warnings
 
       - name: Check wasm32-unknown-unknown build
-        run: cargo check --target wasm32-unknown-unknown --no-default-features
+        run: cargo check -p lygos-qsb --target wasm32-unknown-unknown --no-default-features
 
       - name: Run Rust test suite
-        run: cargo test --locked
+        run: |
+          cargo test --workspace --locked
+          cargo test -p lygos-qsb-multisig --release --locked
 
       - name: Verify Rust lock bodies match Lean certificates byte for byte
         env:
           PQSB_LEAN_DIR: proofs/pqsb-lean
-        run: cargo test --locked --test proven -- --ignored
+        run: cargo test -p lygos-qsb --locked --test proven -- --ignored
 
   lean:
     name: Lean 4.36 Proofs, Kernel Replay & 3-Way Differential Check
