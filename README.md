@@ -2,7 +2,7 @@
 
 Lygos's production implementation of **Practical Quantum Safe Bitcoin (PQSB)** vault locks and their machine-checked **Lean 4** proofs.
 
-This repository is the canonical public home for the PQSB locks shipped in Lygos Quantum Vaults—pairing the pure-Rust `lygos-qsb` library, cross-platform GPU search shaders, BIP-431 TRUC v3 + BIP-433 P2A CPFP fee-bumping helpers, and formal Lean 4 proofs in one repository so CI verifies byte-for-byte conformance between the shipped Rust scripts and Lean's kernel certificates.
+This repository is the canonical public home for the PQSB locks shipped in Lygos Quantum Vaults—pairing the pure-Rust `lygos-qsb` library (including Blind Outsourced GPU v2 grinding), the `lygos-qsb-multisig` post-quantum Bitcoin multisig crate, cross-platform GPU search shaders, BIP-431 TRUC v3 + BIP-433 P2A CPFP fee-bumping helpers, and formal Lean 4 proofs in one repository so CI verifies byte-for-byte conformance between the shipped Rust scripts and Lean's kernel certificates.
 
 For standalone, independent (including air-gapped) vault recovery from a 12- or 24-word seed phrase, see [`LygosLabs/pqsb-recover`](https://github.com/LygosLabs/pqsb-recover).
 
@@ -60,6 +60,8 @@ cargo run --locked --release --example bench -- legacy-124-h256 3 0 0 fresh
 - **BIP-431 TRUC v3 + BIP-433 P2A CPFP ([`src/truc.rs`](src/truc.rs)):** Wasm32-compatible helper module for building TRUC v3 (`nVersion = 3`) vault spends with a 240-sat Pay-to-Anchor (`OP_1 0x4e73`) ephemeral output for mempool-pinning-resistant CPFP fee bumping, enforcing strict `SIGHASH_ALL (0x01)` and refusing `0x81`.
 - **Pre-funding script verification ([`src/proven.rs`](src/proven.rs)):** Independently rebuilds every SegWit vault script (`tags-79-h256-turbo`, `tags-85-h256`, `tags-87-h256`, `tags-80`, `pins-80`) from Lean's certified bytecode layout before funding and rejects any single-byte mismatch.
 - **Pre-release disclosure gate ([`src/lean_count.rs`](src/lean_count.rs), [`src/gate.rs`](src/gate.rs), [`src/interp.rs`](src/interp.rs)):** Independently checks exact arrangement count (`= 1` for `tags-80`, `tags-79-h256-turbo`, `tags-87-h256`; `≤ 4` for `tags-85-h256`), enforces pure-SHA-256 invariants, and validates the candidate witness against a pure-Rust Bitcoin Script consensus interpreter (cross-checked differentially against Bitcoin Core 26.0 `libbitcoinconsensus`).
+- **Blind Outsourced GPU Grinding v2 ([`src/blind_grind.rs`](src/blind_grind.rs)):** Zero-trust, zero-custody grinding protocol (`hi20` / `hi24` / `hi32` truncated scalar prefixes + `Dual-8` zero-metadata alignment at `pad_bytes = 38`) enabling a mobile wallet to outsource SHA-256d grinding for `N = 91` pure-SHA-256 vaults without disclosing secret scalars, DER openings, `owner_sk`, `witnessScript`, or destination metadata, hardened with `B1`–`B4` validation caps.
+- **Post-quantum Bitcoin multisig crate ([`crates/lygos-qsb-multisig`](crates/lygos-qsb-multisig/README.md)):** Zero-RIPEMD (`OP_HASH256` + `OP_SHA256`) multisig suite verified against Bitcoin Core 26.0, shipping `shamir-2of3` v2 (4-round rotated `3PC-GC` + `1-RT / 485 B` `hi36` 1-QR opening), institutional `shamir-3of5` (`10`-share `5PC` `BGIN19` RSS), and zero-wait `ImmSS-2of3` (hardened Dual-Execution `2PC-GC` + stateless SeedSigner wire protocol).
 - **Upgraded GPU shaders (`TABLE_VERSION = 7`):**
   - **Vulkan 1.1 compute ([`vulkan/search.comp`](vulkan/search.comp)):** `GL_KHR_shader_subgroup_basic` + `GL_KHR_shader_subgroup_ballot` Stage-1/candidate compaction, specialization constants `FC_ROLL_PASS` (default 1), `FC_MOBILE_L1I`, `FC_SUBGROUP_BALLOT` (default 1), `FC_IMAD_DUALISSUE`, and `FC_PASS_MODE`, with `Q_CAP` specialized by `FC_SHM_MODE` and post-barrier Stage-2 + `atomicMax` overflow elimination.
   - **Apple Metal ([`metal/search.metal`](metal/search.metal)):** `simd_ballot` Stage-1/candidate compaction, rolled `2*todo` pass loop, and 2-pass indirect kernels (`lqsb_pins_epoch_dual52_pass1`, `lqsb_pins_epoch_dual52_pass1_shm16`, `lqsb_dual52_prep_indirect`, `lqsb_pins_epoch_dual52_pass2`).
@@ -71,7 +73,9 @@ cargo run --locked --release --example bench -- legacy-124-h256 3 0 0 fresh
 
 ```text
 .
-├── src/                        # Pure-Rust `lygos-qsb` crate (native + wasm32; incl. `src/truc.rs`, `src/legacy_h256.rs`)
+├── src/                        # Pure-Rust `lygos-qsb` crate (native + wasm32; incl. `src/truc.rs`, `src/legacy_h256.rs`, `src/blind_grind.rs`)
+├── crates/
+│   └── lygos-qsb-multisig/     # Zero-RIPEMD PQSB multisig crate (`shamir-2of3` v2, `shamir-3of5`, `ImmSS-2of3`)
 ├── tests/                      # Differential, consensus, vector, wipe, and Lean conformance tests
 ├── examples/                   # CPU search benchmark (`cargo run --release --example bench`)
 ├── metal/search.metal          # Apple Metal GPU search kernel (2-pass Dual-52 + simd_ballot)
@@ -91,14 +95,15 @@ Add a pinned release tag to `Cargo.toml`:
 
 ```toml
 [dependencies]
-lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.5.0" }
+lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.6.0" }
+lygos-qsb-multisig = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.6.0" }
 ```
 
-For `wasm32-unknown-unknown` builds (derivation, lock assembly, script verification, TRUC v3 + P2A, and search-job encoding without host threads):
+For `wasm32-unknown-unknown` builds (derivation, lock assembly, script verification, TRUC v3 + P2A, Blind Outsourced GPU v2, and search-job encoding without host threads):
 
 ```toml
 [dependencies]
-lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.5.0", default-features = false }
+lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.6.0", default-features = false }
 ```
 
 ---
@@ -108,12 +113,13 @@ lygos-qsb = { git = "https://github.com/LygosLabs/lygos-qsb", tag = "v0.5.0", de
 ### 1. Rust tests, clippy, and byte-for-byte Lean conformance
 
 ```sh
-cargo test --locked
-cargo clippy --lib -- -D warnings
-cargo check --target wasm32-unknown-unknown --no-default-features
+cargo test --workspace --locked
+cargo test -p lygos-qsb-multisig --release --locked
+cargo clippy --workspace --lib -- -D warnings
+cargo check -p lygos-qsb --target wasm32-unknown-unknown --no-default-features
 
 # Verify `src/proven.rs` lock bodies (`TAGS80_BODY`, `TAGS79_H256_TURBO_BODY`, `TAGS85_H256_BODY`, `TAGS87_H256_BODY`, plus test-length bodies and SHA-256 digests) match Lean's certificates byte for byte:
-PQSB_LEAN_DIR=proofs/pqsb-lean cargo test --locked --test proven -- --ignored
+PQSB_LEAN_DIR=proofs/pqsb-lean cargo test -p lygos-qsb --locked --test proven -- --ignored
 ```
 
 ### 2. Machine-checked Lean 4 proofs

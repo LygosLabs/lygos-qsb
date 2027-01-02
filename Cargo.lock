@@ -245,7 +245,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "lygos-qsb"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bitcoin",
  "bitcoinconsensus",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "lygos-qsb-multisig"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bitcoin",
  "bitcoinconsensus",
