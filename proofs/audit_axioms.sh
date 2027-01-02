@@ -51,23 +51,23 @@ echo "=== Headline theorem #print axioms ==="
 (
   cd "${ROOT_DIR}/proofs/pqsb-lean"
   lake env lean --stdin <<'EOF'
+import PQSB.LegacyH256
+import PQSB.MultiPins91
 import PQSB.Script.Tag113Main
-import PQSB.Script.TagV2Main
-import PQSB.Script.Tag87Main
 import PQSB.Script.TagH256Main
+#print axioms PQSB.legacyH256Script_cert
+#print axioms PQSB.legacyH256_inflight_soundness
+#print axioms PQSB.legacyH256_grover_at_rest_124
 #print axioms PQSB.Script.tags80_forgery_80_script
 #print axioms PQSB.Script.tags80_complete_wire
-#print axioms PQSB.Script.tags80v2_forgery_80_script
-#print axioms PQSB.Script.tags80v2_forgery_80_ro_script
-#print axioms PQSB.Script.tags80v2_complete_wire
-#print axioms PQSB.Script.tags87_forgery_87_matched_script
-#print axioms PQSB.Script.tags87_forgery_87_script
-#print axioms PQSB.Script.tags87_forgery_87_ro_script
-#print axioms PQSB.Script.tags87_complete_wire
 #print axioms PQSB.Script.tags79H256Turbo_forgery_matched_script
 #print axioms PQSB.Script.tags79H256Turbo_forgery_script
 #print axioms PQSB.Script.tags79H256Turbo_forgery_ro_script
 #print axioms PQSB.Script.tags79H256Turbo_complete_wire
+#print axioms PQSB.Script.tags85H256_forgery_85_matched_script
+#print axioms PQSB.Script.tags85H256_forgery_85_script
+#print axioms PQSB.Script.tags85H256_forgery_85_ro_script
+#print axioms PQSB.Script.tags85H256_complete_wire
 #print axioms PQSB.Script.tags87H256_forgery_87_matched_script
 #print axioms PQSB.Script.tags87H256_forgery_87_script
 #print axioms PQSB.Script.tags87H256_forgery_87_ro_script
@@ -79,27 +79,21 @@ EOF
   lake env lean --stdin <<'EOF'
 import Introspection.Script.TwoLevel.Tags80
 import Introspection.Script.TwoLevel.Pins80
-import Introspection.Script.TwoLevel.TagsV2
-import Introspection.Script.TwoLevel.Tags87
 import Introspection.Script.TwoLevel.TagsH256
 #print axioms Introspection.Script.TwoLevel.Tags80.unforgeable_twoLevel_tags80_bitcoin_B28
 #print axioms Introspection.Script.TwoLevel.Tags80.unforgeable_twoLevel_tags80_concrete_B28
 #print axioms Introspection.Script.TwoLevel.Pins80.unforgeable_twoLevel_pins80_bitcoin_B28
 #print axioms Introspection.Script.TwoLevel.Pins80.unforgeable_twoLevel_pins80_concrete_B28
-#print axioms Introspection.Script.TwoLevel.TagsV2.unforgeable_twoLevel_tags80v2_bitcoin_B24
-#print axioms Introspection.Script.TwoLevel.TagsV2.unforgeable_twoLevel_tags80v2_concrete_B24
-#print axioms Introspection.Script.TwoLevel.TagsV2.unforgeable_fresh_tags80v2_concrete
-#print axioms Introspection.Script.TwoLevel.TagsV2.unforgeable_twoLevel_tags80v2_ro_B24
-#print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_twoLevel_tags87_bitcoin_B28
-#print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_twoLevel_tags87_concrete_B28
-#print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_fresh_tags87_concrete
-#print axioms Introspection.Script.TwoLevel.Tags87.unforgeable_twoLevel_tags87_ro_B28
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_bitcoin_B20
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_concrete_B20
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_bitcoin_B21
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_concrete_B21
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags79h256turbo_ro_B21
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_fresh_tags79h256turbo_concrete
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags85h256_bitcoin_B28
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags85h256_concrete_B28
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags85h256_ro_B28
+#print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_fresh_tags85h256_concrete
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags87h256_bitcoin_B28
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags87h256_concrete_B28
 #print axioms Introspection.Script.TwoLevel.TagsH256.unforgeable_twoLevel_tags87h256_ro_B28

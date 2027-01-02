@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
-"""3-way bytecode & differential spend conformance harness for zero-RIPEMD OP_HASH256 locks:
-`tags-79-h256-turbo` and `tags-87-h256`.
+"""3-way bytecode & differential spend conformance harness for pure-SHA-256 N = 91, g = 4 locks:
+`tags-79-h256-turbo` (`W1a`), `tags-85-h256` (`W2-Opt9`), and `tags-87-h256` (`W1a`).
 
 Bridges:
   1. Live Lean 4 bytecode emitter (`pqsb-script-check --emit-tagsh256`) against BOTH Rust
      `lygos_qsb::tags_h256::build_script` AND independent `lygos_qsb::proven::tags_h256_script`
-     across 25+ fresh derived key sets each for `tags-79-h256-turbo` and `tags-87-h256`
-     (production, test-length, 0x81, opcode-byte commitments with embedded 0xa6/0xa9 pushdata,
-     and custom limits), plus kernel-checked body/hash constants in `TagsH256Certificates.lean`
-     and `TagH256Bytecode.lean`, and instruction-boundary zero-RIPEMD (`OP_HASH160`/`OP_RIPEMD160`)
-     auditing.
+     across 25+ fresh derived key sets each for `tags-79-h256-turbo`, `tags-85-h256`, and
+     `tags-87-h256` (production, test-length, 0x81, opcode-byte commitments with embedded
+     0xa6/0xa7/0xa9 pushdata), plus kernel-checked 289-byte body & SHA-256 constants in
+     `TagsH256Certificates.lean` and `TagH256Bytecode.lean`, and instruction-boundary pure-SHA-256
+     (`0` OP_RIPEMD160 / `0` OP_SHA1 / `0` OP_HASH160) auditing.
   2. 3-way differential spend conformance:
        - Lean 4 (`pqsb-script-check --batch`, `PQSB.Script.Core.evalSegwitV0`)
        - Lygos Rust pure interpreter (`lygos_qsb::interp::verify_input`, PRE_TAPROOT)
        - Bitcoin Core 26.0 (`bitcoinconsensus::verify_with_flags`, VERIFY_ALL_PRE_TAPROOT)
-     across 4,000+ valid and adversarial `tags-79-h256-turbo` (`D = [58, 59x5, 58, 59x2]`) and
-     `tags-87-h256` (`D = [58, 59x5, 58, 59, 58]`) cases, asserting 0 disagreements.
+     across 6,000+ valid and adversarial `tags-79-h256-turbo`, `tags-85-h256`, and `tags-87-h256`
+     cases, asserting 0 disagreements.
 
 Usage:
   python3 proofs/pqsb-lean/scripts/tags_h256_crosscheck.py \
-      [--d79-spend <path>] [--d87-spend <path>] [--bridge <path>] [--lean-bin <path>]
+      [--d79-spend <path>] [--d85-spend <path>] [--d87-spend <path>] \
+      [--bridge <path>] [--lean-bin <path>]
 """
 
 import argparse
@@ -40,6 +41,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 LEAN_DIR = SCRIPT_DIR.parent
 
 DEFAULT_D79_SPEND = SCRIPT_DIR / "tags79_h256_turbo_d79_spend.json"
+DEFAULT_D85_SPEND = SCRIPT_DIR / "tags85_h256_d85_spend.json"
 DEFAULT_D87_SPEND = SCRIPT_DIR / "tags87_h256_d87_spend.json"
 DEFAULT_BRIDGE = (
     Path(os.environ.get("CARGO_TARGET_DIR", str(SCRIPT_DIR / "tags80-bridge" / "target")))
@@ -50,11 +52,17 @@ DEFAULT_LEAN_BIN = LEAN_DIR / ".lake" / "build" / "bin" / "pqsb-script-check"
 
 H256_D79_TURBO = [58, 59, 59, 59, 59, 59, 58, 59, 59]
 H256_D87 = [58, 59, 59, 59, 59, 59, 58, 59, 58]
+H256_D85 = [58, 59, 59, 59, 59, 59, 58, 59, 58]
 H256_DTEST = [58, 59, 59, 59, 59, 59, 59, 59, 59]
+
+SCRIPT_BYTES = 3345
+BODY_OFFSET = 35 + 91 * 33  # 3038
+BODY_BYTES = 289
 
 OP_1 = 0x51
 OP_16 = 0x60
 OP_RIPEMD160 = 0xA6
+OP_SHA1 = 0xA7
 OP_SHA256 = 0xA8
 OP_HASH160 = 0xA9
 OP_HASH256 = 0xAA
@@ -80,8 +88,8 @@ def extract_lean_byte_array(lean_path: Path, decl_prefix: str) -> bytes:
 
 
 def audit_script_opcodes(script: bytes, label: str) -> None:
-    """Walk Bitcoin Script instruction boundaries and assert zero OP_HASH160/OP_RIPEMD160,
-    exact 9 OP_HASH256, 5 OP_SHA256, 9 OP_CODESEPARATOR, and 201 consensus ops."""
+    """Walk Bitcoin Script instruction boundaries and assert zero OP_HASH160/OP_RIPEMD160/OP_SHA1,
+    exact 9 OP_HASH256, 4 OP_SHA256, 9 OP_CODESEPARATOR, and 201 consensus ops."""
     i = 0
     n = len(script)
     ops = 0
@@ -129,9 +137,9 @@ def audit_script_opcodes(script: bytes, label: str) -> None:
             last_small = None
             continue
 
-        if op in (OP_HASH160, OP_RIPEMD160):
+        if op in (OP_HASH160, OP_RIPEMD160, OP_SHA1):
             raise AssertionError(
-                f"{label}: zero-RIPEMD violation: opcode 0x{op:02x} at byte {i - 1}"
+                f"{label}: pure-SHA-256 violation: opcode 0x{op:02x} at byte {i - 1}"
             )
         if op > OP_16:
             ops += 1
@@ -151,7 +159,7 @@ def audit_script_opcodes(script: bytes, label: str) -> None:
 
     assert ops == 201, f"{label}: expected 201 consensus ops, got {ops}"
     assert n_h256 == 9, f"{label}: expected 9 OP_HASH256, got {n_h256}"
-    assert n_sha256 == 5, f"{label}: expected 5 OP_SHA256, got {n_sha256}"
+    assert n_sha256 == 4, f"{label}: expected 4 OP_SHA256, got {n_sha256}"
     assert n_sep == 9, f"{label}: expected 9 OP_CODESEPARATOR, got {n_sep}"
 
 
@@ -160,24 +168,45 @@ def check_emit_tagsh256(lean_bin: Path, suite_label: str, keysets: list[dict]) -
     cert_path = LEAN_DIR / "PQSB" / "Script" / "TagsH256Certificates.lean"
     h256_bytecode_path = LEAN_DIR / "PQSB" / "Script" / "TagH256Bytecode.lean"
 
-    body_d87 = extract_lean_byte_array(cert_path, "def tags87H256BodyExpected")
-    body_dtest = extract_lean_byte_array(cert_path, "def tags87H256TestBodyExpected")
     body_d79 = extract_lean_byte_array(h256_bytecode_path, "def tags79H256TurboBodyExpected")
-    turbo79_sha = extract_lean_byte_array(h256_bytecode_path, "theorem tagH256Body_d79_sha256")
-    assert len(body_d87) == 286 and len(body_dtest) == 286 and len(body_d79) == 286
-    assert len(turbo79_sha) == 32
+    body_d85 = extract_lean_byte_array(cert_path, "def tags85H256BodyExpected")
+    body_d87 = extract_lean_byte_array(cert_path, "def tags87H256BodyExpected")
+    body_d85_test = extract_lean_byte_array(cert_path, "def tags85H256TestBodyExpected")
+    body_d87_test = extract_lean_byte_array(cert_path, "def tags87H256TestBodyExpected")
+
+    sha_d79 = extract_lean_byte_array(h256_bytecode_path, "theorem tagH256Body_d79_sha256")
+    sha_d85 = extract_lean_byte_array(h256_bytecode_path, "theorem tagH256Body_d85_sha256")
+    sha_d87 = extract_lean_byte_array(h256_bytecode_path, "theorem tagH256Body_d87_sha256")
+
+    for name, b in [
+        ("body_d79", body_d79),
+        ("body_d85", body_d85),
+        ("body_d87", body_d87),
+        ("body_d85_test", body_d85_test),
+        ("body_d87_test", body_d87_test),
+    ]:
+        assert len(b) == BODY_BYTES, f"{name}: expected {BODY_BYTES} B, got {len(b)}"
+    assert len(sha_d79) == 32 and len(sha_d85) == 32 and len(sha_d87) == 32
 
     in_lines = []
     for idx, ks in enumerate(keysets):
         coms_csv = ",".join(ks["coms"])
-        # Exercise default 3-field (D87), named "turbo" (D79), and explicit 9-limit CSV modes
-        if ks["limits"] == H256_D87 and idx % 2 == 0:
+        sched = ks["schedule"]
+        lims = ks["limits"]
+        lims_csv = ",".join(str(x) for x in lims)
+        # Exercise default, named shorthands, and explicit schedule:limits modes
+        if sched == "w1a" and lims == H256_D87 and idx % 2 == 0:
             in_lines.append(f"{ks['pubkey']} {coms_csv} {ks['pad']}")
-        elif ks["limits"] == H256_D79_TURBO and idx % 2 == 0:
+        elif sched == "w1a" and lims == H256_D79_TURBO and idx % 2 == 0:
             in_lines.append(f"{ks['pubkey']} {coms_csv} {ks['pad']} turbo")
+        elif sched == "w2opt9" and lims == H256_D85 and idx % 2 == 0:
+            in_lines.append(f"{ks['pubkey']} {coms_csv} {ks['pad']} 85")
+        elif sched == "w2opt9" and lims == H256_DTEST and idx % 2 == 0:
+            in_lines.append(f"{ks['pubkey']} {coms_csv} {ks['pad']} 85-test")
+        elif sched == "w1a" and lims == H256_DTEST and idx % 2 == 0:
+            in_lines.append(f"{ks['pubkey']} {coms_csv} {ks['pad']} 87-test")
         else:
-            lims_csv = ",".join(str(x) for x in ks["limits"])
-            in_lines.append(f"{ks['pubkey']} {coms_csv} {ks['pad']} {lims_csv}")
+            in_lines.append(f"{ks['pubkey']} {coms_csv} {ks['pad']} {sched}:{lims_csv}")
 
     proc = subprocess.run(
         [str(lean_bin), "--emit-tagsh256"],
@@ -213,27 +242,36 @@ def check_emit_tagsh256(lean_bin: Path, suite_label: str, keysets: list[dict]) -
                 )
             proven_checked += 1
         sc = bytes.fromhex(lean_hex)
-        assert len(sc) == 3111, f"{ks['label']}: expected 3111 B, got {len(sc)}"
+        assert len(sc) == SCRIPT_BYTES, f"{ks['label']}: expected {SCRIPT_BYTES} B, got {len(sc)}"
         audit_script_opcodes(sc, ks["label"])
-        # Offset: 35 (owner) + 84*33 (pool = 2772) = 2807; body = 286 B; pad = 18 B
-        body = sc[2807 : 2807 + 286]
-        if ks["limits"] == H256_D79_TURBO:
+        body = sc[BODY_OFFSET : BODY_OFFSET + BODY_BYTES]
+        sched = ks["schedule"]
+        lims = ks["limits"]
+        if sched == "w1a" and lims == H256_D79_TURBO:
             assert body == body_d79, f"{ks['label']}: body != tags79H256TurboBodyExpected"
-            assert (
-                hashlib.sha256(body).digest() == turbo79_sha
-            ), f"{ks['label']}: sha256(body) != TagH256Bytecode.tagH256Body_d79_sha256"
-        elif ks["limits"] == H256_D87:
+            assert hashlib.sha256(body).digest() == sha_d79, f"{ks['label']}: sha256 != d79_sha256"
+        elif sched == "w2opt9" and lims == H256_D85:
+            assert body == body_d85, f"{ks['label']}: body != tags85H256BodyExpected"
+            assert hashlib.sha256(body).digest() == sha_d85, f"{ks['label']}: sha256 != d85_sha256"
+        elif sched == "w1a" and lims == H256_D87:
             assert body == body_d87, f"{ks['label']}: body != tags87H256BodyExpected"
-        elif ks["limits"] == H256_DTEST:
-            assert body == body_dtest, f"{ks['label']}: body != tags87H256TestBodyExpected"
+            assert hashlib.sha256(body).digest() == sha_d87, f"{ks['label']}: sha256 != d87_sha256"
+        elif sched == "w2opt9" and lims == H256_DTEST:
+            assert body == body_d85_test, f"{ks['label']}: body != tags85H256TestBodyExpected"
+        elif sched == "w1a" and lims == H256_DTEST:
+            assert body == body_d87_test, f"{ks['label']}: body != tags87H256TestBodyExpected"
     return len(keysets), proven_checked
 
 
 def check_fixture_scripts(
-    lean_bin: Path, d79_spend_path: Path | None, d87_spend_path: Path | None
+    lean_bin: Path,
+    d79_spend_path: Path | None,
+    d85_spend_path: Path | None,
+    d87_spend_path: Path | None,
 ) -> None:
     for path, expected_d, mode_arg in [
         (d79_spend_path, H256_D79_TURBO, "turbo"),
+        (d85_spend_path, H256_D85, "85"),
         (d87_spend_path, H256_D87, "-"),
     ]:
         if path is None or not path.is_file():
@@ -252,11 +290,12 @@ def check_fixture_scripts(
         if proc.returncode != 0 or proc.stdout.strip() != v["script"]:
             raise AssertionError(f"{path.name} script != Lean --emit-tagsh256")
         sc = bytes.fromhex(v["script"])
-        assert len(sc) == 3111, f"{path.name}: expected 3111 B, got {len(sc)}"
+        assert len(sc) == SCRIPT_BYTES, f"{path.name}: expected {SCRIPT_BYTES} B, got {len(sc)}"
         audit_script_opcodes(sc, path.name)
         print(
             f"[ok] {path.name} matches Lean --emit-tagsh256 byte-for-byte "
-            f"(3111 B / 201 ops, 0 RIPEMD, D={v['layout_d']}, txid={v['txid']})"
+            f"({SCRIPT_BYTES} B / 201 ops, 0 RIPEMD / 0 SHA-1, sched={v['schedule']}, "
+            f"D={v['layout_d']}, mu={v['arrangement_count']}/{v['mu_cap']}, txid={v['txid']})"
         )
 
 
@@ -395,6 +434,7 @@ def print_report(report: dict) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--d79-spend", type=Path, default=DEFAULT_D79_SPEND)
+    ap.add_argument("--d85-spend", type=Path, default=DEFAULT_D85_SPEND)
     ap.add_argument("--d87-spend", type=Path, default=DEFAULT_D87_SPEND)
     ap.add_argument(
         "--allow-missing-fixtures",
@@ -411,18 +451,18 @@ def main() -> int:
     if not args.lean_bin.is_file():
         raise RuntimeError(f"pqsb-script-check binary not found at {args.lean_bin}")
     if not args.allow_missing_fixtures:
-        if not args.d79_spend.is_file():
-            raise RuntimeError(
-                f"required tags-79-h256-turbo spend fixture not found at {args.d79_spend} "
-                "(pass --allow-missing-fixtures to skip)"
-            )
-        if not args.d87_spend.is_file():
-            raise RuntimeError(
-                f"required tags-87-h256 spend fixture not found at {args.d87_spend} "
-                "(pass --allow-missing-fixtures to skip)"
-            )
+        for lbl, p in [
+            ("tags-79-h256-turbo", args.d79_spend),
+            ("tags-85-h256", args.d85_spend),
+            ("tags-87-h256", args.d87_spend),
+        ]:
+            if not p.is_file():
+                raise RuntimeError(
+                    f"required {lbl} spend fixture not found at {p} "
+                    "(pass --allow-missing-fixtures to skip)"
+                )
 
-    # 1. Bytecode emitter cross-check: Lean --emit-tagsh256 == Rust tags_h256 == proven::tags_h256_script
+    # 1. Bytecode emitter cross-check across ALL THREE pure-SHA-256 locks
     proc_ks = subprocess.run(
         [str(args.bridge), "emit-keysets-h256"],
         capture_output=True,
@@ -434,95 +474,81 @@ def main() -> int:
         raise RuntimeError(f"tags80-bridge emit-keysets-h256 failed: {proc_ks.stderr}")
     ks_data = json.loads(proc_ks.stdout)
 
-    n_79, n_79_prov = check_emit_tagsh256(
-        args.lean_bin, "tags-79-h256-turbo", ks_data["tags_79_h256_turbo"]
-    )
-    if n_79 < 20 or n_79_prov < 20:
-        raise AssertionError(
-            f"tags-79-h256-turbo keyset coverage too small: n_79={n_79}, n_79_prov={n_79_prov} (need >= 20)"
+    for key, label in [
+        ("tags_79_h256_turbo", "tags-79-h256-turbo"),
+        ("tags_85_h256", "tags-85-h256"),
+        ("tags_87_h256", "tags-87-h256"),
+    ]:
+        n_tot, n_prov = check_emit_tagsh256(args.lean_bin, label, ks_data[key])
+        if n_tot < 20 or n_prov < 20:
+            raise AssertionError(
+                f"{label} keyset coverage too small: n={n_tot}, n_prov={n_prov} (need >= 20)"
+            )
+        print(
+            f"[ok] pqsb-script-check --emit-tagsh256 == lygos_qsb::tags_h256 "
+            f"byte-for-byte on all {n_tot} {label} key sets "
+            f"(and == proven::tags_h256_script on {n_prov}/{n_prov} certified sets, 0 RIPEMD / 0 SHA-1)"
         )
-    print(
-        f"[ok] pqsb-script-check --emit-tagsh256 == lygos_qsb::tags_h256 "
-        f"byte-for-byte on all {n_79} tags-79-h256-turbo/custom key sets "
-        f"(and == proven::tags_h256_script on {n_79_prov}/{n_79_prov} certified sets, 0 RIPEMD)"
-    )
 
-    n_87, n_87_prov = check_emit_tagsh256(
-        args.lean_bin, "tags-87-h256", ks_data["tags_87_h256"]
-    )
-    if n_87 < 20 or n_87_prov < 20:
-        raise AssertionError(
-            f"tags-87-h256 keyset coverage too small: n_87={n_87}, n_87_prov={n_87_prov} (need >= 20)"
-        )
-    print(
-        f"[ok] pqsb-script-check --emit-tagsh256 == lygos_qsb::tags_h256 "
-        f"byte-for-byte on all {n_87} tags-87-h256 key sets "
-        f"(and == proven::tags_h256_script on {n_87_prov}/{n_87_prov} certified sets, 0 RIPEMD)"
-    )
+    d79_opt = args.d79_spend if args.d79_spend.is_file() else None
+    d85_opt = args.d85_spend if args.d85_spend.is_file() else None
+    d87_opt = args.d87_spend if args.d87_spend.is_file() else None
+    check_fixture_scripts(args.lean_bin, d79_opt, d85_opt, d87_opt)
 
-    d79_spend_opt = args.d79_spend if args.d79_spend.is_file() else None
-    d87_spend_opt = args.d87_spend if args.d87_spend.is_file() else None
-    check_fixture_scripts(args.lean_bin, d79_spend_opt, d87_spend_opt)
-
-    # 2. 3-way differential spend conformance across BOTH tags-79-h256-turbo and tags-87-h256
+    # 2. 3-way differential spend conformance across ALL THREE locks
     h256_args = [str(args.bridge), "emit-spends-h256"]
-    if d79_spend_opt is not None:
-        h256_args += ["--d79-spend", str(d79_spend_opt)]
-    if d87_spend_opt is not None:
-        h256_args += ["--d87-spend", str(d87_spend_opt)]
+    if d79_opt is not None:
+        h256_args += ["--d79-spend", str(d79_opt)]
+    if d85_opt is not None:
+        h256_args += ["--d85-spend", str(d85_opt)]
+    if d87_opt is not None:
+        h256_args += ["--d87-spend", str(d87_opt)]
     rep = run_differential_suite(
-        "tags-79-h256-turbo + tags-87-h256", h256_args, args.lean_bin, args.workers
+        "tags-79-h256-turbo + tags-85-h256 + tags-87-h256",
+        h256_args,
+        args.lean_bin,
+        args.workers,
     )
     print_report(rep)
 
     # Enforce per-lock and production fixture coverage invariants
-    c79_valid = sum(s["valid"] for k, s in rep["by_category"].items() if k.startswith("h256_79_"))
-    c79_adv = sum(
-        s["adversarial"] for k, s in rep["by_category"].items() if k.startswith("h256_79_")
-    )
-    c87_valid = sum(s["valid"] for k, s in rep["by_category"].items() if k.startswith("h256_87_"))
-    c87_adv = sum(
-        s["adversarial"] for k, s in rep["by_category"].items() if k.startswith("h256_87_")
-    )
-    if c79_valid <= 0 or c79_adv <= 0:
+    counts = {}
+    for pfx, lbl in [
+        ("h256_79_", "tags-79-h256-turbo"),
+        ("h256_85_", "tags-85-h256"),
+        ("h256_87_", "tags-87-h256"),
+    ]:
+        v = sum(s["valid"] for k, s in rep["by_category"].items() if k.startswith(pfx))
+        a = sum(s["adversarial"] for k, s in rep["by_category"].items() if k.startswith(pfx))
+        if v <= 0 or a <= 0:
+            raise AssertionError(f"{lbl} coverage missing valid/adv: valid={v}, adv={a}")
+        counts[lbl] = (v, a)
+
+    if rep["total"] < 6000:
         raise AssertionError(
-            f"tags-79-h256-turbo coverage missing valid/adv: valid={c79_valid}, adv={c79_adv}"
-        )
-    if c87_valid <= 0 or c87_adv <= 0:
-        raise AssertionError(
-            f"tags-87-h256 coverage missing valid/adv: valid={c87_valid}, adv={c87_adv}"
-        )
-    if rep["total"] < 4000:
-        raise AssertionError(
-            f"combined OP_HASH256 suite too small: total={rep['total']} (need >= 4000)"
+            f"combined OP_HASH256 suite too small: total={rep['total']} (need >= 6000)"
         )
 
-    if d79_spend_opt is not None:
-        v79 = rep["by_category"].get("h256_79_valid_prod_d79", {}).get("valid", 0)
-        a79 = rep["by_category"].get("h256_79_adv_prod_d79", {}).get("adversarial", 0)
-        if v79 < 1 or a79 < 1:
-            raise AssertionError(
-                f"expected >= 1 valid and >= 1 adv for prod tags-79-h256-turbo fixture, "
-                f"got valid={v79}, adv={a79}"
-            )
-    if d87_spend_opt is not None:
-        v87 = rep["by_category"].get("h256_87_valid_prod_d87", {}).get("valid", 0)
-        a87 = rep["by_category"].get("h256_87_adv_prod_d87", {}).get("adversarial", 0)
-        if v87 < 1 or a87 < 1:
-            raise AssertionError(
-                f"expected >= 1 valid and >= 1 adv for prod tags-87-h256 fixture, "
-                f"got valid={v87}, adv={a87}"
-            )
+    for opt, vcat, acat, lbl in [
+        (d79_opt, "h256_79_valid_prod_d79", "h256_79_adv_prod_d79", "tags-79-h256-turbo"),
+        (d85_opt, "h256_85_valid_prod_d85", "h256_85_adv_prod_d85", "tags-85-h256"),
+        (d87_opt, "h256_87_valid_prod_d87", "h256_87_adv_prod_d87", "tags-87-h256"),
+    ]:
+        if opt is not None:
+            vc = rep["by_category"].get(vcat, {}).get("valid", 0)
+            ac = rep["by_category"].get(acat, {}).get("adversarial", 0)
+            if vc < 1 or ac < 1:
+                raise AssertionError(
+                    f"expected >= 1 valid and >= 1 adv for prod {lbl} fixture, "
+                    f"got valid={vc}, adv={ac}"
+                )
 
-    print("\n=== Combined Summary (tags-79-h256-turbo + tags-87-h256) ===")
+    print("\n=== Combined Summary (tags-79-h256-turbo + tags-85-h256 + tags-87-h256) ===")
+    for lbl in ["tags-79-h256-turbo", "tags-85-h256", "tags-87-h256"]:
+        v, a = counts[lbl]
+        print(f"{lbl:20s}: total={v + a:5d} (valid={v:3d}, adversarial={a:5d})")
     print(
-        f"tags-79-h256-turbo: total={c79_valid + c79_adv} (valid={c79_valid}, adversarial={c79_adv})"
-    )
-    print(
-        f"tags-87-h256:       total={c87_valid + c87_adv} (valid={c87_valid}, adversarial={c87_adv})"
-    )
-    print(
-        f"Grand total:        {rep['total']} cases "
+        f"{'Grand total':20s}: {rep['total']:5d} cases "
         f"(valid={rep['valid']}, adversarial={rep['adversarial']}, "
         f"disagreements={len(rep['disagreements'])})"
     )

@@ -1,41 +1,28 @@
 /-
-Exact templates for src/tags_h256.rs. The byte arrays below are fixtures
-extracted from Rust. The independent Lean emitter shares the star-gate geometry
-with Tag87Bytecode. No script bytes are rewritten in place.
+Practical Quantum Safe Bitcoin: Lean 4 formalization.
+
+Exact byte-for-byte templates, consensus op-count (`201 ≤ 201`), script-size (`3,345 B ≤ 3,600 B`),
+zero-160-bit-hash (`OP_SHA1` / `OP_RIPEMD160` / `OP_HASH160` exclusion on instruction boundaries),
+and Dual-52 (`D_6 = 244 B / D_9 = 180 B`, `% 64 = 52`) certificates for `src/tags_h256.rs`
+(`N = 91, g = 4, H = 9, m = 5`, `v0.5.0`):
+
+* `tags-79-h256-turbo` (`W1a`, `D = [58, 59×5, 58, 59×2]`)
+* `tags-85-h256` (`W2-Opt9`, `D = [58, 59×5, 58, 59, 58]`)
+* `tags-87-h256` (`W1a`, `D = [58, 59×5, 58, 59, 58]`)
+* Test-length `W1a` and `W2-Opt9` (`D = [58, 59×8]`).
 -/
 module
 
-public import PQSB.Script.Tag87Bytecode
-public import ScriptConformance.Hash
--- Kernel reduction of the conformance hasher needs the bodies of its loops and byte operations.
-import all ScriptConformance.Hash
-import all ScriptConformance.Hex
-import all Init.Data.Range.Basic
-import all Init.Data.Array.Basic
-import all Init.Data.ByteArray.Basic
+public import PQSB.Script.TagH256Bytecode
 
 @[expose] public section
 
-namespace PQSB.Script
-
-/-- Production `tags-87-h256` window profile `[58, 59, 59, 59, 59, 59, 58, 59, 58]`
-(balanced `3×58` at gates 0, 6, 8: lifts unconditional all-18-key security to `86.8436 b` while
-preserving exact Dual-52 `D_6 = 244 B / D_9 = 180 B` and zero RIPEMD-160). -/
-def tag87H256D : Fin 9 → ℕ := fun i =>
-  match i.val with
-  | 0 | 6 | 8 => 58
-  | _ => 59
-
-end PQSB.Script
-
 namespace PQSB.Script.TagsH256Certificates
 
-/-! A successful audit entails a successful parse. Only instruction boundaries
-are inspected. A clean suffix state permits sound composition of op counts even
-when the next fragment starts with CHECKMULTISIG. -/
+/-! ### Instruction-boundary opcode audit (zero `OP_SHA1`, `OP_RIPEMD160`, `OP_HASH160`) -/
 
 def cleanItem (i : ScriptItem) : Bool :=
-  i.opcode != OP_HASH160 && i.opcode != OP_RIPEMD160
+  i.opcode != OP_HASH160 && i.opcode != OP_RIPEMD160 && i.opcode != OP_SHA1
 
 def audit (s : ByteArray) : Option (ℕ × Bool × Option ℕ) :=
   (parseScript s).map fun xs => (countOpsItemsAux xs none, xs.all cleanItem, lastSmallAfter xs none)
@@ -44,14 +31,18 @@ abbrev Certified (s : ByteArray) (n : ℕ) : Prop := audit s = some (n, true, no
 
 theorem Certified.spec {s : ByteArray} {n : ℕ} (h : Certified s n) :
     countOpsScript s = some n ∧
-    ∃ xs, parseScript s = some xs ∧ ∀ i ∈ xs, i.opcode ≠ OP_HASH160 ∧ i.opcode ≠ OP_RIPEMD160 := by
+    ∃ xs, parseScript s = some xs ∧
+      ∀ i ∈ xs, i.opcode ≠ OP_HASH160 ∧ i.opcode ≠ OP_RIPEMD160 ∧ i.opcode ≠ OP_SHA1 := by
   unfold Certified audit at h
   cases hp : parseScript s with
   | none => simp [hp] at h
   | some xs =>
     simp only [hp, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
     refine ⟨by simp [countOpsScript, hp, h.1], xs, rfl, ?_⟩
-    simpa [List.all_eq_true, cleanItem] using h.2.1
+    intro i hi
+    have hci : cleanItem i = true := List.all_eq_true.mp h.2.1 i hi
+    simp only [cleanItem, Bool.and_eq_true, bne_iff_ne] at hci
+    exact ⟨hci.1.1, hci.1.2, hci.2⟩
 
 theorem Certified.append {a b : ByteArray} {m n : ℕ}
     (ha : Certified a m) (hb : Certified b n) : Certified (a ++ b) (m + n) := by
@@ -70,7 +61,8 @@ theorem Certified.append {a b : ByteArray} {m n : ℕ}
 
 theorem certifiedPush {b : ByteArray} (h : b.size ≤ MAX_PUSH) : Certified (encodePush b) 0 := by
   obtain ⟨op, hop, hp⟩ := parseScript_encodePush h
-  have clean : ∀ x : UInt8, x ≤ 0x4e → (x != OP_HASH160 && x != OP_RIPEMD160) = true := by decide
+  have clean : ∀ x : UInt8, x ≤ 0x4e →
+      (x != OP_HASH160 && x != OP_RIPEMD160 && x != OP_SHA1) = true := by decide
   unfold Certified audit
   rw [hp, Option.map_some]
   simp only [countOpsItemsAux, lastSmallAfter, List.all_cons, List.all_nil, cleanItem,
@@ -90,9 +82,7 @@ theorem certifiedOwner {pub : ByteArray} (h : pub.size = 33) :
   (certifiedPush (b := pub) (by rw [h]; decide)).append
     (show Certified (ByteArray.mk #[OP_CHECKSIGVERIFY]) 1 by decide +kernel)
 
-/-! The first pool height is parameterized (`N = 84` for `tags-79-h256-turbo` and
-`tags-87-h256`). Each pick depth is the current pool height plus a fixed offset
-from the symbolic witness layout. -/
+/-! ### Independent parameterized `pick9` / `body9` emitter (`N = 91`, `W1a` & `W2-Opt9`) -/
 
 def roll (d : ℕ) : ByteArray := encodeSmallInt d ++ ByteArray.mk #[OP_ROLL]
 
@@ -102,90 +92,208 @@ def opening (d : ℕ) : ByteArray :=
 def tag (d : ℕ) : ByteArray :=
   ByteArray.mk #[OP_ROLL] ++ roll d ++ ByteArray.mk #[OP_SHA256, OP_EQUALVERIFY]
 
-def pick9 (n : ℕ) : ByteArray :=
-  concatBytes [
-    roll n, roll (n+1), ByteArray.mk #[OP_2DUP], opening (n+41), opening (n+38),
-    ByteArray.mk #[OP_SUB, OP_ABS],
-    roll (n-1), roll n, roll (n+1), ByteArray.mk #[OP_3DUP],
-    opening (n+42), opening (n+39), opening (n+36), ByteArray.mk #[OP_SUB, OP_ABS], tag (n+6),
-    roll (n-4), roll (n-3), roll (n-2), ByteArray.mk #[OP_3DUP],
-    opening (n+41), opening (n+37), opening (n+32), tag (n+1), ByteArray.mk #[OP_SUB, OP_ABS],
-    roll (n-7), opening (n+33), tag (n-4), tag (n-6), tag (n-8)]
+def pick9 (sched : PQSB.TagH256Schedule) (n : ℕ) : ByteArray :=
+  match sched with
+  | .w1a =>
+    concatBytes [
+      roll n, roll (n + 1), ByteArray.mk #[OP_2DUP], opening (n + 40), opening (n + 37),
+      ByteArray.mk #[OP_SUB, OP_ABS],
+      roll (n - 1), roll n, roll (n + 1), ByteArray.mk #[OP_3DUP],
+      opening (n + 41), opening (n + 38), opening (n + 35), tag (n + 7),
+      ByteArray.mk #[OP_SUB, OP_ABS],
+      roll (n - 4), roll (n - 3), roll (n - 2), ByteArray.mk #[OP_3DUP],
+      opening (n + 40), opening (n + 36), opening (n + 31),
+      ByteArray.mk #[OP_SUB, OP_SUB], tag (n - 1),
+      roll (n - 8), opening (n + 31), tag (n - 5), tag (n - 7)]
+  | .w2Opt9 =>
+    concatBytes [
+      roll n, opening (n + 37),
+      roll (n - 1), roll n, ByteArray.mk #[OP_2DUP], opening (n + 39), opening (n + 36),
+      ByteArray.mk #[OP_SUB, OP_ABS],
+      roll (n - 2), roll (n - 1), roll n, ByteArray.mk #[OP_3DUP],
+      opening (n + 40), opening (n + 37), opening (n + 34), tag (n + 5),
+      ByteArray.mk #[OP_SUB, OP_ABS],
+      roll (n - 5), roll (n - 4), ByteArray.mk #[OP_2DUP], opening (n + 37), opening (n + 33),
+      ByteArray.mk #[OP_SUB, OP_ABS],
+      roll (n - 6), opening (n + 34), tag (n - 3), tag (n - 5), tag (n - 7)]
 
 /-- Rust emits the odd DROP *before* any 2DROPs. -/
 def drops (n : ℕ) : ByteArray :=
   ByteArray.mk (Array.replicate (n % 2) OP_DROP ++ Array.replicate (n / 2) OP_2DROP)
 
-/-- From the first star through the hub. -/
+/-- From the first star gate through the hub. -/
 def nineStars (d : Fin 9 → ℕ) : ByteArray :=
-  starGate (tag87GateSigmaFirst d 0) (tag87GateDepthSigma d 0)
-      (tag87GateDepthT d 0) (tag87GateDepthA d 0) ++
-    ByteArray.mk #[OP_CODESEPARATOR] ++ tag87GatesFrom d 1 ++ tag87HubBody
+  starGate (tagH256GateSigmaFirst d 0) (tagH256GateDepthSigma d 0)
+      (tagH256GateDepthT d 0) (tagH256GateDepthA d 0) ++
+    ByteArray.mk #[OP_CODESEPARATOR] ++ tagH256GatesFrom d 1 ++ tagH256HubBody
 
-def body9 (n : ℕ) (d : Fin 9 → ℕ) : ByteArray :=
-  pick9 n ++ drops (n - 14 - tag87GatePool d 0) ++ nineStars d
+def body9 (sched : PQSB.TagH256Schedule) (n : ℕ) (d : Fin 9 → ℕ) : ByteArray :=
+  pick9 sched n ++ drops (n - 13 - tagH256GatePool d 0) ++ nineStars d
 
-/-! Production and test vectors from `tags_h256::build_script`,
-excluding owner, reverse-order pushes, and final truthy push. -/
+theorem tagH256PickPhase_eq_pick9 (sched : PQSB.TagH256Schedule) :
+    tagH256PickPhase sched = pick9 sched 91 := by
+  cases sched <;> decide +kernel
 
+/-! ### Exact 289-byte body fixtures (copied verbatim from `src/proven.rs`) -/
+
+/-- Exact 289-byte constant body of `tags-87-h256` (`W1a`, `N = 91`, `D = [58, 59×5, 58, 59, 58]`,
+SHA-256 `bfbfd78c11e7979dd07869e22f4768e6ca21ff01de5112dd18577962cf012ac2`). -/
 def tags87H256BodyExpected : ByteArray := ByteArray.mk #[
-  0x01, 0x54, 0x7a, 0x01, 0x55, 0x7a, 0x6e, 0x7a, 0x01, 0x7d, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7a,
-  0x79, 0xaa, 0x88, 0x94, 0x90, 0x01, 0x53, 0x7a, 0x01, 0x54, 0x7a, 0x01, 0x55, 0x7a, 0x6f, 0x7a,
-  0x01, 0x7e, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7b, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x78, 0x79, 0xaa,
-  0x88, 0x94, 0x90, 0x7a, 0x01, 0x5a, 0x7a, 0xa8, 0x88, 0x01, 0x50, 0x7a, 0x01, 0x51, 0x7a, 0x01,
-  0x52, 0x7a, 0x6f, 0x7a, 0x01, 0x7d, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x79, 0x79, 0xaa, 0x88, 0x7a,
-  0x01, 0x74, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x55, 0x7a, 0xa8, 0x88, 0x94, 0x90, 0x01, 0x4d, 0x7a,
-  0x7a, 0x01, 0x75, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x50, 0x7a, 0xa8, 0x88, 0x7a, 0x01, 0x4e, 0x7a,
-  0xa8, 0x88, 0x7a, 0x01, 0x4c, 0x7a, 0xa8, 0x88, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d,
-  0x6d, 0x6d, 0x6d, 0x01, 0x48, 0x79, 0x82, 0x79, 0xad, 0x01, 0x49, 0x79, 0x01, 0x39, 0x79, 0xad,
-  0xab, 0x01, 0x47, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x38, 0x79, 0xad, 0xab, 0x6d,
-  0x01, 0x49, 0x79, 0x01, 0x45, 0x79, 0x82, 0x79, 0xad, 0x01, 0x35, 0x79, 0xad, 0xab, 0x01, 0x43,
-  0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x34, 0x79, 0xad, 0xab, 0x6d, 0x01, 0x49, 0x79,
-  0x01, 0x41, 0x79, 0x82, 0x79, 0xad, 0x01, 0x31, 0x79, 0xad, 0xab, 0x01, 0x3f, 0x79, 0x82, 0x79,
-  0xad, 0x01, 0x4a, 0x79, 0x01, 0x30, 0x79, 0xad, 0xab, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d,
-  0x6d, 0x6d, 0x6d, 0x01, 0x39, 0x79, 0x01, 0x2b, 0x79, 0x82, 0x79, 0xad, 0x01, 0x1b, 0x79, 0xad,
-  0xab, 0x01, 0x29, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1a, 0x79, 0xad, 0xab, 0x6d,
-  0x6d, 0x01, 0x39, 0x79, 0x01, 0x25, 0x79, 0x82, 0x79, 0xad, 0x01, 0x15, 0x79, 0xad, 0x6d, 0x6d,
-  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0xab, 0x5f, 0xaf, 0xad, 0xad, 0xad
+  0x01, 0x5b, 0x7a, 0x01, 0x5c, 0x7a, 0x6e, 0x7a, 0x02, 0x83, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x02,
+  0x80, 0x00, 0x79, 0xaa, 0x88, 0x94, 0x90, 0x01, 0x5a, 0x7a, 0x01, 0x5b, 0x7a, 0x01, 0x5c, 0x7a,
+  0x6f, 0x7a, 0x02, 0x84, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x02, 0x81, 0x00, 0x79, 0xaa, 0x88, 0x7a,
+  0x01, 0x7e, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x62, 0x7a, 0xa8, 0x88, 0x94, 0x90, 0x01, 0x57, 0x7a,
+  0x01, 0x58, 0x7a, 0x01, 0x59, 0x7a, 0x6f, 0x7a, 0x02, 0x83, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x01,
+  0x7f, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7a, 0x79, 0xaa, 0x88, 0x94, 0x94, 0x7a, 0x01, 0x5a, 0x7a,
+  0xa8, 0x88, 0x01, 0x53, 0x7a, 0x7a, 0x01, 0x7a, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x56, 0x7a, 0xa8,
+  0x88, 0x7a, 0x01, 0x54, 0x7a, 0xa8, 0x88, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x01, 0x48, 0x79, 0x82, 0x79, 0xad, 0x01, 0x49, 0x79, 0x01,
+  0x39, 0x79, 0xad, 0xab, 0x01, 0x47, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x38, 0x79,
+  0xad, 0xab, 0x6d, 0x01, 0x49, 0x79, 0x01, 0x45, 0x79, 0x82, 0x79, 0xad, 0x01, 0x35, 0x79, 0xad,
+  0xab, 0x01, 0x43, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x34, 0x79, 0xad, 0xab, 0x6d,
+  0x01, 0x49, 0x79, 0x01, 0x41, 0x79, 0x82, 0x79, 0xad, 0x01, 0x31, 0x79, 0xad, 0xab, 0x01, 0x3f,
+  0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x30, 0x79, 0xad, 0xab, 0x6d, 0x6d, 0x6d, 0x6d,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x01, 0x39, 0x79, 0x01, 0x2b, 0x79, 0x82, 0x79, 0xad, 0x01,
+  0x1b, 0x79, 0xad, 0xab, 0x01, 0x29, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1a, 0x79,
+  0xad, 0xab, 0x6d, 0x6d, 0x01, 0x39, 0x79, 0x01, 0x25, 0x79, 0x82, 0x79, 0xad, 0x01, 0x15, 0x79,
+  0xad, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0xab, 0x5f, 0xaf, 0xad, 0xad,
+  0xad
 ]
 
-theorem tags87H256Body_eq : body9 84 tag87H256D = tags87H256BodyExpected := by decide +kernel
+/-- Exact 289-byte constant body of `tags-85-h256` (`W2-Opt9`, `N = 91`,
+`D = [58, 59×5, 58, 59, 58]`,
+SHA-256 `853a2eedad3e63b58014584517283d95c9896c2b14306c5fe88b0f422ba84236`). -/
+def tags85H256BodyExpected : ByteArray := ByteArray.mk #[
+  0x01, 0x5b, 0x7a, 0x7a, 0x02, 0x80, 0x00, 0x79, 0xaa, 0x88, 0x01, 0x5a, 0x7a, 0x01, 0x5b, 0x7a,
+  0x6e, 0x7a, 0x02, 0x82, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7f, 0x79, 0xaa, 0x88, 0x94, 0x90,
+  0x01, 0x59, 0x7a, 0x01, 0x5a, 0x7a, 0x01, 0x5b, 0x7a, 0x6f, 0x7a, 0x02, 0x83, 0x00, 0x79, 0xaa,
+  0x88, 0x7a, 0x02, 0x80, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7d, 0x79, 0xaa, 0x88, 0x7a, 0x01,
+  0x60, 0x7a, 0xa8, 0x88, 0x94, 0x90, 0x01, 0x56, 0x7a, 0x01, 0x57, 0x7a, 0x6e, 0x7a, 0x02, 0x80,
+  0x00, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7c, 0x79, 0xaa, 0x88, 0x94, 0x90, 0x01, 0x55, 0x7a, 0x7a,
+  0x01, 0x7d, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x58, 0x7a, 0xa8, 0x88, 0x7a, 0x01, 0x56, 0x7a, 0xa8,
+  0x88, 0x7a, 0x01, 0x54, 0x7a, 0xa8, 0x88, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x01, 0x48, 0x79, 0x82, 0x79, 0xad, 0x01, 0x49, 0x79, 0x01,
+  0x39, 0x79, 0xad, 0xab, 0x01, 0x47, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x38, 0x79,
+  0xad, 0xab, 0x6d, 0x01, 0x49, 0x79, 0x01, 0x45, 0x79, 0x82, 0x79, 0xad, 0x01, 0x35, 0x79, 0xad,
+  0xab, 0x01, 0x43, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x34, 0x79, 0xad, 0xab, 0x6d,
+  0x01, 0x49, 0x79, 0x01, 0x41, 0x79, 0x82, 0x79, 0xad, 0x01, 0x31, 0x79, 0xad, 0xab, 0x01, 0x3f,
+  0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x30, 0x79, 0xad, 0xab, 0x6d, 0x6d, 0x6d, 0x6d,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x01, 0x39, 0x79, 0x01, 0x2b, 0x79, 0x82, 0x79, 0xad, 0x01,
+  0x1b, 0x79, 0xad, 0xab, 0x01, 0x29, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1a, 0x79,
+  0xad, 0xab, 0x6d, 0x6d, 0x01, 0x39, 0x79, 0x01, 0x25, 0x79, 0x82, 0x79, 0xad, 0x01, 0x15, 0x79,
+  0xad, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0xab, 0x5f, 0xaf, 0xad, 0xad,
+  0xad
+]
+
+/-- Exact 289-byte constant body of test-length `W1a` (`tags-87-h256`, `D = [58, 59×8]`,
+SHA-256 `bd8ee6e48a950ced4e1db840e5fb1af0215b44e9e1aa2f7fe6ba23b764031082`). -/
+def tags87H256TestBodyExpected : ByteArray := ByteArray.mk #[
+  0x01, 0x5b, 0x7a, 0x01, 0x5c, 0x7a, 0x6e, 0x7a, 0x02, 0x83, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x02,
+  0x80, 0x00, 0x79, 0xaa, 0x88, 0x94, 0x90, 0x01, 0x5a, 0x7a, 0x01, 0x5b, 0x7a, 0x01, 0x5c, 0x7a,
+  0x6f, 0x7a, 0x02, 0x84, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x02, 0x81, 0x00, 0x79, 0xaa, 0x88, 0x7a,
+  0x01, 0x7e, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x62, 0x7a, 0xa8, 0x88, 0x94, 0x90, 0x01, 0x57, 0x7a,
+  0x01, 0x58, 0x7a, 0x01, 0x59, 0x7a, 0x6f, 0x7a, 0x02, 0x83, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x01,
+  0x7f, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7a, 0x79, 0xaa, 0x88, 0x94, 0x94, 0x7a, 0x01, 0x5a, 0x7a,
+  0xa8, 0x88, 0x01, 0x53, 0x7a, 0x7a, 0x01, 0x7a, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x56, 0x7a, 0xa8,
+  0x88, 0x7a, 0x01, 0x54, 0x7a, 0xa8, 0x88, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x01, 0x48, 0x79, 0x82, 0x79, 0xad, 0x01, 0x49, 0x79, 0x01,
+  0x39, 0x79, 0xad, 0xab, 0x01, 0x47, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x38, 0x79,
+  0xad, 0xab, 0x6d, 0x01, 0x49, 0x79, 0x01, 0x45, 0x79, 0x82, 0x79, 0xad, 0x01, 0x35, 0x79, 0xad,
+  0xab, 0x01, 0x43, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x34, 0x79, 0xad, 0xab, 0x6d,
+  0x01, 0x49, 0x79, 0x01, 0x41, 0x79, 0x82, 0x79, 0xad, 0x01, 0x31, 0x79, 0xad, 0xab, 0x01, 0x3f,
+  0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x30, 0x79, 0xad, 0xab, 0x6d, 0x6d, 0x6d, 0x6d,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x01, 0x2c, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1d,
+  0x79, 0xad, 0xab, 0x6d, 0x01, 0x29, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1a, 0x79,
+  0xad, 0xab, 0x6d, 0x01, 0x26, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x17, 0x79, 0xad,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0xab, 0x5f, 0xaf, 0xad, 0xad,
+  0xad
+]
+
+/-- Exact 289-byte constant body of test-length `W2-Opt9` (`tags-85-h256`, `D = [58, 59×8]`,
+SHA-256 `5741406666f94e453751bca2d95134b19ef21f643ce2e0a851cc16bd3a245a04`). -/
+def tags85H256TestBodyExpected : ByteArray := ByteArray.mk #[
+  0x01, 0x5b, 0x7a, 0x7a, 0x02, 0x80, 0x00, 0x79, 0xaa, 0x88, 0x01, 0x5a, 0x7a, 0x01, 0x5b, 0x7a,
+  0x6e, 0x7a, 0x02, 0x82, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7f, 0x79, 0xaa, 0x88, 0x94, 0x90,
+  0x01, 0x59, 0x7a, 0x01, 0x5a, 0x7a, 0x01, 0x5b, 0x7a, 0x6f, 0x7a, 0x02, 0x83, 0x00, 0x79, 0xaa,
+  0x88, 0x7a, 0x02, 0x80, 0x00, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7d, 0x79, 0xaa, 0x88, 0x7a, 0x01,
+  0x60, 0x7a, 0xa8, 0x88, 0x94, 0x90, 0x01, 0x56, 0x7a, 0x01, 0x57, 0x7a, 0x6e, 0x7a, 0x02, 0x80,
+  0x00, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7c, 0x79, 0xaa, 0x88, 0x94, 0x90, 0x01, 0x55, 0x7a, 0x7a,
+  0x01, 0x7d, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x58, 0x7a, 0xa8, 0x88, 0x7a, 0x01, 0x56, 0x7a, 0xa8,
+  0x88, 0x7a, 0x01, 0x54, 0x7a, 0xa8, 0x88, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x01, 0x48, 0x79, 0x82, 0x79, 0xad, 0x01, 0x49, 0x79, 0x01,
+  0x39, 0x79, 0xad, 0xab, 0x01, 0x47, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x38, 0x79,
+  0xad, 0xab, 0x6d, 0x01, 0x49, 0x79, 0x01, 0x45, 0x79, 0x82, 0x79, 0xad, 0x01, 0x35, 0x79, 0xad,
+  0xab, 0x01, 0x43, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x34, 0x79, 0xad, 0xab, 0x6d,
+  0x01, 0x49, 0x79, 0x01, 0x41, 0x79, 0x82, 0x79, 0xad, 0x01, 0x31, 0x79, 0xad, 0xab, 0x01, 0x3f,
+  0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x30, 0x79, 0xad, 0xab, 0x6d, 0x6d, 0x6d, 0x6d,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x01, 0x2c, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1d,
+  0x79, 0xad, 0xab, 0x6d, 0x01, 0x29, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1a, 0x79,
+  0xad, 0xab, 0x6d, 0x01, 0x26, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x17, 0x79, 0xad,
+  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0xab, 0x5f, 0xaf, 0xad, 0xad,
+  0xad
+]
+
+theorem tags79H256TurboBody_eq :
+    body9 .w1a 91 tag79TurboD = tags79H256TurboBodyExpected := by decide +kernel
+
+theorem tags79H256TurboBody_audit :
+    (body9 .w1a 91 tag79TurboD).size = 289 ∧ Certified (body9 .w1a 91 tag79TurboD) 200 := by
+  rw [tags79H256TurboBody_eq]; decide +kernel
+
+theorem tags87H256Body_eq :
+    body9 .w1a 91 tag87H256D = tags87H256BodyExpected := by decide +kernel
 
 theorem tags87H256Body_audit :
-    (body9 84 tag87H256D).size = 286 ∧ Certified (body9 84 tag87H256D) 200 := by
-  rw [tags87H256Body_eq]
-  decide +kernel
+    (body9 .w1a 91 tag87H256D).size = 289 ∧ Certified (body9 .w1a 91 tag87H256D) 200 := by
+  rw [tags87H256Body_eq]; decide +kernel
 
-def tags87H256TestBodyExpected : ByteArray := ByteArray.mk #[
-  0x01, 0x54, 0x7a, 0x01, 0x55, 0x7a, 0x6e, 0x7a, 0x01, 0x7d, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7a,
-  0x79, 0xaa, 0x88, 0x94, 0x90, 0x01, 0x53, 0x7a, 0x01, 0x54, 0x7a, 0x01, 0x55, 0x7a, 0x6f, 0x7a,
-  0x01, 0x7e, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x7b, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x78, 0x79, 0xaa,
-  0x88, 0x94, 0x90, 0x7a, 0x01, 0x5a, 0x7a, 0xa8, 0x88, 0x01, 0x50, 0x7a, 0x01, 0x51, 0x7a, 0x01,
-  0x52, 0x7a, 0x6f, 0x7a, 0x01, 0x7d, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x79, 0x79, 0xaa, 0x88, 0x7a,
-  0x01, 0x74, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x55, 0x7a, 0xa8, 0x88, 0x94, 0x90, 0x01, 0x4d, 0x7a,
-  0x7a, 0x01, 0x75, 0x79, 0xaa, 0x88, 0x7a, 0x01, 0x50, 0x7a, 0xa8, 0x88, 0x7a, 0x01, 0x4e, 0x7a,
-  0xa8, 0x88, 0x7a, 0x01, 0x4c, 0x7a, 0xa8, 0x88, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d,
-  0x6d, 0x6d, 0x6d, 0x01, 0x48, 0x79, 0x82, 0x79, 0xad, 0x01, 0x49, 0x79, 0x01, 0x39, 0x79, 0xad,
-  0xab, 0x01, 0x47, 0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x38, 0x79, 0xad, 0xab, 0x6d,
-  0x01, 0x49, 0x79, 0x01, 0x45, 0x79, 0x82, 0x79, 0xad, 0x01, 0x35, 0x79, 0xad, 0xab, 0x01, 0x43,
-  0x79, 0x82, 0x79, 0xad, 0x01, 0x4a, 0x79, 0x01, 0x34, 0x79, 0xad, 0xab, 0x6d, 0x01, 0x49, 0x79,
-  0x01, 0x41, 0x79, 0x82, 0x79, 0xad, 0x01, 0x31, 0x79, 0xad, 0xab, 0x01, 0x3f, 0x79, 0x82, 0x79,
-  0xad, 0x01, 0x4a, 0x79, 0x01, 0x30, 0x79, 0xad, 0xab, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d,
-  0x6d, 0x6d, 0x01, 0x2c, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1d, 0x79, 0xad, 0xab,
-  0x6d, 0x01, 0x29, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x1a, 0x79, 0xad, 0xab, 0x6d,
-  0x01, 0x26, 0x79, 0x82, 0x79, 0xad, 0x01, 0x3b, 0x79, 0x01, 0x17, 0x79, 0xad, 0x6d, 0x6d, 0x6d,
-  0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0x6d, 0xab, 0x5f, 0xaf, 0xad, 0xad, 0xad
-]
+theorem tags85H256Body_eq :
+    body9 .w2Opt9 91 tag85H256D = tags85H256BodyExpected := by decide +kernel
 
-theorem tags87H256TestBody_eq : body9 84 tag87DTest = tags87H256TestBodyExpected := by decide +kernel
+theorem tags85H256Body_audit :
+    (body9 .w2Opt9 91 tag85H256D).size = 289 ∧ Certified (body9 .w2Opt9 91 tag85H256D) 200 := by
+  rw [tags85H256Body_eq]; decide +kernel
+
+theorem tags87H256TestBody_eq :
+    body9 .w1a 91 tagH256DTest = tags87H256TestBodyExpected := by decide +kernel
 
 theorem tags87H256TestBody_audit :
-    (body9 84 tag87DTest).size = 286 ∧ Certified (body9 84 tag87DTest) 200 := by
-  rw [tags87H256TestBody_eq]
-  decide +kernel
+    (body9 .w1a 91 tagH256DTest).size = 289 ∧ Certified (body9 .w1a 91 tagH256DTest) 200 := by
+  rw [tags87H256TestBody_eq]; decide +kernel
 
-/-! Full templates. Pad is the final payload after the seed hash and truthiness
-adjustment, exactly as in the older certificate interfaces. -/
+theorem tags85H256TestBody_eq :
+    body9 .w2Opt9 91 tagH256DTest = tags85H256TestBodyExpected := by decide +kernel
+
+theorem tags85H256TestBody_audit :
+    (body9 .w2Opt9 91 tagH256DTest).size = 289 ∧ Certified (body9 .w2Opt9 91 tagH256DTest) 200 := by
+  rw [tags85H256TestBody_eq]; decide +kernel
+
+/-! ### Exact agreement between `tagH256Body` and `body9` -/
+
+theorem tagH256Body_d79_eq_body9 :
+    tagH256Body .w1a tag79TurboD = body9 .w1a 91 tag79TurboD := by decide +kernel
+
+theorem tagH256Body_d85_eq_body9 :
+    tagH256Body .w2Opt9 tag85H256D = body9 .w2Opt9 91 tag85H256D := by decide +kernel
+
+theorem tagH256Body_d85_eq_expected :
+    tagH256Body .w2Opt9 tag85H256D = tags85H256BodyExpected := by
+  rw [tagH256Body_d85_eq_body9, tags85H256Body_eq]
+
+theorem tagH256Body_d87_eq_body9 :
+    tagH256Body .w1a tag87H256D = body9 .w1a 91 tag87H256D := by decide +kernel
+
+theorem tagH256Body_d87_eq_expected :
+    tagH256Body .w1a tag87H256D = tags87H256BodyExpected := by
+  rw [tagH256Body_d87_eq_body9, tags87H256Body_eq]
+
+theorem tagH256Body_d87Test_eq_expected :
+    tagH256Body .w1a tagH256DTest = tags87H256TestBodyExpected := by decide +kernel
+
+theorem tagH256Body_d85Test_eq_expected :
+    tagH256Body .w2Opt9 tagH256DTest = tags85H256TestBodyExpected := by decide +kernel
+
+/-! ### Full script certificates (`3,345 B ≤ 3,600 B`, `201 ≤ 201` ops) -/
 
 def script {N : ℕ} (cs : Fin N → ByteArray) (pub body pad : ByteArray) : ByteArray :=
   starOwnerPrefix pub ++ segwitPushComs cs ++ body ++ encodePush pad
@@ -229,7 +337,8 @@ theorem certifiedPool {N : ℕ} {cs : Fin N → ByteArray} (hc : ∀ j, (cs j).s
   obtain ⟨j, -, rfl⟩ := List.mem_map.mp hx
   rw [hc]; decide
 
-theorem script_certificate {N bytes ops : ℕ} {cs : Fin N → ByteArray} {pub body expected pad : ByteArray}
+theorem script_certificate {N bytes ops : ℕ} {cs : Fin N → ByteArray}
+    {pub body expected pad : ByteArray}
     (hc : ∀ j, (cs j).size = 32) (hp : pub.size = 33) (hpad : 0 < pad.size ∧ pad.size ≤ 75)
     (he : body = expected) (ha : body.size = bytes ∧ Certified body ops) :
     (script cs pub body pad).data.toList = wire cs pub expected pad ∧
@@ -255,27 +364,53 @@ theorem script_certificate {N bytes ops : ℕ} {cs : Fin N → ByteArray} {pub b
   · unfold script
     simp only [ByteArray.size_append, starOwnerPrefix_size hp, poolSize hc, ha.1, padLen]
 
-theorem tags87H256_script (test : Bool) {cs : Fin 84 → ByteArray} {pub pad : ByteArray}
+theorem tags79H256Turbo_script {cs : Fin 91 → ByteArray} {pub pad : ByteArray}
     (hc : ∀ j, (cs j).size = 32) (hp : pub.size = 33) (ht : pad.size = 17) :
-    let b := body9 84 (if test then tag87DTest else tag87H256D)
+    let b := body9 .w1a 91 tag79TurboD
+    (script cs pub b pad).data.toList = wire cs pub tags79H256TurboBodyExpected pad ∧
+      (script cs pub b pad).size = 3345 ∧ Certified (script cs pub b pad) 201 := by
+  have hpad : 0 < pad.size ∧ pad.size ≤ 75 := by omega
+  simpa only [ht, Nat.reduceAdd, Nat.reduceMul] using
+    script_certificate hc hp hpad tags79H256TurboBody_eq tags79H256TurboBody_audit
+
+theorem tags87H256_script (test : Bool) {cs : Fin 91 → ByteArray} {pub pad : ByteArray}
+    (hc : ∀ j, (cs j).size = 32) (hp : pub.size = 33) (ht : pad.size = 17) :
+    let b := body9 .w1a 91 (if test then tagH256DTest else tag87H256D)
     let expected := if test then tags87H256TestBodyExpected else tags87H256BodyExpected
     (script cs pub b pad).data.toList = wire cs pub expected pad ∧
-      (script cs pub b pad).size = 3111 ∧ Certified (script cs pub b pad) 201 := by
+      (script cs pub b pad).size = 3345 ∧ Certified (script cs pub b pad) 201 := by
   have hpad : 0 < pad.size ∧ pad.size ≤ 75 := by omega
   cases test
-  · simpa only [ht, Bool.false_eq_true, ↓reduceIte, Nat.reduceAdd, Nat.reduceMul] using script_certificate hc hp hpad tags87H256Body_eq tags87H256Body_audit
-  · simpa only [ht, Bool.false_eq_true, ↓reduceIte, Nat.reduceAdd, Nat.reduceMul] using script_certificate hc hp hpad tags87H256TestBody_eq tags87H256TestBody_audit
+  · simpa only [ht, Bool.false_eq_true, ↓reduceIte, Nat.reduceAdd, Nat.reduceMul] using
+      script_certificate hc hp hpad tags87H256Body_eq tags87H256Body_audit
+  · simpa only [ht, ↓reduceIte, Nat.reduceAdd, Nat.reduceMul] using
+      script_certificate hc hp hpad tags87H256TestBody_eq tags87H256TestBody_audit
 
-/-! Opcode exclusion also holds outside the fixed certificate layouts.
-Custom windows are bytes. No size, valid depth, or budget conclusion is
-inferred for a custom layout. -/
+theorem tags85H256_script (test : Bool) {cs : Fin 91 → ByteArray} {pub pad : ByteArray}
+    (hc : ∀ j, (cs j).size = 32) (hp : pub.size = 33) (ht : pad.size = 17) :
+    let b := body9 .w2Opt9 91 (if test then tagH256DTest else tag85H256D)
+    let expected := if test then tags85H256TestBodyExpected else tags85H256BodyExpected
+    (script cs pub b pad).data.toList = wire cs pub expected pad ∧
+      (script cs pub b pad).size = 3345 ∧ Certified (script cs pub b pad) 201 := by
+  have hpad : 0 < pad.size ∧ pad.size ≤ 75 := by omega
+  cases test
+  · simpa only [ht, Bool.false_eq_true, ↓reduceIte, Nat.reduceAdd, Nat.reduceMul] using
+      script_certificate hc hp hpad tags85H256Body_eq tags85H256Body_audit
+  · simpa only [ht, ↓reduceIte, Nat.reduceAdd, Nat.reduceMul] using
+      script_certificate hc hp hpad tags85H256TestBody_eq tags85H256TestBody_audit
+
+/-! ### General zero-RIPEMD-160 / zero-SHA-1 / zero-HASH160 opcode exclusion -/
 
 abbrev NoRipemd (s : ByteArray) : Prop :=
   (parseScript s).map (fun xs => xs.all cleanItem) = some true
 
 theorem Certified.noRipemd {s : ByteArray} {n : ℕ} (h : Certified s n) : NoRipemd s := by
   obtain ⟨xs, hp, hall⟩ := h.spec.2
-  simpa [NoRipemd, hp, List.all_eq_true, cleanItem] using hall
+  unfold NoRipemd
+  rw [hp, Option.map_some, Option.some.injEq, List.all_eq_true]
+  intro i hi
+  obtain ⟨h1, h2, h3⟩ := hall i hi
+  simp [cleanItem, h1, h2, h3]
 
 theorem NoRipemd.append {a b : ByteArray} (ha : NoRipemd a) (hb : NoRipemd b) :
     NoRipemd (a ++ b) := by
@@ -295,7 +430,8 @@ private theorem clean_concat {α : Type} (is : List α) {f : α → ByteArray}
 
 private theorem clean_num {d : ℕ} (hd : d < 2^31) : NoRipemd (encodeSmallInt d) := by
   obtain ⟨i, hp, -, hi, -⟩ := parseScript_encodeSmallInt hd
-  have h : ∀ x : UInt8, x ≤ 0x60 → (x != OP_HASH160 && x != OP_RIPEMD160) = true := by decide
+  have h : ∀ x : UInt8, x ≤ 0x60 →
+      (x != OP_HASH160 && x != OP_RIPEMD160 && x != OP_SHA1) = true := by decide
   unfold NoRipemd
   rw [hp, Option.map_some, List.all_cons, List.all_nil, Bool.and_true, cleanItem, h _ hi]
 
@@ -338,27 +474,28 @@ private theorem clean_firstDrops (n : ℕ) : NoRipemd (drops n) := by
 
 private theorem clean_sep : NoRipemd (ByteArray.mk #[OP_CODESEPARATOR]) := by decide +kernel
 
-/-- Single-sig 9-gate `N = 84` schedule, for any byte-valued limits. -/
-theorem body9_noRipemd {d : Fin 9 → ℕ} (hd : ∀ i, d i ≤ 255) :
-    NoRipemd (body9 84 d) := by
-  have h₀ : NoRipemd (pick9 84) := by decide +kernel
-  have hgate (i : Fin 9) : NoRipemd (starGate (tag87GateSigmaFirst d i) (tag87GateDepthSigma d i)
-      (tag87GateDepthT d i) (tag87GateDepthA d i)) := by
-    have hp := (show ∀ j, tag87PosB j ≤ 28 by decide) i
+/-- Single-sig 9-gate `N = 91` schedule (`W1a` or `W2-Opt9`), for any byte-valued limits:
+zero `OP_SHA1`, zero `OP_RIPEMD160`, zero `OP_HASH160`. -/
+theorem body9_noRipemd (sched : PQSB.TagH256Schedule) {d : Fin 9 → ℕ} (hd : ∀ i, d i ≤ 255) :
+    NoRipemd (body9 sched 91 d) := by
+  have h₀ : NoRipemd (pick9 sched 91) := by cases sched <;> decide +kernel
+  have hgate (i : Fin 9) : NoRipemd (starGate (tagH256GateSigmaFirst d i)
+      (tagH256GateDepthSigma d i) (tagH256GateDepthT d i) (tagH256GateDepthA d i)) := by
+    have hp := (show ∀ j, tagH256PosB j ≤ 28 by decide) i
     have h := hd i
-    apply clean_gate <;> simp only [tag87GateDepthSigma, tag87GateDepthT, tag87GateDepthA,
-      tag87GatePool, tag87GateRaw] <;> (try split_ifs) <;> omega
-  have hrest : NoRipemd (tag87GatesFrom d 1) := by
-    unfold tag87GatesFrom tag87GatesRange
+    apply clean_gate <;> simp only [tagH256GateDepthSigma, tagH256GateDepthT, tagH256GateDepthA,
+      tagH256GatePool, tagH256GateRaw] <;> (try split_ifs) <;> omega
+  have hrest : NoRipemd (tagH256GatesFrom d 1) := by
+    unfold tagH256GatesFrom tagH256GatesRange
     apply clean_concat
     intro i
-    have hc := (clean_dropPool (2 * tag87GateDrops d i)).append (hgate i)
-    unfold tag87GateSegment
+    have hc := (clean_dropPool (2 * tagH256GateDrops d i)).append (hgate i)
+    unfold tagH256GateSegment
     split_ifs
     · exact hc.append clean_sep
     · exact (hc.append (clean_dropPool _)).append clean_sep
   have hs : NoRipemd (nineStars d) := (((hgate 0).append clean_sep).append hrest).append
-    (show NoRipemd tag87HubBody by decide +kernel)
+    (show NoRipemd tagH256HubBody by decide +kernel)
   exact (h₀.append (clean_firstDrops _)).append hs
 
 /-- The one-byte Rust tail uses OP_1. Longer tails are data pushes. -/
@@ -380,10 +517,8 @@ theorem custom_script_noRipemd {N : ℕ} {cs : Fin N → ByteArray} {pub b : Byt
     NoRipemd (starOwnerPrefix pub ++ segwitPushComs cs ++ b ++ t.bytes) := by
   exact (((certifiedOwner hp).append (certifiedPool hc)).noRipemd.append hb).append t.noRipemd
 
-/-- Length of the BIP-143 preimage after the k-th separator, for an 18-byte
-serialized tail. Locate separators on instruction boundaries, including when
-a pushed number happens to equal an opcode. Reject a missing separator or a
-suffix too long for a one-byte CompactSize. -/
+/-! ### Dual-52 BIP-143 preimage alignment certificates (`D_6 = 244 B`, `D_9 = 180 B`, `% 64 = 52`) -/
+
 def preimageLength (body : ByteArray) (k : ℕ) : Option ℕ := do
   let items ← parseScript body
   let (remaining, bytes) := items.foldl (fun (p : ℕ × ℕ) i =>
@@ -396,9 +531,116 @@ def DualAligned (body : ByteArray) : Prop :=
   preimageLength body 6 = some 244 ∧ preimageLength body 9 = some 180 ∧
   244 % 64 = 52 ∧ 180 % 64 = 52
 
-theorem tags87H256Body_dualAligned : DualAligned (body9 84 tag87H256D) := by
-  rw [tags87H256Body_eq]
-  unfold DualAligned
-  decide +kernel
+theorem tags79H256TurboBody_dualAligned : DualAligned (body9 .w1a 91 tag79TurboD) := by
+  rw [tags79H256TurboBody_eq]; unfold DualAligned; decide +kernel
+
+theorem tags85H256Body_dualAligned : DualAligned (body9 .w2Opt9 91 tag85H256D) := by
+  rw [tags85H256Body_eq]; unfold DualAligned; decide +kernel
+
+theorem tags87H256Body_dualAligned : DualAligned (body9 .w1a 91 tag87H256D) := by
+  rw [tags87H256Body_eq]; unfold DualAligned; decide +kernel
 
 end PQSB.Script.TagsH256Certificates
+
+namespace PQSB.Script
+
+/-! ### Top-level `tagH256Script` size, op-count, and `NoRipemd` certificates -/
+
+/-- Exact script size (`3,345 B ≤ 3,600 B`), consensus op count (`201 ≤ 201`), and zero
+160-bit hash (`NoRipemd`) certificate for `tags-79-h256-turbo` (`W1a`). -/
+theorem tagH256Script_d79_cert (coms : Fin 91 → ByteArray) (pub pad : ByteArray)
+    (hc : ∀ j, (coms j).size = 32) (hpub : pub.size = 33) (hpad : pad.size = 17) :
+    (tagH256Script .w1a coms pub pad tag79TurboD).size = 3345 ∧
+    (tagH256Script .w1a coms pub pad tag79TurboD).size ≤ 3600 ∧
+    countOpsScript (tagH256Script .w1a coms pub pad tag79TurboD) = some 201 ∧
+    201 ≤ MAX_OPS ∧
+    TagsH256Certificates.NoRipemd (tagH256Script .w1a coms pub pad tag79TurboD) := by
+  have heq : tagH256Script .w1a coms pub pad tag79TurboD =
+      TagsH256Certificates.script coms pub (TagsH256Certificates.body9 .w1a 91 tag79TurboD) pad := by
+    unfold tagH256Script TagsH256Certificates.script
+    rw [TagsH256Certificates.tagH256Body_d79_eq_body9]
+  rw [heq]
+  have h := TagsH256Certificates.tags79H256Turbo_script hc hpub hpad
+  exact ⟨h.2.1, by rw [h.2.1]; decide, h.2.2.spec.1, by decide, h.2.2.noRipemd⟩
+
+/-- Exact script size (`3,345 B ≤ 3,600 B`), consensus op count (`201 ≤ 201`), and zero
+160-bit hash (`NoRipemd`) certificate for `tags-85-h256` (`W2-Opt9`). -/
+theorem tagH256Script_d85_cert (coms : Fin 91 → ByteArray) (pub pad : ByteArray)
+    (hc : ∀ j, (coms j).size = 32) (hpub : pub.size = 33) (hpad : pad.size = 17) :
+    (tagH256Script .w2Opt9 coms pub pad tag85H256D).size = 3345 ∧
+    (tagH256Script .w2Opt9 coms pub pad tag85H256D).size ≤ 3600 ∧
+    countOpsScript (tagH256Script .w2Opt9 coms pub pad tag85H256D) = some 201 ∧
+    201 ≤ MAX_OPS ∧
+    TagsH256Certificates.NoRipemd (tagH256Script .w2Opt9 coms pub pad tag85H256D) := by
+  have heq : tagH256Script .w2Opt9 coms pub pad tag85H256D =
+      TagsH256Certificates.script coms pub (TagsH256Certificates.body9 .w2Opt9 91 tag85H256D) pad := by
+    unfold tagH256Script TagsH256Certificates.script
+    rw [TagsH256Certificates.tagH256Body_d85_eq_body9]
+  rw [heq]
+  have h := TagsH256Certificates.tags85H256_script false hc hpub hpad
+  simp only [Bool.false_eq_true, ↓reduceIte] at h
+  exact ⟨h.2.1, by rw [h.2.1]; decide, h.2.2.spec.1, by decide, h.2.2.noRipemd⟩
+
+/-- Exact script size (`3,345 B ≤ 3,600 B`), consensus op count (`201 ≤ 201`), and zero
+160-bit hash (`NoRipemd`) certificate for `tags-87-h256` (`W1a`). -/
+theorem tagH256Script_d87_cert (coms : Fin 91 → ByteArray) (pub pad : ByteArray)
+    (hc : ∀ j, (coms j).size = 32) (hpub : pub.size = 33) (hpad : pad.size = 17) :
+    (tagH256Script .w1a coms pub pad tag87H256D).size = 3345 ∧
+    (tagH256Script .w1a coms pub pad tag87H256D).size ≤ 3600 ∧
+    countOpsScript (tagH256Script .w1a coms pub pad tag87H256D) = some 201 ∧
+    201 ≤ MAX_OPS ∧
+    TagsH256Certificates.NoRipemd (tagH256Script .w1a coms pub pad tag87H256D) := by
+  have heq : tagH256Script .w1a coms pub pad tag87H256D =
+      TagsH256Certificates.script coms pub (TagsH256Certificates.body9 .w1a 91 tag87H256D) pad := by
+    unfold tagH256Script TagsH256Certificates.script
+    rw [TagsH256Certificates.tagH256Body_d87_eq_body9]
+  rw [heq]
+  have h := TagsH256Certificates.tags87H256_script false hc hpub hpad
+  simp only [Bool.false_eq_true, ↓reduceIte] at h
+  exact ⟨h.2.1, by rw [h.2.1]; decide, h.2.2.spec.1, by decide, h.2.2.noRipemd⟩
+
+/-- **Zero RIPEMD-160 / SHA-1 / HASH160 certificate (`tagH256_noRipemd`):** for EITHER schedule
+(`W1a` or `W2-Opt9`) and ANY byte-valued window profile `limits : Fin 9 → ℕ` with even
+`tagH256GatePool limits 0 ≤ 78`, the entire `tagH256Script` parses cleanly and contains zero
+`OP_SHA1` (`0xa7`), zero `OP_RIPEMD160` (`0xa6`), and zero `OP_HASH160` (`0xa9`) opcodes. -/
+theorem tagH256_noRipemd {sched : PQSB.TagH256Schedule} {coms : Fin 91 → ByteArray}
+    {pub pad : ByteArray} {limits : Fin 9 → ℕ}
+    (hc : ∀ j, (coms j).size = 32) (hpub : pub.size = 33) (hpad : pad.size ≤ MAX_PUSH)
+    (hlim : ∀ i : Fin 9, limits i ≤ 255)
+    (hpool0 : tagH256GatePool limits 0 ≤ 78 ∧ tagH256GatePool limits 0 % 2 = 0) :
+    TagsH256Certificates.NoRipemd (tagH256Script sched coms pub pad limits) := by
+  have hbody_eq : tagH256Body sched limits = TagsH256Certificates.body9 sched 91 limits := by
+    unfold tagH256Body TagsH256Certificates.body9 TagsH256Certificates.nineStars
+    rw [TagsH256Certificates.tagH256PickPhase_eq_pick9 sched]
+    have hsplit : tagH256GatesFrom limits 0 =
+        tagH256GateSegment limits 0 ++ tagH256GatesFrom limits 1 := by
+      unfold tagH256GatesFrom tagH256GatesRange
+      have hf : (List.finRange 9).filter (fun i => decide (0 ≤ i.val) && decide (i.val < 9)) =
+          0 :: (List.finRange 9).filter (fun i => decide (1 ≤ i.val) && decide (i.val < 9)) := by
+        decide
+      rw [hf, List.map_cons, concatBytes_cons]
+    have hdrops : segwitDropPool (2 * tagH256GateDrops limits 0) =
+        TagsH256Certificates.drops (91 - 13 - tagH256GatePool limits 0) := by
+      have h2 : 2 * tagH256GateDrops limits 0 = 78 - tagH256GatePool limits 0 := by
+        unfold tagH256GateDrops tagH256GatePrevPool
+        simp only [Fin.val_zero, ↓reduceDIte]
+        omega
+      have hev : (78 - tagH256GatePool limits 0) % 2 = 0 := by omega
+      rw [h2]
+      unfold segwitDropPool TagsH256Certificates.drops
+      have h91 : 91 - 13 - tagH256GatePool limits 0 = 78 - tagH256GatePool limits 0 := rfl
+      rw [h91, hev]
+      simp [Array.replicate_zero]
+    rw [hsplit]
+    unfold tagH256GateSegment
+    simp only [Fin.val_zero, show (0 : ℕ) < 8 by decide, ↓reduceIte, hdrops]
+    apply byteArray_eq_of_data_eq
+    simp [ByteArray.data_append, List.append_assoc]
+  have hbody_nr : TagsH256Certificates.NoRipemd (tagH256Body sched limits) := by
+    rw [hbody_eq]
+    exact TagsH256Certificates.body9_noRipemd sched hlim
+  exact (((TagsH256Certificates.certifiedOwner hpub).append
+    (TagsH256Certificates.certifiedPool hc)).noRipemd.append hbody_nr).append
+    (TagsH256Certificates.certifiedPush hpad).noRipemd
+
+end PQSB.Script

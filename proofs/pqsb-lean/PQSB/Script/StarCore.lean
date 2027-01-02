@@ -1566,4 +1566,52 @@ theorem runs_starGate_iff {sigmaFirst : Bool} {d_s d_t d_a : ℕ}
       · exact (hrun_tail _ _ _ _ _).mpr
           ⟨A, hA, hokS, by omega, by omega, mkSt_congr (by omega) (by omega)⟩
 
+/-! ### Static consensus op counter (mirroring `src/script.rs::count_ops`) -/
+
+/-- Count non-push ops (`op > 0x60`) plus multisig key counts (`OP_CHECKMULTISIG[VERIFY]`),
+matching Bitcoin Core consensus counting and `src/script.rs::count_ops`. -/
+def countOpsItemsAux : List ScriptItem → Option ℕ → ℕ
+  | [], _ => 0
+  | item :: rest, lastSmall =>
+    let bare := item.pushData.isNone
+    let opInc := if bare && item.opcode > 0x60 then 1 else 0
+    let msInc :=
+      if bare && (item.opcode == OP_CHECKMULTISIG || item.opcode == OP_CHECKMULTISIGVERIFY) then
+        lastSmall.getD MAX_MULTISIG_KEYS
+      else 0
+    let nextSmall : Option ℕ :=
+      if bare && OP_1 ≤ item.opcode && item.opcode ≤ OP_16 then
+        some (item.opcode.toNat - 0x50)
+      else none
+    opInc + msInc + countOpsItemsAux rest nextSmall
+
+/-- Final `lastSmall` state after scanning a list of parsed instructions. -/
+def lastSmallAfter : List ScriptItem → Option ℕ → Option ℕ
+  | [], lastSmall => lastSmall
+  | item :: rest, _ =>
+    let bare := item.pushData.isNone
+    let nextSmall : Option ℕ :=
+      if bare && OP_1 ≤ item.opcode && item.opcode ≤ OP_16 then
+        some (item.opcode.toNat - 0x50)
+      else none
+    lastSmallAfter rest nextSmall
+
+theorem countOpsItemsAux_append (xs ys : List ScriptItem) (s : Option ℕ) :
+    countOpsItemsAux (xs ++ ys) s =
+      countOpsItemsAux xs s + countOpsItemsAux ys (lastSmallAfter xs s) := by
+  induction xs generalizing s with
+  | nil => simp [countOpsItemsAux, lastSmallAfter]
+  | cons x xs ih =>
+    simp only [List.cons_append, countOpsItemsAux, lastSmallAfter, ih, Nat.add_assoc]
+
+theorem lastSmallAfter_append (xs ys : List ScriptItem) (s : Option ℕ) :
+    lastSmallAfter (xs ++ ys) s = lastSmallAfter ys (lastSmallAfter xs s) := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x xs ih => simp only [List.cons_append, lastSmallAfter, ih]
+
+/-- Static consensus op count of a raw Bitcoin Script (`none` if unparseable). -/
+def countOpsScript (script : ByteArray) : Option ℕ :=
+  (parseScript script).map fun items => countOpsItemsAux items none
+
 end PQSB.Script

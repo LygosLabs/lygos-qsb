@@ -115,20 +115,16 @@ jobs:
         run: |
           ulimit -s 65536
           (cd proofs/pqsb-lean && \
+            lake env leanchecker -v PQSB.LegacyH256 && \
+            lake env leanchecker -v PQSB.MultiPins91 && \
             lake env leanchecker -v PQSB.Script.Tag113Certificates && \
             lake env leanchecker -v PQSB.Script.Tag113Main && \
-            lake env leanchecker -v PQSB.Script.TagV2Certificates && \
-            lake env leanchecker -v PQSB.Script.TagV2Main && \
-            lake env leanchecker -v PQSB.Script.Tag87Certificates && \
-            lake env leanchecker -v PQSB.Script.Tag87Main && \
             lake env leanchecker -v PQSB.Script.TagsH256Certificates && \
             lake env leanchecker -v PQSB.Script.TagH256Bytecode && \
             lake env leanchecker -v PQSB.Script.TagH256Main)
           (cd proofs/introspection-lean && \
             lake env leanchecker -v Introspection.Script.TwoLevel.Tags80 && \
             lake env leanchecker -v Introspection.Script.TwoLevel.Pins80 && \
-            lake env leanchecker -v Introspection.Script.TwoLevel.TagsV2 && \
-            lake env leanchecker -v Introspection.Script.TwoLevel.Tags87 && \
             lake env leanchecker -v Introspection.Script.TwoLevel.TagsH256)
 
       - name: 3-way differential conformance (Lean 4 vs Rust lygos-qsb vs Bitcoin Core)
@@ -136,5 +132,4 @@ jobs:
           (cd proofs/pqsb-lean && .lake/build/bin/pqsb-script-check --self-test)
           cargo build --locked --manifest-path proofs/pqsb-lean/scripts/tags80-bridge/Cargo.toml --release
           python3 proofs/pqsb-lean/scripts/tags80_crosscheck.py
-          python3 proofs/pqsb-lean/scripts/tags_v2_87_crosscheck.py
           python3 proofs/pqsb-lean/scripts/tags_h256_crosscheck.py

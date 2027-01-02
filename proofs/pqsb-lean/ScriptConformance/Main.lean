@@ -6,8 +6,6 @@ import ScriptConformance.SigHash
 import PQSB.Script.Core
 import PQSB.Script.SegwitBytecode
 import PQSB.Script.Tag113Bytecode
-import PQSB.Script.TagV2Bytecode
-import PQSB.Script.Tag87Bytecode
 import PQSB.Script.TagsH256Certificates
 
 open ScriptConformance.Hex
@@ -609,80 +607,19 @@ private def parseHexComs (label : String) (expected : Nat) (csv : String) : IO (
       return none
   return some arr
 
-private def runEmitTagsV2 : IO UInt32 := do
-  let stdin ← IO.getStdin
-  let mut line ← stdin.getLine
-  while !line.isEmpty do
-    let trimmed := line.trimAscii.toString
-    if !trimmed.isEmpty then
-      let parts := (trimmed.splitOn " ").filter (fun s => !s.isEmpty)
-      if parts.length != 5 && parts.length != 6 then
-        IO.eprintln s!"emit-tagsv2: expected 5 or 6 fields, got {parts.length}"
-        return 1
-      let some pub := fromHex parts[0]! | do IO.eprintln "emit-tagsv2: bad pub"; return 1
-      let some sharedArr ← parseHexComs "emit-tagsv2(shared)" 73 parts[1]! | return 1
-      let some bank0Arr ← parseHexComs "emit-tagsv2(bank0)" 41 parts[2]! | return 1
-      let some bank1Arr ← parseHexComs "emit-tagsv2(bank1)" 41 parts[3]! | return 1
-      let some pad := fromHex parts[4]! | do IO.eprintln "emit-tagsv2: bad pad"; return 1
-      let limits : Fin 8 → Nat ←
-        if parts.length == 5 || parts[5]! == "-" then
-          pure PQSB.Script.tagV2D80
-        else do
-          let limStrs := parts[5]!.splitOn ","
-          if limStrs.length != 8 then
-            IO.eprintln s!"emit-tagsv2: expected 8 limits, got {limStrs.length}"
-            return 1
-          let mut limArr : Array Nat := Array.mkEmpty 8
-          for ls in limStrs do
-            match ls.toNat? with
-            | some ln => limArr := limArr.push ln
-            | none => IO.eprintln "emit-tagsv2: bad limit nat"; return 1
-          pure (fun i => limArr[i.val]!)
-      let shared : Fin 73 → ByteArray := fun j => sharedArr[j.val]!
-      let bank0 : Fin 41 → ByteArray := fun j => bank0Arr[j.val]!
-      let bank1 : Fin 41 → ByteArray := fun j => bank1Arr[j.val]!
-      let script := PQSB.Script.tagV2Script shared bank0 bank1 pub pad limits
-      IO.println (toHex script)
-    line ← stdin.getLine
-  return 0
-
-private def runEmitTags87 : IO UInt32 := do
-  let stdin ← IO.getStdin
-  let mut line ← stdin.getLine
-  while !line.isEmpty do
-    let trimmed := line.trimAscii.toString
-    if !trimmed.isEmpty then
-      let parts := (trimmed.splitOn " ").filter (fun s => !s.isEmpty)
-      if parts.length != 3 && parts.length != 4 then
-        IO.eprintln s!"emit-tags87: expected 3 or 4 fields, got {parts.length}"
-        return 1
-      let some pub := fromHex parts[0]! | do IO.eprintln "emit-tags87: bad pub"; return 1
-      let some comArr ← parseHexComs "emit-tags87(coms)" 84 parts[1]! | return 1
-      let some pad := fromHex parts[2]! | do IO.eprintln "emit-tags87: bad pad"; return 1
-      let limits : Fin 9 → Nat ←
-        if parts.length == 3 || parts[3]! == "-" then
-          pure PQSB.Script.tag87D87
-        else do
-          let limStrs := parts[3]!.splitOn ","
-          if limStrs.length != 9 then
-            IO.eprintln s!"emit-tags87: expected 9 limits, got {limStrs.length}"
-            return 1
-          let mut limArr : Array Nat := Array.mkEmpty 9
-          for ls in limStrs do
-            match ls.toNat? with
-            | some ln => limArr := limArr.push ln
-            | none => IO.eprintln "emit-tags87: bad limit nat"; return 1
-          pure (fun i => limArr[i.val]!)
-      let coms : Fin 84 → ByteArray := fun j => comArr[j.val]!
-      let script := PQSB.Script.tag87Script coms pub pad limits
-      IO.println (toHex script)
-    line ← stdin.getLine
-  return 0
-
-private def tagH256D79Turbo : Fin 9 → Nat
-  | ⟨0, _⟩ => 58
-  | ⟨6, _⟩ => 58
-  | _ => 59
+private def parseLimits9 (label : String) (csv : String) : IO (Option (Fin 9 → Nat)) := do
+  let limStrs := csv.splitOn ","
+  if limStrs.length != 9 then
+    IO.eprintln s!"{label}: expected 9 limits, got {limStrs.length}"
+    return none
+  let mut limArr : Array Nat := Array.mkEmpty 9
+  for ls in limStrs do
+    match ls.toNat? with
+    | some ln => limArr := limArr.push ln
+    | none =>
+      IO.eprintln s!"{label}: bad limit nat"
+      return none
+  return some (fun i => limArr[i.val]!)
 
 private def runEmitTagsH256 : IO UInt32 := do
   let stdin ← IO.getStdin
@@ -698,30 +635,35 @@ private def runEmitTagsH256 : IO UInt32 := do
       if pub.size != 33 then
         IO.eprintln s!"emit-tagsh256: expected 33-byte pubkey, got {pub.size}"
         return 1
-      let some comArr ← parseHexComs "emit-tagsh256(coms)" 84 parts[1]! | return 1
+      let some comArr ← parseHexComs "emit-tagsh256(coms)" 91 parts[1]! | return 1
       for idx in [:comArr.size] do
         if comArr[idx]!.size != 32 then
           IO.eprintln s!"emit-tagsh256: commitment {idx} has {comArr[idx]!.size} bytes, expected 32"
           return 1
       let some pad := fromHex parts[2]! | do IO.eprintln "emit-tagsh256: bad pad"; return 1
-      let limits : Fin 9 → Nat ←
-        if parts.length == 3 || parts[3]! == "-" || parts[3]! == "87" || parts[3]! == "tags-87-h256" then
-          pure PQSB.Script.tag87H256D
-        else if parts[3]! == "79" || parts[3]! == "turbo" || parts[3]! == "tags-79-h256-turbo" then
-          pure tagH256D79Turbo
+      let spec := if parts.length == 3 then "-" else parts[3]!
+      let (sched, limits) : PQSB.TagH256Schedule × (Fin 9 → Nat) ←
+        if spec == "-" || spec == "87" || spec == "tags-87-h256" then
+          pure (.w1a, PQSB.Script.tag87H256D)
+        else if spec == "79" || spec == "turbo" || spec == "tags-79-h256-turbo" then
+          pure (.w1a, PQSB.Script.tag79TurboD)
+        else if spec == "85" || spec == "w2" || spec == "w2opt9" || spec == "tags-85-h256" then
+          pure (.w2Opt9, PQSB.Script.tag85H256D)
+        else if spec == "87-test" || spec == "w1a-test" then
+          pure (.w1a, PQSB.Script.tagH256DTest)
+        else if spec == "85-test" || spec == "w2-test" || spec == "w2opt9-test" then
+          pure (.w2Opt9, PQSB.Script.tagH256DTest)
+        else if spec.startsWith "w2opt9:" then do
+          let some lims ← parseLimits9 "emit-tagsh256" (spec.drop 7).toString | return 1
+          pure (.w2Opt9, lims)
+        else if spec.startsWith "w1a:" then do
+          let some lims ← parseLimits9 "emit-tagsh256" (spec.drop 4).toString | return 1
+          pure (.w1a, lims)
         else do
-          let limStrs := parts[3]!.splitOn ","
-          if limStrs.length != 9 then
-            IO.eprintln s!"emit-tagsh256: expected 9 limits, got {limStrs.length}"
-            return 1
-          let mut limArr : Array Nat := Array.mkEmpty 9
-          for ls in limStrs do
-            match ls.toNat? with
-            | some ln => limArr := limArr.push ln
-            | none => IO.eprintln "emit-tagsh256: bad limit nat"; return 1
-          pure (fun i => limArr[i.val]!)
-      let coms : Fin 84 → ByteArray := fun j => comArr[j.val]!
-      let body := PQSB.Script.TagsH256Certificates.body9 84 limits
+          let some lims ← parseLimits9 "emit-tagsh256" spec | return 1
+          pure (.w1a, lims)
+      let coms : Fin 91 → ByteArray := fun j => comArr[j.val]!
+      let body := PQSB.Script.TagsH256Certificates.body9 sched 91 limits
       let script := PQSB.Script.TagsH256Certificates.script coms pub body pad
       IO.println (toHex script)
     line ← stdin.getLine
@@ -733,9 +675,7 @@ def main (args : List String) : IO UInt32 := do
   | ["--batch"] => runBatch
   | ["--emit-segwit"] => runEmitSegwit
   | ["--emit-tags80"] => runEmitTags80
-  | ["--emit-tagsv2"] => runEmitTagsV2
-  | ["--emit-tags87"] => runEmitTags87
   | ["--emit-tagsh256"] => runEmitTagsH256
   | _ =>
-    IO.eprintln "Usage: pqsb-script-check [--self-test | --batch | --emit-segwit | --emit-tags80 | --emit-tagsv2 | --emit-tags87 | --emit-tagsh256]"
+    IO.eprintln "Usage: pqsb-script-check [--self-test | --batch | --emit-segwit | --emit-tags80 | --emit-tagsh256]"
     return 1

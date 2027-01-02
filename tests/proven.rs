@@ -199,6 +199,30 @@ fn the_body_matches_the_lean_file() {
         .as_slice(),
         "TAGS79_H256_TURBO_BODY SHA-256 mismatch vs TagH256Bytecode.lean::tagH256Body_d79_sha256",
     );
+    assert_eq!(
+        sha256::Hash::hash(&proven::TAGS85_H256_BODY)
+            .to_byte_array()
+            .as_slice(),
+        extract_lean_theorem_byte_array(
+            &dir,
+            "PQSB/Script/TagH256Bytecode.lean",
+            "tagH256Body_d85_sha256",
+        )
+        .as_slice(),
+        "TAGS85_H256_BODY SHA-256 mismatch vs TagH256Bytecode.lean::tagH256Body_d85_sha256",
+    );
+    assert_eq!(
+        sha256::Hash::hash(&proven::TAGS87_H256_BODY)
+            .to_byte_array()
+            .as_slice(),
+        extract_lean_theorem_byte_array(
+            &dir,
+            "PQSB/Script/TagH256Bytecode.lean",
+            "tagH256Body_d87_sha256",
+        )
+        .as_slice(),
+        "TAGS87_H256_BODY SHA-256 mismatch vs TagH256Bytecode.lean::tagH256Body_d87_sha256",
+    );
 }
 
 /// Every derived vector, of both kinds Lean writes a script for: the proven output is the one Espresso derived.
