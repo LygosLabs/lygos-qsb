@@ -1423,13 +1423,15 @@ mod tests {
                 );
                 // Reconstruct Tag_j from any 3 parties (e.g. {0, 2, 4}) and verify exact equality!
                 let mut tag = [0u8; 32];
+                #[allow(clippy::needless_range_loop)]
                 for k in 0..10 {
                     let holder = [0usize, 2, 4]
                         .into_iter()
                         .find(|&p| party_holds_subset(p, k))
                         .unwrap();
-                    for (b, slot) in tag.iter_mut().enumerate() {
-                        *slot ^= parties[holder].tag_shares[j][k][b];
+                    for (slot, &byte) in tag.iter_mut().zip(parties[holder].tag_shares[j][k].iter())
+                    {
+                        *slot ^= byte;
                     }
                 }
                 assert_eq!(tag, crate::reference_tag_der60(&s_be).unwrap());
