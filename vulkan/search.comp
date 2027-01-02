@@ -1,4 +1,6 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
 /* search.comp: the Quantum Vault search loop on a Vulkan 1.1 GPU (GLSL 450, pure 32-bit uint),
  * for the jobs of lygos-qsb (src/job.rs) and the table layout v7 Rust derives from them (src/gpu.rs).
  *
@@ -32,10 +34,16 @@
  *                                      2 = 8 KB cooperative shared near16
  *   17 FC_IMAD_DUALISSUE (default 0u): 1 = offload Dual-52 integer additions to FMA-pipe IMAD via pc.one = 1u
  *                                      (enable on NVIDIA SM 8.x/9.0 GPUs; keep 0u on Apple/Mali/Adreno)
- *   18 FC_PASS_MODE      (default 0u): Dual-52 execution pass:
- *                                      0 = 1-pass drop-in (Stage-1 + Stage-2 + Gate-1 + inline cold verify -> HitsBuf)
- *                                      1 = Pass-1 lean Stage-1 + Stage-2 filter writing [k, z0Top] -> CandBuf
- *                                      2 = Pass-2 Gate-1 + cold verify reading CandBuf -> HitsBuf
+ *   18 FC_PASS_MODE       (default 0u): Dual-52 execution pass:
+ *                                       0 = 1-pass drop-in (Stage-1 + Stage-2 + Gate-1 + inline cold verify -> HitsBuf)
+ *                                       1 = Pass-1 lean Stage-1 + Stage-2 filter writing [k, z0Top] -> CandBuf
+ *                                       2 = Pass-2 Gate-1 + cold verify reading CandBuf -> HitsBuf
+ *   19 FC_ROLL_PASS       (default 1u): 1 = roll D_tight + D_hub into a single 2*todo pass loop in Dual-52
+ *                                       (40 regs / 57.5 KB desktop IMAD, < 55 KB mobile non-IMAD); 0 = unrolled
+ *   20 FC_MOBILE_L1I      (default 0u): 1 = roll SHA-256 tail rounds 32..63 in Dual-52 hot path (~39 KB for
+ *                                       small-L1I mobile GPUs); 0 = unrolled 32..62 + pruned Round 63
+ *   21 FC_SUBGROUP_BALLOT (default 1u): 1 = Vulkan 1.1 subgroupBallot workgroup/candidate compaction (zero
+ *                                       live-uvec4 register bloat); 0 = per-invocation atomicAdd fallback
  *
  * Dispatch contract:
  *   Default (FC_DUAL52 == 0): local_size_x = 64, one try per invocation: idx = gl_GlobalInvocationID.x;
@@ -95,15 +103,18 @@ layout(constant_id = 12) const uint FC_O1             = 0xffffffffu;
 layout(constant_id = 14) const uint FC_DUAL52         = 0u;
 layout(constant_id = 15) const uint FC_STRIDE         = 1u;
 layout(constant_id = 16) const uint FC_SHM_MODE       = 0u;
-layout(constant_id = 17) const uint FC_IMAD_DUALISSUE = 0u;
-layout(constant_id = 18) const uint FC_PASS_MODE      = 0u;
+layout(constant_id = 17) const uint FC_IMAD_DUALISSUE  = 0u;
+layout(constant_id = 18) const uint FC_PASS_MODE       = 0u;
+layout(constant_id = 19) const uint FC_ROLL_PASS       = 1u;
+layout(constant_id = 20) const uint FC_MOBILE_L1I      = 0u;
+layout(constant_id = 21) const uint FC_SUBGROUP_BALLOT = 1u;
 
 const uint TABLE_VERSION = 7u;
 const uint DESC_AT       = 48u;
 const uint DESC_LEN      = 16u;
 const uint PUSH          = 10u;
 const uint MAX_PICKS     = 5u;
-const uint Q_CAP         = 128u;
+const uint Q_CAP         = (FC_SHM_MODE == 2u) ? 512u : ((FC_SHM_MODE == 1u) ? 256u : 128u);
 
 const uint MODE_PINS_NONCE    = 1u;
 const uint MODE_LEGACY_NONCE  = 2u;
@@ -1226,6 +1237,13 @@ uint outer_top_fast(uint w0, uint w1, uint w2, uint w3, uint w4, uint w5, uint w
     uint w14 = 0x00400022u + w7 + SIG1(w12);     RND(c, d, e, f, g, h, a, b, 0x06ca6351u + w14);
     uint w15 = 256u + SIG0(w0) + w8 + SIG1(w13); RND(b, c, d, e, f, g, h, a, 0x14292967u + w15);
 
+    if (FC_MOBILE_L1I != 0u) {
+        for (uint r_ = 32u; r_ < 64u; r_ += 16u) {
+            SHA_TAIL_16(r_)
+        }
+        return 0x6a09e667u + a;
+    }
+
     SHA_TAIL_16(32)
     EXP(w0,  w1,  w9,  w14); RND(a, b, c, d, e, f, g, h, K256[48] + w0);
     EXP(w1,  w2,  w10, w15); RND(h, a, b, c, d, e, f, g, K256[49] + w1);
@@ -1282,6 +1300,13 @@ uint outer_top_fast_imad(uint w0, uint w1, uint w2, uint w3, uint w4, uint w5, u
     uint w13 = ADD_IMAD(w6, SIG1(w11));                              RND_IMAD(d, e, f, g, h, a, b, c, 0xd5a79147u, w13);
     uint w14 = ADD_IMAD(ADD_IMAD(w7, 0x00400022u), SIG1(w12));       RND_IMAD(c, d, e, f, g, h, a, b, 0x06ca6351u, w14);
     uint w15 = ADD_IMAD(ADD_IMAD(w8, 256u), ADD_IMAD(SIG0(w0), SIG1(w13))); RND_IMAD(b, c, d, e, f, g, h, a, 0x14292967u, w15);
+
+    if (FC_MOBILE_L1I != 0u) {
+        for (uint r_ = 32u; r_ < 64u; r_ += 16u) {
+            SHA_TAIL_16_IMAD(r_)
+        }
+        return ADD_IMAD(0x6a09e667u, a);
+    }
 
     SHA_TAIL_16_IMAD(32)
     EXP_IMAD(w0,  w1,  w9,  w14); RND_IMAD(a, b, c, d, e, f, g, h, K256[48], w0);
@@ -1497,8 +1522,14 @@ uint mode5_eval(uint slot, uint ltBe) {
     EXP(w14, w15, w7, w12); RND(c, d, e, f, g, h, a, b, 0x06ca6351u + w14);
     EXP(w15, w0,  w8, w13); RND(b, c, d, e, f, g, h, a, 0x14292967u + w15);
 
-    SHA_TAIL_16(32)
-    SHA_TAIL_16(48)
+    if (FC_MOBILE_L1I != 0u) {
+        for (uint r_ = 32u; r_ < 64u; r_ += 16u) {
+            SHA_TAIL_16(r_)
+        }
+    } else {
+        SHA_TAIL_16(32)
+        SHA_TAIL_16(48)
+    }
     return outer_top_fast(
         s_tpl[base + 0u] + a, s_tpl[base + 1u] + b, s_tpl[base + 2u] + c, s_tpl[base + 3u] + d,
         s_tpl[base + 4u] + e, s_tpl[base + 5u] + f, s_tpl[base + 6u] + g, s_tpl[base + 7u] + h
@@ -1537,8 +1568,14 @@ uint mode5_eval_imad(uint slot, uint ltBe) {
     EXP_IMAD(w14, w15, w7, w12); RND_IMAD(c, d, e, f, g, h, a, b, 0x06ca6351u, w14);
     EXP_IMAD(w15, w0,  w8, w13); RND_IMAD(b, c, d, e, f, g, h, a, 0x14292967u, w15);
 
-    SHA_TAIL_16_IMAD(32)
-    SHA_TAIL_16_IMAD(48)
+    if (FC_MOBILE_L1I != 0u) {
+        for (uint r_ = 32u; r_ < 64u; r_ += 16u) {
+            SHA_TAIL_16_IMAD(r_)
+        }
+    } else {
+        SHA_TAIL_16_IMAD(32)
+        SHA_TAIL_16_IMAD(48)
+    }
     return outer_top_fast_imad(
         ADD_IMAD(s_tpl[base + 0u], a), ADD_IMAD(s_tpl[base + 1u], b), ADD_IMAD(s_tpl[base + 2u], c), ADD_IMAD(s_tpl[base + 3u], d),
         ADD_IMAD(s_tpl[base + 4u], e), ADD_IMAD(s_tpl[base + 5u], f), ADD_IMAD(s_tpl[base + 6u], g), ADD_IMAD(s_tpl[base + 7u], h)
@@ -1636,6 +1673,69 @@ bool pins_epoch_verify_cold(uint o0, uint h, uint orderW, uint topo, uint ltBe, 
     return true;
 }
 
+/* Hot-loop Stage-1 compaction: kills uvec4 ballot mask immediately via BitCount +
+ * ExclusiveBitCount (zero live vector register bloat across subgroupElect()). */
+void enqueue_s1_dual52(bool pass, uint k, uint z0Top, uint z1Top) {
+    if (FC_SUBGROUP_BALLOT != 0u) {
+        uvec4 m = subgroupBallot(pass);
+        uint cnt = subgroupBallotBitCount(m);
+        uint laneOff = subgroupBallotExclusiveBitCount(m);
+        if (cnt > 0u) {
+            uint base = 0u;
+            if (subgroupElect()) {
+                base = atomicAdd(q_cnt, cnt);
+            }
+            base = subgroupBroadcastFirst(base);
+            if (pass) {
+                uint qs = base + laneOff;
+                if (qs < Q_CAP) {
+                    q_k[qs]  = k;
+                    q_zh[qs] = z0Top;
+                    q_zt[qs] = z1Top;
+                }
+            }
+        }
+    } else if (pass) {
+        uint qs = atomicAdd(q_cnt, 1u);
+        if (qs < Q_CAP) {
+            q_k[qs]  = k;
+            q_zh[qs] = z0Top;
+            q_zt[qs] = z1Top;
+        }
+    }
+}
+
+/* Pass-1 post-barrier global CandBuf compaction (2 uints/cand: [k, z0Top]). */
+void enqueue_cand_dual52(bool ok, uint k, uint z0Top) {
+    if (FC_SUBGROUP_BALLOT != 0u) {
+        uvec4 m = subgroupBallot(ok);
+        uint cnt = subgroupBallotBitCount(m);
+        uint laneOff = subgroupBallotExclusiveBitCount(m);
+        if (cnt > 0u) {
+            uint gbase = 0u;
+            if (subgroupElect()) {
+                gbase = atomicAdd(candCount, cnt);
+            }
+            gbase = subgroupBroadcastFirst(gbase);
+            if (ok) {
+                uint dst = gbase + laneOff;
+                if (dst < pc.cap) {
+                    uint at = 2u * dst;
+                    cands[at + 0u] = k;
+                    cands[at + 1u] = z0Top;
+                }
+            }
+        }
+    } else if (ok) {
+        uint dst = atomicAdd(candCount, 1u);
+        if (dst < pc.cap) {
+            uint at = 2u * dst;
+            cands[at + 0u] = k;
+            cands[at + 1u] = z0Top;
+        }
+    }
+}
+
 void run_mode5_dual52() {
     if (table[2u] != TABLE_VERSION || table[3u] != MODE_PINS_EPOCH || pc.baseHi != 0u) {
         return;
@@ -1650,7 +1750,6 @@ void run_mode5_dual52() {
     uint orderW  = table[18u] >> 2u;
     uint topo    = (SPEC != 0u) ? FC_TOPO : table[13u];
     uint o0      = (SPEC != 0u) ? FC_O0 : job[orderW];
-    uint o1      = (SPEC != 0u && FC_O1 < h) ? FC_O1 : ((h > 1u) ? job[orderW + 1u] : o0);
     uint z0Desc  = (topo == 1u) ? (1u + h) : (2u + o0);
     uint nearOff = table[12u];
     uint mask    = job[(table[16u] >> 2u) + 8u];
@@ -1698,25 +1797,36 @@ void run_mode5_dual52() {
         }
     }
 
-    /* Hot loop: Dual-52 D_tight + D_hub + Stage-1 bit test only (zero Stage-2 / cold code). */
-    for (uint it = 0u; it < todo; it++) {
-        uint k = k0 + it;
-        uint ltBe = bswap32(k ^ mask);
-        uint z1Top, z0Top;
-        if (FC_IMAD_DUALISSUE != 0u) {
-            z1Top = mode5_eval_imad(0u, ltBe);
-            z0Top = mode5_eval_imad(1u, ltBe);
-        } else {
-            z1Top = mode5_eval(0u, ltBe);
-            z0Top = mode5_eval(1u, ltBe);
-        }
-        if (near_stage1(nearOff, z0Top, z1Top)) {
-            uint qs = atomicAdd(q_cnt, 1u);
-            if (qs < Q_CAP) {
-                q_k[qs]  = k;
-                q_zh[qs] = z0Top;
-                q_zt[qs] = z1Top;
+    /* Hot loop: Dual-52 D_tight + D_hub + Stage-1 compaction ONLY (zero Stage-2 / cold registers). */
+    if (FC_ROLL_PASS != 0u) {
+        uint z1Top = 0u;
+        for (uint step = 0u; step < 2u * todo; step++) {
+            uint k = k0 + (step >> 1u);
+            uint ltBe = bswap32(k ^ mask);
+            uint slot = step & 1u;
+            uint z = (FC_IMAD_DUALISSUE != 0u)
+                ? mode5_eval_imad(slot, ltBe)
+                : mode5_eval(slot, ltBe);
+            if (slot == 0u) {
+                z1Top = z;
+            } else {
+                uint z0Top = z;
+                enqueue_s1_dual52(near_stage1(nearOff, z0Top, z1Top), k, z0Top, z1Top);
             }
+        }
+    } else {
+        for (uint it = 0u; it < todo; it++) {
+            uint k = k0 + it;
+            uint ltBe = bswap32(k ^ mask);
+            uint z1Top, z0Top;
+            if (FC_IMAD_DUALISSUE != 0u) {
+                z1Top = mode5_eval_imad(0u, ltBe);
+                z0Top = mode5_eval_imad(1u, ltBe);
+            } else {
+                z1Top = mode5_eval(0u, ltBe);
+                z0Top = mode5_eval(1u, ltBe);
+            }
+            enqueue_s1_dual52(near_stage1(nearOff, z0Top, z1Top), k, z0Top, z1Top);
         }
     }
 
@@ -1724,45 +1834,31 @@ void run_mode5_dual52() {
 
     uint totalQ = q_cnt;
     if (FC_PASS_MODE == 1u) {
-        /* Pass 1: Stage-2 filter only, writing compacted [k, z0Top] candidates to CandBuf.
-         * Keeping cold verification out of Pass 1 holds registers at ~48 and binary size ~102 KB. */
+        /* Pass 1: Stage-2 filter strictly post-barrier, writing compacted [k, z0Top] candidates
+         * to CandBuf (40 regs / 57.5 KB desktop IMAD; < 55 KB mobile non-IMAD). */
         if (totalQ <= Q_CAP) {
-            if (lid < totalQ) {
-                uint nk       = table[4u];
-                uint top32Off = table[14u];
-                uint bktOff   = table[15u];
-                uint winBase  = table[8u] >> 2u;
-                uint bHi0     = job[winBase + 16u * o0 + 7u];
-                uint rad0     = (bHi0 >= 0x3fffffffu) ? 0xffffffffu : (bHi0 + 9u);
-                for (uint qi = lid; qi < totalQ; qi += lsz) {
-                    uint k     = q_k[qi];
-                    uint z0Top = q_zh[qi];
-                    uint z1Top = q_zt[qi];
-                    if (near_top32_rad(rad0, nk, top32Off, bktOff, z0Top, z1Top)) {
-                        uint dst = atomicAdd(candCount, 1u);
-                        if (dst < pc.cap) {
-                            uint at = 2u * dst;
-                            cands[at + 0u] = k;
-                            cands[at + 1u] = z0Top;
-                        }
-                    }
-                }
+            uint nk       = table[4u];
+            uint top32Off = table[14u];
+            uint bktOff   = table[15u];
+            uint winBase  = table[8u] >> 2u;
+            uint bHi0     = job[winBase + 16u * o0 + 7u];
+            uint rad0     = (bHi0 >= 0x3fffffffu) ? 0xffffffffu : (bHi0 + 9u);
+            for (uint qi = lid; qi < totalQ; qi += lsz) {
+                uint k     = q_k[qi];
+                uint z0Top = q_zh[qi];
+                uint z1Top = q_zt[qi];
+                bool ok = near_top32_rad(rad0, nk, top32Off, bktOff, z0Top, z1Top);
+                enqueue_cand_dual52(ok, k, z0Top);
             }
-        } else {
-            /* Queue overflow fallback (e.g. wide-window test jobs): forward every try to Pass 2
-             * with sentinel z0Top = 0xffffffff so Pass 2 runs exact cold verification on all tries. */
-            for (uint it = 0u; it < todo; it++) {
-                uint dst = atomicAdd(candCount, 1u);
-                if (dst < pc.cap) {
-                    uint at = 2u * dst;
-                    cands[at + 0u] = k0 + it;
-                    cands[at + 1u] = 0xffffffffu;
-                }
-            }
+        } else if (lid == 0u) {
+            /* Queue overflow (e.g. wide-window test job): signal overflow via candCount > pc.cap
+             * so Pass 2 propagates HitsBuf.count > pc.cap and the host falls back to CPU. */
+            atomicMax(candCount, (pc.cap == 0xffffffffu) ? 0xffffffffu : (pc.cap + 1u));
         }
         return;
     }
 
+    uint o1 = (SPEC != 0u && FC_O1 < h) ? FC_O1 : ((h > 1u) ? job[orderW + 1u] : o0);
     if (totalQ <= Q_CAP) {
         if (lid < totalQ) {
             bool useGate1 = (topo == 1u && h >= 2u && o1 < h && o1 != o0);

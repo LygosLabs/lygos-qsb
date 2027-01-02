@@ -6,13 +6,28 @@
  *   lqsb_subset_<P>      mode 3, legacy subset with P deletions: `run` consecutive ranks a thread
  *   lqsb_pins_aligned    mode 4, pins fresh-aligned (dev): `stride` consecutive AES nonces a thread
  *   lqsb_pins_epoch      mode 5, pins two-level epoch (dev): `stride` consecutive nLockTimes a thread
+ *   lqsb_pins_epoch_dual52[_shm16|_shm17]  mode 5 Dual-52 1-pass TG compaction kernels
+ *   lqsb_pins_epoch_dual52_pass1[_shm16]   mode 5 Dual-52 2-pass Pass-1 lean filter (`simd_ballot`, zero cold graph)
+ *   lqsb_dual52_prep_indirect              1-thread indirect dispatch argument builder for Pass 2
+ *   lqsb_pins_epoch_dual52_pass2           mode 5 Dual-52 2-pass Pass-2 Gate-1 + cold verify (`64`-thread/TG indirect)
  *   lqsb_table_version   writes the table layout version this source reads
  *
- * buffer(0) / buffer(5): the job's bytes as Rust wrote them (device for divergent reads, constant for uniform reads).
- * buffer(1) / buffer(6): the table (device for divergent reads like the filter/bw, constant for uniform descriptors/kw).
- * buffer(2): Args { base, count, run, cap, stride }.
- * buffer(3): atomic hit counter.
- * buffer(4): 24-byte hit records.
+ * Standard 1-pass bindings:
+ *   buffer(0) / buffer(5): the job's bytes as Rust wrote them (device for divergent reads, constant for uniform reads).
+ *   buffer(1) / buffer(6): the table (device for divergent reads like the filter/bw, constant for uniform descriptors/kw).
+ *   buffer(2): Args { base, count, run, cap, stride }.
+ *   buffer(3): atomic hit counter.
+ *   buffer(4): 24-byte hit records.
+ *
+ * 2-pass Dual-52 bindings (single MTLCommandBuffer, zero CPU round-trip, TABLE_VERSION 7):
+ *   Pass 1 (`lqsb_pins_epoch_dual52_pass1` [1.75 KB TG, G16/G17P default] or `_shm16` [9.75 KB TG, 3 TGs/core on 32 KB TG SRAM]):
+ *     buffer(0..2, 5..6) same as 1-pass (`a.cap` = `cand_cap`), buffer(3) = `cand_cnt`, buffer(4) = `cands` (2 u32s/cand: [k, z0_top]).
+ *     On TG queue overflow, sets `cand_cnt >= cand_cap + 1` via `atomic_fetch_max_explicit`.
+ *   Prep (`lqsb_dual52_prep_indirect`, 1 thread):
+ *     buffer(0) = `cand_cnt`, buffer(1) = `cand_cap`, buffer(2) = `indirect_args` (`u32[3]` = MTLDispatchThreadgroupsIndirectArguments).
+ *   Pass 2 (`lqsb_pins_epoch_dual52_pass2`, indirect `threadsPerThreadgroup = 64`):
+ *     buffer(0..6) same as 1-pass (`a.count` = `cand_cap`, `a.cap` = `hit_cap`), buffer(7) = `cand_cnt`, buffer(8) = `cands`.
+ *     Propagates `cand_cnt > cand_cap` -> `hit_cnt >= hit_cap + 1` so the host routes wide-window batches to CPU.
  */
 #include <metal_stdlib>
 using namespace metal;
@@ -1209,7 +1224,82 @@ static u32 epoch_digest_top_generic(constant u32 *ctab, u32 t, u32 lt_be) {
     return outer_top_fast(st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
 }
 
-/* Mode 5 Dual-52 + Threadgroup Stage-1 Stream Compaction + 2-Gate epilogue.
+/* SIMD-32 Stage-1 compaction (Metal 2.2+ / iOS 13+ / macOS 10.15+; falls back to per-thread
+ * threadgroup atomic on older Metal language versions). Issues at most 1 TG atomic per hitting
+ * SIMD-group via simd_ballot + popcount bitmask prefix (zero butterfly shuffle tree). */
+static inline void enqueue_s1_simd(bool hit, u32 k, u32 z0_top, u32 z1_top,
+                                   threadgroup atomic_uint *q_cnt,
+                                   threadgroup u32 *q_k, threadgroup u32 *q_zh, threadgroup u32 *q_zt,
+                                   uint simd_lane) {
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 220)
+    const u32 mask = static_cast<u32>(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
+    if (mask == 0u) return;
+    const u32 cnt = popcount(mask);
+    const u32 lane_off = popcount(mask & ((1u << simd_lane) - 1u));
+    const u32 leader = ctz(mask);
+    u32 base = 0u;
+    if (simd_lane == leader) {
+        base = atomic_fetch_add_explicit(q_cnt, cnt, memory_order_relaxed);
+    }
+    base = simd_broadcast(base, static_cast<ushort>(leader));
+    if (hit) {
+        const u32 qs = base + lane_off;
+        if (qs < DUAL52_Q_CAP) {
+            q_k[qs]  = k;
+            q_zh[qs] = z0_top;
+            q_zt[qs] = z1_top;
+        }
+    }
+#else
+    (void)simd_lane;
+    if (hit) {
+        const u32 qs = atomic_fetch_add_explicit(q_cnt, 1u, memory_order_relaxed);
+        if (qs < DUAL52_Q_CAP) {
+            q_k[qs]  = k;
+            q_zh[qs] = z0_top;
+            q_zt[qs] = z1_top;
+        }
+    }
+#endif
+}
+
+/* SIMD-32 Pass-1 global candidate compaction (2 u32s/cand: [k, z0_top], matching Vulkan CandBuf). */
+static inline void enqueue_cand_simd(bool ok, u32 k, u32 z0_top,
+                                     device atomic_uint *cand_cnt, device u32 *cands,
+                                     u32 cand_cap, uint simd_lane) {
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 220)
+    const u32 mask = static_cast<u32>(static_cast<simd_vote::vote_t>(simd_ballot(ok)));
+    if (mask == 0u) return;
+    const u32 cnt = popcount(mask);
+    const u32 lane_off = popcount(mask & ((1u << simd_lane) - 1u));
+    const u32 leader = ctz(mask);
+    u32 gbase = 0u;
+    if (simd_lane == leader) {
+        gbase = atomic_fetch_add_explicit(cand_cnt, cnt, memory_order_relaxed);
+    }
+    gbase = simd_broadcast(gbase, static_cast<ushort>(leader));
+    if (ok) {
+        const u32 dst = gbase + lane_off;
+        if (dst < cand_cap) {
+            const u32 at = 2u * dst;
+            cands[at + 0u] = k;
+            cands[at + 1u] = z0_top;
+        }
+    }
+#else
+    (void)simd_lane;
+    if (ok) {
+        const u32 dst = atomic_fetch_add_explicit(cand_cnt, 1u, memory_order_relaxed);
+        if (dst < cand_cap) {
+            const u32 at = 2u * dst;
+            cands[at + 0u] = k;
+            cands[at + 1u] = z0_top;
+        }
+    }
+#endif
+}
+
+/* Mode 5 Dual-52 1-pass + Threadgroup Stage-1 SIMD Compaction + 2-Gate epilogue.
  * Reached uniformly by every thread in the threadgroup (no early return before barriers). */
 static inline void pins_epoch_dual52(device const u32 *job, device const u32 *tab,
                                      constant Args &a, device atomic_uint *cnt, device u32 *hits,
@@ -1217,7 +1307,7 @@ static inline void pins_epoch_dual52(device const u32 *job, device const u32 *ta
                                      threadgroup u32 *s_tpl, threadgroup atomic_uint *q_cnt,
                                      threadgroup u32 *q_k, threadgroup u32 *q_zh, threadgroup u32 *q_zt,
                                      threadgroup u32 *s_near, u32 shm_mode,
-                                     uint idx, uint lid, uint lsize) {
+                                     uint idx, uint lid, uint lsize, uint simd_lane) {
     const u32 h = ctab[17];
     if (h == 0u || a.base >= 0x100000000ULL) return;
     const u32 order = ctab[18] >> 2;
@@ -1266,19 +1356,19 @@ static inline void pins_epoch_dual52(device const u32 *job, device const u32 *ta
     }
     const u32 k0 = (u32)(a.base + off0);
 
-    /* Hot loop: Dual-52 D_tight + D_hub + Stage-1 filter only (zero Stage-2 / cold code). */
-    for (u32 it = 0u; it < todo; it++) {
-        const u32 k = k0 + it;
+    /* Hot loop (rolled 2*todo pass): Dual-52 D_tight + D_hub + SIMD Stage-1 compaction only. */
+    u32 z1_top = 0u;
+    for (u32 step = 0u; step < 2u * todo; ++step) {
+        const u32 k = k0 + (step >> 1u);
         const u32 lt_be = bswap(k ^ mask);
-        const u32 z1_top = mode5_eval_tg(s_tpl, 0u, lt_be);
-        const u32 z0_top = mode5_eval_tg(s_tpl, 1u, lt_be);
-        if (near_stage1_tg(tab, s_near, near_off, shm_mode, z0_top, z1_top)) {
-            const u32 qs = atomic_fetch_add_explicit(q_cnt, 1u, memory_order_relaxed);
-            if (qs < DUAL52_Q_CAP) {
-                q_k[qs]  = k;
-                q_zh[qs] = z0_top;
-                q_zt[qs] = z1_top;
-            }
+        const u32 slot = step & 1u;
+        const u32 z = mode5_eval_tg(s_tpl, slot, lt_be);
+        if (slot == 0u) {
+            z1_top = z;
+        } else {
+            const u32 z0_top = z;
+            enqueue_s1_simd(near_stage1_tg(tab, s_near, near_off, shm_mode, z0_top, z1_top),
+                            k, z0_top, z1_top, q_cnt, q_k, q_zh, q_zt, simd_lane);
         }
     }
 
@@ -1319,7 +1409,92 @@ static inline void pins_epoch_dual52(device const u32 *job, device const u32 *ta
     }
 }
 
-/* Mode 5 Dual-52 entry points with outermost-scope threadgroup declarations (MSL 4.4 compliant):
+/* Mode 5 Dual-52 2-Pass Pass-1 core: ZERO calls to pins_epoch_verify_cold or
+ * epoch_digest_top_generic (keeps AGX register count minimal for peak occupancy on G16/G17P).
+ * Writes Stage-2 survivors as [k, z0_top] into `cands` and signals TG overflow via
+ * `cand_cnt >= a.cap + 1`. */
+static inline void pins_epoch_dual52_pass1(device const u32 *job, device const u32 *tab,
+                                           constant Args &a,
+                                           device atomic_uint *cand_cnt, device u32 *cands,
+                                           constant u32 *cjob, constant u32 *ctab,
+                                           threadgroup u32 *s_tpl, threadgroup atomic_uint *q_cnt,
+                                           threadgroup u32 *q_k, threadgroup u32 *q_zh, threadgroup u32 *q_zt,
+                                           threadgroup u32 *s_near, u32 shm_mode,
+                                           uint idx, uint lid, uint lsize, uint simd_lane) {
+    const u32 h = ctab[17];
+    if (h == 0u || a.base >= 0x100000000ULL) return;
+    const u32 order = ctab[18] >> 2;
+    const u32 o0 = FC_SPEC ? FC_O0 : cjob[order];
+    const u32 topo = ctab[13];
+    const u32 z0_desc = (topo == 1u) ? (1u + h) : (2u + o0);
+    const u32 near_off = ctab[12];
+    const u32 val = ctab[16] >> 2;
+    const u32 mask = cjob[val + 8u];
+
+    if (lid == 0u) {
+        atomic_store_explicit(q_cnt, 0u, memory_order_relaxed);
+        fold_desc_to_tg(ctab, s_tpl, 0u, 1u + o0);
+        if (lsize == 1u) fold_desc_to_tg(ctab, s_tpl, 1u, z0_desc);
+    }
+    if (lid == 1u) {
+        fold_desc_to_tg(ctab, s_tpl, 1u, z0_desc);
+    }
+    if (shm_mode == 2u) {
+        for (u32 i = lid; i < 2048u; i += lsize) {
+            const u32 b0 = pack4_or(tab[near_off + 4u * i + 0u]);
+            const u32 b1 = pack4_or(tab[near_off + 4u * i + 1u]);
+            const u32 b2 = pack4_or(tab[near_off + 4u * i + 2u]);
+            const u32 b3 = pack4_or(tab[near_off + 4u * i + 3u]);
+            s_near[i] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const u32 stride = a.stride > 0u ? a.stride : 1u;
+    const u64 off0 = (u64)idx * (u64)stride;
+    u32 todo = (off0 < (u64)a.count) ? (u32)min((u64)stride, (u64)a.count - off0) : 0u;
+    const u64 room = 0x100000000ULL - a.base;
+    if (off0 >= room) {
+        todo = 0u;
+    } else if ((u64)todo > room - off0) {
+        todo = (u32)(room - off0);
+    }
+    const u32 k0 = (u32)(a.base + off0);
+
+    u32 z1_top = 0u;
+    for (u32 step = 0u; step < 2u * todo; ++step) {
+        const u32 k = k0 + (step >> 1u);
+        const u32 lt_be = bswap(k ^ mask);
+        const u32 slot = step & 1u;
+        const u32 z = mode5_eval_tg(s_tpl, slot, lt_be);
+        if (slot == 0u) {
+            z1_top = z;
+        } else {
+            const u32 z0_top = z;
+            enqueue_s1_simd(near_stage1_tg(tab, s_near, near_off, shm_mode, z0_top, z1_top),
+                            k, z0_top, z1_top, q_cnt, q_k, q_zh, q_zt, simd_lane);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const u32 total_q = atomic_load_explicit(q_cnt, memory_order_relaxed);
+    if (total_q <= DUAL52_Q_CAP) {
+        for (u32 qi = lid; qi < total_q; qi += lsize) {
+            const u32 k = q_k[qi];
+            const u32 z0_top = q_zh[qi];
+            const u32 z1_top = q_zt[qi];
+            const bool ok = near_top32(job, tab, ctab, o0, z0_top, z1_top);
+            enqueue_cand_simd(ok, k, z0_top, cand_cnt, cands, a.cap, simd_lane);
+        }
+    } else if (lid == 0u) {
+        const u32 ovf = (a.cap == 0xffffffffu) ? 0xffffffffu : (a.cap + 1u);
+        atomic_fetch_max_explicit(cand_cnt, ovf, memory_order_relaxed);
+    }
+}
+
+/* Mode 5 Dual-52 1-pass entry points with outermost-scope threadgroup declarations:
  * - lqsb_pins_epoch_dual52:       1.75 KB TG mem (global near18 in L2/SLC)
  * - lqsb_pins_epoch_dual52_shm17: 17.75 KB TG mem (cooperative 16 KB near17)
  * - lqsb_pins_epoch_dual52_shm16:  9.75 KB TG mem (cooperative  8 KB near16) */
@@ -1329,14 +1504,15 @@ kernel void lqsb_pins_epoch_dual52(device const u32 *job [[buffer(0)]], device c
                                    constant u32 *cjob [[buffer(5)]], constant u32 *ctab [[buffer(6)]],
                                    uint idx [[thread_position_in_grid]],
                                    uint lid [[thread_index_in_threadgroup]],
-                                   uint lsize [[threads_per_threadgroup]]) {
+                                   uint lsize [[threads_per_threadgroup]],
+                                   uint simd_lane [[thread_index_in_simdgroup]]) {
     threadgroup u32 s_tpl[64];
     threadgroup atomic_uint q_cnt;
     threadgroup u32 q_k[DUAL52_Q_CAP];
     threadgroup u32 q_zh[DUAL52_Q_CAP];
     threadgroup u32 q_zt[DUAL52_Q_CAP];
     pins_epoch_dual52(job, tab, a, cnt, hits, cjob, ctab,
-                      s_tpl, &q_cnt, q_k, q_zh, q_zt, s_tpl, 0u, idx, lid, lsize);
+                      s_tpl, &q_cnt, q_k, q_zh, q_zt, s_tpl, 0u, idx, lid, lsize, simd_lane);
 }
 
 kernel void lqsb_pins_epoch_dual52_shm17(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
@@ -1345,7 +1521,8 @@ kernel void lqsb_pins_epoch_dual52_shm17(device const u32 *job [[buffer(0)]], de
                                          constant u32 *cjob [[buffer(5)]], constant u32 *ctab [[buffer(6)]],
                                          uint idx [[thread_position_in_grid]],
                                          uint lid [[thread_index_in_threadgroup]],
-                                         uint lsize [[threads_per_threadgroup]]) {
+                                         uint lsize [[threads_per_threadgroup]],
+                                         uint simd_lane [[thread_index_in_simdgroup]]) {
     threadgroup u32 s_tpl[64];
     threadgroup atomic_uint q_cnt;
     threadgroup u32 q_k[DUAL52_Q_CAP];
@@ -1353,7 +1530,7 @@ kernel void lqsb_pins_epoch_dual52_shm17(device const u32 *job [[buffer(0)]], de
     threadgroup u32 q_zt[DUAL52_Q_CAP];
     threadgroup u32 s_near17[4096];
     pins_epoch_dual52(job, tab, a, cnt, hits, cjob, ctab,
-                      s_tpl, &q_cnt, q_k, q_zh, q_zt, s_near17, 1u, idx, lid, lsize);
+                      s_tpl, &q_cnt, q_k, q_zh, q_zt, s_near17, 1u, idx, lid, lsize, simd_lane);
 }
 
 kernel void lqsb_pins_epoch_dual52_shm16(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
@@ -1362,7 +1539,8 @@ kernel void lqsb_pins_epoch_dual52_shm16(device const u32 *job [[buffer(0)]], de
                                          constant u32 *cjob [[buffer(5)]], constant u32 *ctab [[buffer(6)]],
                                          uint idx [[thread_position_in_grid]],
                                          uint lid [[thread_index_in_threadgroup]],
-                                         uint lsize [[threads_per_threadgroup]]) {
+                                         uint lsize [[threads_per_threadgroup]],
+                                         uint simd_lane [[thread_index_in_simdgroup]]) {
     threadgroup u32 s_tpl[64];
     threadgroup atomic_uint q_cnt;
     threadgroup u32 q_k[DUAL52_Q_CAP];
@@ -1370,7 +1548,106 @@ kernel void lqsb_pins_epoch_dual52_shm16(device const u32 *job [[buffer(0)]], de
     threadgroup u32 q_zt[DUAL52_Q_CAP];
     threadgroup u32 s_near16[2048];
     pins_epoch_dual52(job, tab, a, cnt, hits, cjob, ctab,
-                      s_tpl, &q_cnt, q_k, q_zh, q_zt, s_near16, 2u, idx, lid, lsize);
+                      s_tpl, &q_cnt, q_k, q_zh, q_zt, s_near16, 2u, idx, lid, lsize, simd_lane);
+}
+
+/* Mode 5 Dual-52 2-pass entry points (G16/G17P 32 KB TG SRAM occupancy-tuned: SHM=0 1.75 KB default,
+ * SHM=2 9.75 KB = 3 TGs/core; SHM=1 17.75 KB is omitted because it caps 32 KB TG SRAM to 1 TG/core). */
+kernel void lqsb_pins_epoch_dual52_pass1(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
+                                         constant Args &a [[buffer(2)]], device atomic_uint *cand_cnt [[buffer(3)]],
+                                         device u32 *cands [[buffer(4)]],
+                                         constant u32 *cjob [[buffer(5)]], constant u32 *ctab [[buffer(6)]],
+                                         uint idx [[thread_position_in_grid]],
+                                         uint lid [[thread_index_in_threadgroup]],
+                                         uint lsize [[threads_per_threadgroup]],
+                                         uint simd_lane [[thread_index_in_simdgroup]]) {
+    threadgroup u32 s_tpl[64];
+    threadgroup atomic_uint q_cnt;
+    threadgroup u32 q_k[DUAL52_Q_CAP];
+    threadgroup u32 q_zh[DUAL52_Q_CAP];
+    threadgroup u32 q_zt[DUAL52_Q_CAP];
+    pins_epoch_dual52_pass1(job, tab, a, cand_cnt, cands, cjob, ctab,
+                            s_tpl, &q_cnt, q_k, q_zh, q_zt, s_tpl, 0u, idx, lid, lsize, simd_lane);
+}
+
+kernel void lqsb_pins_epoch_dual52_pass1_shm16(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
+                                               constant Args &a [[buffer(2)]], device atomic_uint *cand_cnt [[buffer(3)]],
+                                               device u32 *cands [[buffer(4)]],
+                                               constant u32 *cjob [[buffer(5)]], constant u32 *ctab [[buffer(6)]],
+                                               uint idx [[thread_position_in_grid]],
+                                               uint lid [[thread_index_in_threadgroup]],
+                                               uint lsize [[threads_per_threadgroup]],
+                                               uint simd_lane [[thread_index_in_simdgroup]]) {
+    threadgroup u32 s_tpl[64];
+    threadgroup atomic_uint q_cnt;
+    threadgroup u32 q_k[DUAL52_Q_CAP];
+    threadgroup u32 q_zh[DUAL52_Q_CAP];
+    threadgroup u32 q_zt[DUAL52_Q_CAP];
+    threadgroup u32 s_near16[2048];
+    pins_epoch_dual52_pass1(job, tab, a, cand_cnt, cands, cjob, ctab,
+                            s_tpl, &q_cnt, q_k, q_zh, q_zt, s_near16, 2u, idx, lid, lsize, simd_lane);
+}
+
+/* 1-thread helper populating MTLDispatchThreadgroupsIndirectArguments for Pass 2 (64 threads/TG).
+ * Dispatches 0 TGs when cand_cnt == 0, 1 TG on overflow (to propagate overflow to hit_cnt), or
+ * ceil(cand_cnt / 64) TGs otherwise, inside the same MTLComputeCommandEncoder. */
+kernel void lqsb_dual52_prep_indirect(device const u32 *cand_cnt [[buffer(0)]],
+                                      constant u32 &cand_cap [[buffer(1)]],
+                                      device u32 *indirect_args [[buffer(2)]],
+                                      uint idx [[thread_position_in_grid]]) {
+    if (idx != 0u) return;
+    const u32 n = cand_cnt[0];
+    indirect_args[0] = (n == 0u) ? 0u : ((n > cand_cap) ? 1u : ((n + 63u) >> 6u));
+    indirect_args[1] = 1u;
+    indirect_args[2] = 1u;
+}
+
+/* Mode 5 Dual-52 2-pass Pass-2 verifier (`64` threads/TG indirect dispatch): Gate-1 `o1` +
+ * exact cold verification across all `h` gates reading [k, z0_top] from `cands` -> `hits`. */
+kernel void lqsb_pins_epoch_dual52_pass2(device const u32 *job [[buffer(0)]], device const u32 *tab [[buffer(1)]],
+                                         constant Args &a [[buffer(2)]], device atomic_uint *hit_cnt [[buffer(3)]],
+                                         device u32 *hits [[buffer(4)]],
+                                         constant u32 *cjob [[buffer(5)]], constant u32 *ctab [[buffer(6)]],
+                                         device const u32 *cand_cnt [[buffer(7)]],
+                                         device const u32 *cands [[buffer(8)]],
+                                         uint idx [[thread_position_in_grid]],
+                                         uint grid [[threads_per_grid]]) {
+    const u32 h = ctab[17];
+    if (h == 0u) return;
+    const u32 n = cand_cnt[0];
+    if (n > a.count) {
+        if (idx == 0u) {
+            const u32 ovf = (a.cap == 0xffffffffu) ? 0xffffffffu : (a.cap + 1u);
+            atomic_fetch_max_explicit(hit_cnt, ovf, memory_order_relaxed);
+        }
+        return;
+    }
+    const u32 order = ctab[18] >> 2;
+    const u32 o0 = FC_SPEC ? FC_O0 : cjob[order];
+    const u32 o1 = (FC_SPEC && HAS_FC_O1 && FC_O1 < h) ? FC_O1 : ((h > 1u) ? cjob[order + 1u] : o0);
+    const u32 topo = ctab[13];
+    const u32 val = ctab[16] >> 2;
+    const u32 mask = cjob[val + 8u];
+    const bool use_gate1 = (topo == 1u && h >= 2u && o1 < h && o1 != o0);
+    const u32 step = grid > 0u ? grid : 1u;
+
+    for (u32 ci = idx; ci < n; ci += step) {
+        const u32 at = 2u * ci;
+        const u32 k = cands[at + 0u];
+        const u32 z0_top = cands[at + 1u];
+        const u32 lt_be = bswap(k ^ mask);
+        bool pass_gate1 = true;
+        if (use_gate1) {
+            const u32 z2_top = epoch_digest_top_generic(ctab, 1u + o1, lt_be);
+            pass_gate1 = near_top32(job, tab, ctab, o1, z0_top, z2_top);
+        }
+        if (pass_gate1) {
+            u32 kid = 0u;
+            if (pins_epoch_verify_cold(job, tab, cjob, ctab, o0, h, order, topo, lt_be, kid)) {
+                report(job, hit_cnt, hits, a.cap, (u64)k, kid, 5u);
+            }
+        }
+    }
 }
 
 /* Mode 5, two-level: one epoch of 2^32 tries. Only the 4-byte nLockTime at pre.len() - 8 moves per try
