@@ -60,6 +60,7 @@
 )]
 
 pub mod aes;
+pub mod blind_grind;
 pub mod derive;
 pub mod ec;
 mod error;
