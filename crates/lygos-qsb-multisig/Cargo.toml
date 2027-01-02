@@ -1,0 +1,34 @@
+[package]
+name = "lygos-qsb-multisig"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/LygosLabs/lygos-qsb"
+readme = "README.md"
+description = "Production post-quantum Bitcoin multisig suite: shamir-2of3 v2 (3PC-GC + hi36 1-QR), institutional shamir-3of5 (10-share 5PC BGIN19 RSS), and zero-wait ImmSS-2of3 (hardened 2PC-GC + stateless SeedSigner)"
+keywords = ["bitcoin", "post-quantum", "pqsb", "multisig", "mpc"]
+categories = ["cryptography::cryptocurrencies"]
+
+[dependencies]
+lygos-qsb = { path = "../.." }
+bitcoin = "0.32"
+zeroize = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+getrandom = "0.2"
+rayon = "1"
+
+[dev-dependencies]
+bitcoinconsensus = "0.106.0"
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"

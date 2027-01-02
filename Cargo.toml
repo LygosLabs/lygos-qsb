@@ -1,5 +1,5 @@
 [workspace]
-members = ["."]
+members = [".", "crates/lygos-qsb-multisig"]
 exclude = ["proofs/pqsb-lean/scripts/tags80-bridge"]
 
 [package]
